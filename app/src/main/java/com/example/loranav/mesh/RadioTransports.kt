@@ -1,12 +1,15 @@
 package com.example.loranav.mesh
 
 import android.content.Context
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import org.meshtastic.sdk.MeshtasticException
 import org.meshtastic.sdk.RadioTransportProvider
 import org.meshtastic.sdk.TransportIdentity
 import org.meshtastic.sdk.transport.ble.BleResilience
 import org.meshtastic.sdk.transport.ble.BleScanner
+import org.meshtastic.sdk.transport.ble.BleScanQuotaExceededException
 import org.meshtastic.sdk.transport.ble.BleTransport
 import org.meshtastic.sdk.transport.ble.BondedBleDevice
 import org.meshtastic.sdk.transport.ble.DiscoveredRadio
@@ -23,56 +26,79 @@ import org.meshtastic.sdk.transport.serial.AndroidUsbSerialPorts
 object RadioTransports {
 
     /**
-     * BLE по адресу станции — надёжный путь для авто-подключения.
+     * BLE по адресу станции — основной путь подключения (кнопка в списке скана).
      *
-     * ВАЖНО: [BleTransport(address=...)] на Android ищет узел только внутри connect()
-     * (5 с на забонданный, до 15 с на незабонданный) и падает при любой потере рекламы.
-     * Поэтому транспорт строим из РЕКЛАМНОГО ПАКЕТА скана ([BleTransport(radio)] —
-     * прямой GATT-connect), а на реконнект ([RadioTransportProvider.open]) сканируем
-     * станцию заново через [BleScanner.scan]. Первый результат берём из кэша скана,
-     * если станция попадала в поиск недавно.
+     * Стратегия (как в Meshtastic-Android):
+     *  - попытка 0: берём РЕКЛАМНЫЙ ПАКЕТ из кэша скана ([cacheRadio]) и строим
+     *    [BleTransport(radio)] — прямой GATT-connect без дополнительного скана.
+     *    Если станции в кэше нет — сканируем адрес заново.
+     *  - реконнекты (attempt > 0): SDK сам гоняет scan-first поиск по адресу
+     *    ([BleTransport(address, resilience)] — 1 окно скана для забондированного,
+     *    3 окна для незабондированного, с autoConnect-фолбэком и refresh GATT cache).
+     *
+     * [BleScanQuotaExceededException] не считается провалом: ждём retryAfter и
+     * повторяем попытку (лимит Android: 5 остановленных сканов за 30 с, отказ тихий).
      */
-    fun bleByScanAddress(
+    fun bleByAddress(
         address: String,
-        scanTimeoutMs: Long = 12000L,
+        scanTimeoutMs: Long = 12_000L,
     ): Pair<TransportIdentity, RadioTransportProvider> {
         val id = TransportIdentity("ble:${address.uppercase()}")
         val provider = RadioTransportProvider { attempt, _ ->
-            val radio: DiscoveredRadio = if (attempt == 0) {
-                cachedRadio[address.uppercase()]
-            } else {
-                null
-            } ?: scanFor(address, scanTimeoutMs)
-                ?: throw MeshtasticException.Transport(
-                    "Узел $address не найден в эфире (попытка ${attempt + 1})"
-                )
-            BleTransport(radio, resilience = BLE_RESILIENCE)
+            val transport = when {
+                attempt == 0 -> {
+                    val cached = cachedRadio(address)
+                    if (cached != null) {
+                        BleTransport(cached, resilience = BLE_RESILIENCE)
+                    } else {
+                        val radio = awaitScan(scanTimeoutMs) { r -> r.address.equals(address, true) }
+                            ?: throw MeshtasticException.Transport(
+                                "Узел $address не найден в эфире (попытка ${attempt + 1})"
+                            )
+                        BleTransport(radio, resilience = BLE_RESILIENCE)
+                    }
+                }
+                else -> BleTransport(address = address, resilience = BLE_RESILIENCE)
+            }
+            transport
         }
         return id to provider
     }
 
+    // ── Кэш рекламных пакетов скана ────────────────────────────────────────────
+
     /** Последний рекламный пакет станции (пока жив в памяти сервиса). */
-    private val cachedRadio = mutableMapOf<String, DiscoveredRadio>()
+    private val cachedRadios = mutableMapOf<String, Pair<DiscoveredRadio, Long>>()
 
     fun cacheRadio(r: DiscoveredRadio) {
-        cachedRadio[r.address.uppercase()] = r
+        cachedRadios[r.address.uppercase()] = r to System.currentTimeMillis()
     }
 
-    /** Разовый скан: ищем станцию с таким адресом до [timeoutMs]. */
-    private suspend fun scanFor(
-        address: String,
+    /** Кэш живёт [CACHE_TTL_MS]: рекламный пакет протухает, ретранслировать лучше свежий. */
+    private const val CACHE_TTL_MS = 60_000L
+
+    private fun cachedRadio(address: String): DiscoveredRadio? {
+        val entry = cachedRadios[address.uppercase()] ?: return null
+        val (radio, ts) = entry
+        return if (System.currentTimeMillis() - ts <= CACHE_TTL_MS) radio else null
+    }
+
+    // ── Скан-хелперы (учитывают квоту сканов Android) ─────────────────────────
+
+    /**
+     * Сканируем до первого рекламного пакета, удовлетворяющего [match], либо таймаут.
+     * Квота сканов учитывается самим [BleScanner.scan] (не оборачивать повторно).
+     */
+    private suspend fun awaitScan(
         timeoutMs: Long,
-    ): DiscoveredRadio? {
-        var found: DiscoveredRadio? = null
+        match: (DiscoveredRadio) -> Boolean,
+    ): DiscoveredRadio? = try {
         withTimeoutOrNull(timeoutMs) {
-            BleScanner.scan().collect { r ->
-                if (r.address.equals(address, true)) {
-                    found = r
-                    return@collect
-                }
-            }
+            BleScanner.scan().first { match(it) }
         }
-        return found
+    } catch (e: BleScanQuotaExceededException) {
+        delay(e.retryAfter)
+        null
     }
 
     /** USB-serial пеленгатора (Heltec V4 / T114): новый порт на каждую попытку. */

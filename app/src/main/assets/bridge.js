@@ -49,8 +49,11 @@
 
   var ser = $('ser');
   if (ser) {
-    ser.textContent = 'Пеленгатор USB';
-    ser.onclick = function () { cmd('listUsbPorts'); LN.status('ПОИСК USB-ПЕЛЕНГАТОРА…'); };
+    /* «Пеленгатор USB» отключён: работаем только по BLE.
+       Код оставлен — раскомментировать и убрать display:none для включения. */
+    ser.style.display = 'none';
+    /* ser.textContent = 'Пеленгатор USB';
+    ser.onclick = function () { cmd('listUsbPorts'); LN.status('ПОИСК USB-ПЕЛЕНГАТОРА…'); }; */
   }
 
   var row = ser && ser.parentNode;
@@ -70,14 +73,13 @@
     row.appendChild(s360);
   }
 
-  /* ── «Моя позиция» = позиция подключённого узла-пеленгатора ────────────── */
+  /* ── «Моя позиция» отключена: координаты берутся из GPS/A-GPS телефона ──── */
 
   var gpsBtn = $('gps');
   if (gpsBtn) {
-    gpsBtn.textContent = 'Моя позиция';
-    gpsBtn.onclick = function () {
-      LN.status('ПОЗИЦИЯ: телефон (GPS) + координаты подключённого узла');
-    };
+    /* Нативный GPS-фикс приходит сам через LN.setOwn (ownPos в состоянии);
+       кнопка-переключатель веб-симулятора не нужна. */
+    gpsBtn.style.display = 'none';
   }
 
   /* ── Панель 02: отдельный живой список (не ломает симулятор) ───────────── */

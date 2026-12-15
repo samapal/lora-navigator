@@ -26,7 +26,6 @@ import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 import com.example.loranav.mesh.RadioTransports
 import com.example.loranav.core.NavigatorEngine
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +35,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 
 /**
@@ -52,9 +52,8 @@ class NavigatorService : Service() {
     private lateinit var usb: MeshtasticUsb
 
     /**
-     * @property ownPosFix координаты УЗЛА, к которому подключён пеленгатор
-     *   (Position из его пакетов) — это и есть «моя позиция» для поиска маяка,
-     *   если телефон не имеет собственного GPS-фикса.
+     * @property ownPosFix координаты телефона (GPS/A-GPS фикс) — «моя позиция»
+     *   для поиска маяка. Позиция mesh-узлов сюда намеренно НЕ подмешивается.
      */
     data class UiState(
         val connection: String = "нет связи",
@@ -125,9 +124,16 @@ class NavigatorService : Service() {
         scope.launch {
             val list = mutableListOf<BleCandidate>()
             val seen = mutableSetOf<String>()
-            val deadline = System.currentTimeMillis() + timeoutMs
+            val scanDeadline = System.currentTimeMillis() + timeoutMs
             runCatching {
-                ble.scan().collect { r ->
+                // take(): корректная остановка потока по таймауту. CancellationException
+                // внутри collect() убивал скан мгновенно — список всегда пустой.
+                ble.scan().takeWhile {
+                    System.currentTimeMillis() < scanDeadline
+                }.collect { r ->
+                    // Кэшируем рекламный пакет: connectBle по этому адресу подключится
+                    // напрямую (без повторного скана) и переживёт реконнекты.
+                    RadioTransports.cacheRadio(r)
                     if (seen.add(r.address)) {
                         val known = link.allNodes.value.values.firstOrNull {
                             it.longName?.contains(r.name.orEmpty(), true) == true
@@ -140,9 +146,8 @@ class NavigatorService : Service() {
                             hasPosition = known?.lat != null,
                         )
                     }
-                    if (System.currentTimeMillis() > deadline) throw CancellationException()
                 }
-            }
+            }.onFailure { toast("скан BLE: ${it.message}") }
             onBleResults?.invoke(list)
         }
     }
@@ -196,12 +201,9 @@ class NavigatorService : Service() {
         scope.launch {
             link.samples.collect { sample ->
                 engine.onSample(sample)
-                // «Моя позиция»: позиция подключённого узла-пеленгатора из его пакетов
-                sample.position?.let { p ->
-                    if (p.lat != 0.0 || p.lon != 0.0) {
-                        pushUiState(ownPosFix = OwnFix(p.lat, p.lon, 20f, 0f, System.currentTimeMillis()))
-                    }
-                }
+                // «Моя позиция» — ТОЛЬКО GPS/A-GPS телефона (startGps → engine.onOwnFix).
+                // Позиция mesh-узла сюда НЕ подмешивается: она перезаписывала реальный
+                // фикс телефона координатами пеленгатора, и позиция «прыгала».
                 pushUiState()
             }
         }
@@ -259,6 +261,8 @@ class NavigatorService : Service() {
                     tsMs = loc.time,
                 )
             )
+            // «Моя позиция» в UI — только GPS/A-GPS телефона
+            pushUiState(ownPosFix = engine.own)
         }
         gpsListener = listener
         runCatching {
