@@ -26,18 +26,21 @@ import org.meshtastic.sdk.transport.serial.AndroidUsbSerialPorts
 object RadioTransports {
 
     /**
-     * BLE по адресу станции — основной путь подключения (кнопка в списке скана).
+     * BLE по адресу станции — основной путь подключения (кнопка в списке скана
+     * и автоподключение к забондированному узлу при запуске).
      *
-     * Стратегия (как в Meshtastic-Android):
-     *  - попытка 0: берём РЕКЛАМНЫЙ ПАКЕТ из кэша скана ([cacheRadio]) и строим
-     *    [BleTransport(radio)] — прямой GATT-connect без дополнительного скана.
-     *    Если станции в кэше нет — сканируем адрес заново.
-     *  - реконнекты (attempt > 0): SDK сам гоняет scan-first поиск по адресу
-     *    ([BleTransport(address, resilience)] — 1 окно скана для забондированного,
-     *    3 окна для незабондированного, с autoConnect-фолбэком и refresh GATT cache).
+     * Одинаковая стратегия для первой попытки И для всех реконнектов:
+     * свежий рекламный пакет из кэша скана ([cacheRadio]) → [BleTransport(radio)]
+     * — прямой GATT-connect без повторного скана. Если станции в кэше нет —
+     * сканируем её адрес заново.
      *
-     * [BleScanQuotaExceededException] не считается провалом: ждём retryAfter и
-     * повторяем попытку (лимит Android: 5 остановленных сканов за 30 с, отказ тихий).
+     * Почему не [BleTransport(address)]: на Android он ищет узел ТОЛЬКО внутри
+     * connect() (до 3 скан-окон по 5 с на незабондированном) и ждёт autoConnect-
+     * фолбэк минутами; при промахе скана сразу падает — отсюда «Disconnected…»
+     * через секунду после появления станции в списке.
+     *
+     * [BleScanQuotaExceededException] не считается провалом: ждём retryAfter
+     * (лимит Android: 5 остановленных сканов за 30 с, отказ тихий).
      */
     fun bleByAddress(
         address: String,
@@ -45,21 +48,12 @@ object RadioTransports {
     ): Pair<TransportIdentity, RadioTransportProvider> {
         val id = TransportIdentity("ble:${address.uppercase()}")
         val provider = RadioTransportProvider { attempt, _ ->
-            val transport = when {
-                attempt == 0 -> {
-                    val cached = cachedRadio(address)
-                    if (cached != null) {
-                        BleTransport(cached, resilience = BLE_RESILIENCE)
-                    } else {
-                        val radio = awaitScan(scanTimeoutMs) { r -> r.address.equals(address, true) }
-                            ?: throw MeshtasticException.Transport(
-                                "Узел $address не найден в эфире (попытка ${attempt + 1})"
-                            )
-                        BleTransport(radio, resilience = BLE_RESILIENCE)
-                    }
-                }
-                else -> BleTransport(address = address, resilience = BLE_RESILIENCE)
-            }
+            val radio = cachedRadio(address)
+                ?: awaitScan(scanTimeoutMs) { it.address.equals(address, true) }
+                ?: throw MeshtasticException.Transport(
+                    "Узел $address не найден в эфире (попытка ${attempt + 1})",
+                )
+            val transport = BleTransport(radio, resilience = BLE_RESILIENCE)
             transport
         }
         return id to provider
@@ -74,13 +68,26 @@ object RadioTransports {
         cachedRadios[r.address.uppercase()] = r to System.currentTimeMillis()
     }
 
-    /** Кэш живёт [CACHE_TTL_MS]: рекламный пакет протухает, ретранслировать лучше свежий. */
+    /** Кэш живёт [CACHE_TTL_MS]: рекламный пакет протухает, реконнектить лучше по свежему. */
     private const val CACHE_TTL_MS = 60_000L
 
     private fun cachedRadio(address: String): DiscoveredRadio? {
         val entry = cachedRadios[address.uppercase()] ?: return null
-        val (radio, ts) = entry
+        val radio = entry.first
+        val ts = entry.second
         return if (System.currentTimeMillis() - ts <= CACHE_TTL_MS) radio else null
+    }
+
+    /**
+     * Адрес спаренной станции из [addresses], слышанной в эфире недавно
+     * (кэш скана). Для автоподключения при запуске: не тратим скан-квоту,
+     * если станцию уже поймали.
+     */
+    fun recentBroadcastAddress(addresses: Set<String>): String? {
+        val now = System.currentTimeMillis()
+        return cachedRadios.entries.firstOrNull { (key, entry) ->
+            key in addresses && now - entry.second <= CACHE_TTL_MS
+        }?.key
     }
 
     // ── Скан-хелперы (учитывают квоту сканов Android) ─────────────────────────
@@ -107,7 +114,7 @@ object RadioTransports {
             AndroidUsbSerialPorts.open(context.applicationContext, portName)
         }
 
-    /** Забонданные в ОС устройства — источник адресов для авто-подключения. */
+    /** Забонданные в ОС устройства — источник адресов для автоподключения. */
     fun bondedBle(context: Context): List<BondedBleDevice> =
         runCatching { bondedBleDevices(context) }.getOrDefault(emptyList())
 

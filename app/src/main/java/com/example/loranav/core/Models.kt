@@ -18,7 +18,7 @@ data class MeshPosition(
 
 /** Один принятый меш-пакет, пригодный для навигации. */
 data class MeshSample(
-    val nodeNum: Int,
+    val nodeNum: Long,
     /** rx_rssi из MeshPacket (не Data!); null если поле не заполнено. */
     val rssiDb: Int?,
     val snr: Double?,
@@ -32,7 +32,7 @@ data class MeshSample(
 
 /** Узел из node-db (для панели «Модули в эфире»). */
 data class MeshNode(
-    val id: Int,
+    val id: Long,
     val longName: String?,
     val shortName: String?,
     val lat: Double?,

@@ -22,11 +22,12 @@ object MeshConvert {
         val hops = if (p.hop_start > 0) (p.hop_start - p.hop_limit).coerceAtLeast(0) else 0
         val pos = runCatching { p.asPosition() }.getOrNull()?.let { toPosition(it) }
         return MeshSample(
-            nodeNum = p.from,
+            nodeNum = p.from.toUInt().toLong(),
             // rx_rssi лежит на MeshPacket (не в Data!) и вне шифрта — пеленгуем
             // даже узел с неизвестным ключом канала
             rssiDb = p.rx_rssi,
-            snr = p.rx_snr.toDouble(),
+            // rx_snr также из MeshPacket; если пакет replay из кэша — может быть null
+            snr = p.rx_snr?.toDouble(),
             hops = hops,
             viaMqtt = p.via_mqtt,
             portNum = d.portnum.value,
@@ -53,7 +54,7 @@ object MeshConvert {
 
     /** NodeInfo из node-db → MeshNode. */
     fun toNode(n: NodeInfo): MeshNode = MeshNode(
-        id = n.num,
+        id = n.num.toUInt().toLong(),
         longName = n.user?.long_name?.takeIf { it.isNotBlank() },
         shortName = n.user?.short_name?.takeIf { it.isNotBlank() },
         lat = n.position?.let { PositionUtils.intToDegrees(it.latitude_i ?: 0) }

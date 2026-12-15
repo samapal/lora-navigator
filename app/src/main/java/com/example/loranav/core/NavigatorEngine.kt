@@ -22,7 +22,7 @@ class NavigatorEngine {
     private val beacon = BeaconTracker()
 
     /** Выбранный узел-маяк (node num); остальные пакеты игнорируются. */
-    var selectedNode: Int? = null
+    var selectedNode: Long? = null
 
     var own: OwnFix? = null
         private set
@@ -78,7 +78,7 @@ class NavigatorEngine {
     }
 
     fun onSample(s: MeshSample, nowMs: Long = System.currentTimeMillis()) {
-        if (s.nodeNum != selectedNode) return
+        if (s.nodeNum.toLong() != selectedNode) return
         // Не наш канал геометрии и не прямые замеры — в фильтр не берём
         if (s.viaMqtt) return
         if (s.hops > 0) {

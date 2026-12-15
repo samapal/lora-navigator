@@ -231,15 +231,42 @@ $('blind').onclick=async function(){
 /* ---------- modules, prefetch, sensor ---------- */
 var CR=/(-?\d{1,3}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/;
 function nodeUI(){var d=$('nd'),ids=Object.keys(nodes);if(!ids.length)return;d.innerHTML='';ids.sort(function(a,b){return(nodes[b].r||-999)-(nodes[a].r||-999)}).forEach(function(id){var n=nodes[id],b=document.createElement('button');b.textContent=id+(n.r!=null?' · '+n.r+' дБм':'')+(n.lat!=null?' · 📍':'')+(Date.now()-n.t>30000?' · давно':'');if(id===sel)b.className='on';b.onclick=function(){pick(id)};d.appendChild(b)})}
-function pick(id){sel=id;var n=nodes[id]||(nodes[id]={id:id,t:Date.now()});rssiHW=n.r!=null?n.r:null;rssiT=Date.now();nodeUI();
+function pick(id){
+  console.log('🎯 pick:', id, 'nodes:', Object.keys(nodes));
+  sel=id;var n=nodes[id]||(nodes[id]={id:id,t:Date.now()});rssiHW=n.r!=null?n.r:null;rssiT=Date.now();nodeUI();
+  // Обновляем поле ввода и синхронизируем с нативным движком
+  $('nid').value=id;
+  console.log('📤 Sending selectNode to Android:', id);
+  if(window.Android&&Android.cmd){Android.cmd('selectNode',id)}
   if(n.lat!=null){setTarget(n.lat,n.lon);return}
   tgt=null;blind=true;ai=true;PS=null;route=null;planTo=null;est2=null;
   if(A)st('ИИ ИЩЕТ '+id+' ПО СИГНАЛУ — ИДИТЕ ПО СТРЕЛКЕ');else if(me.lat!=null)loadArea(me.lat,me.lon);else st('ВЫБРАН '+id+': введите координаты района или включите «МОЯ ПОЗИЦИЯ»')}
 function nodeUpd(id,la,lo,r){if(!nodes[id]&&Object.keys(nodes).length>=40)return;if(la!=null&&(Math.abs(la)>90||Math.abs(lo)>180))la=lo=null;var n=nodes[id]||(nodes[id]={id:id});n.t=Date.now();if(r!=null)n.r=r;if(la!=null){n.lat=la;n.lon=lo}
-  if(sel===null){pick(id);return}
+  // НЕ выбираем автоматически — пользователь сам нажимает «ИСКАТЬ»
   if(id===sel){if(r!=null){rssiHW=r;rssiT=Date.now()}if(la!=null&&(!tgt||Math.abs(tgt.lat-la)>2e-5||Math.abs(tgt.lon-lo)>2e-5))setTarget(la,lo)}
   nodeUI()}
-$('nset').onclick=function(){var v=$('nid').value.trim();if(v)pick(v)};
+var searchMode=false;
+$('nset').onclick=function(){
+  var v=$('nid').value.trim();
+  console.log('🔍 ИСКАТЬ clicked, value:', v);
+  if(v){
+    // Если введено значение — выбираем узел
+    pick(v);
+  } else {
+    // Пустое поле — обнаружение узлов
+    if(searchMode){
+      // Повторное нажатие — скрываем список
+      searchMode=false;
+      $('nd').innerHTML='<span class="dim">пока не слышно ни одного</span>';
+      st('СПИСОК СКРЫТ');
+    } else {
+      searchMode=true;
+      st('ОБНАРУЖЕНИЕ УЗЛОВ В ЭФИРЕ…');
+      $('nd').innerHTML='<span class="dim">опрашиваю узлы…</span>';
+      if(window.Android&&Android.cmd){Android.cmd('pingAll','')}
+    }
+  }
+};
 var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m)setTarget(+m[1],+m[2])},700)});
 $('pre').onclick=async function(){
   var m=$('ll').value.match(CR),la,lo;if(m){la=+m[1];lo=+m[2]}else if(me.lat!=null){la=me.lat;lo=me.lon}else if(tgt){la=tgt.lat;lo=tgt.lon}else{st('ВВЕДИТЕ КООРДИНАТЫ ЦЕНТРА РАЙОНА ИЛИ ВКЛЮЧИТЕ «МОЯ ПОЗИЦИЯ»');return}
@@ -354,7 +381,22 @@ window.LN={
     list.forEach(function(d){var b=document.createElement('button');
       b.textContent=(d.nodeName||d.name)+(d.rssi!=null?' · '+d.rssi+' дБм':'');
       b.onclick=function(){Android.cmd('connectBle',d.address);st('ПОДКЛЮЧЕНИЕ BLE '+d.address+'…')};
-      row.appendChild(b)})}
+      row.appendChild(b)})},
+  /* Синхронизация состояния из нативного движка */
+  onState:function(state){
+    // Обновляем статус связи
+    if(state.connection){st(state.connection)}
+    // Обновляем список онлайн-узлов в панели 02
+    if(state.nodes&&state.nodes.length>0&&searchMode){
+      var row=$('nd');row.innerHTML='';
+      state.nodes.forEach(function(n){
+        var b=document.createElement('button');
+        b.textContent=n.name||n.id;
+        if(n.id===sel)b.className='on';
+        b.onclick=function(){pick(n.id)};
+        row.appendChild(b)});
+    }
+  }
 };
 })();
 </script><script src="bridge.js"></script></body></html>

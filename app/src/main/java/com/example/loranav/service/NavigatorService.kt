@@ -14,6 +14,7 @@ import android.location.LocationManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,8 +36,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val TAG = "NavigatorService"
 
 /**
  * Foreground-сервис: держит radio-линк (BLE/USB), GPS и движок пеленга,
@@ -60,7 +65,7 @@ class NavigatorService : Service() {
         val nav: NavState? = null,
         val nodes: List<MeshNode> = emptyList(),
         val heading: Double? = null,
-        val selected: Int? = null,
+        val selected: Long? = null,
         val ownPosFix: OwnFix? = null,
     )
 
@@ -70,6 +75,9 @@ class NavigatorService : Service() {
     private var tickerJob: Job? = null
     private var locationManager: LocationManager? = null
     private var gpsListener: LocationListener? = null
+    private var autoConnectJob: Job? = null
+    /** Пользователь отключился вручную — автоподключение не навязываем. */
+    private var autoConnectStopped = false
 
     /** Колбэки для UI: список BLE-станций в эфире и найденные USB-порты. */
     var onBleResults: ((List<BleCandidate>) -> Unit)? = null
@@ -88,8 +96,61 @@ class NavigatorService : Service() {
         wireFlows()
         startTicker()
         startGps()
+        autoConnectBonded()
         // Сервис стартует в foreground из MainActivity ПОСЛЕ runtime-разрешений
         // (иначе на Android 14+ SecurityException при типе connectedDevice).
+    }
+
+    /**
+     * Автоподключение при запуске: ищем среди забондированных в ОС устройств
+     * тот, что сейчас вещает, и подключаемся без участия пользователя.
+     * Повторяем с паузой, пока не подключимся; после ручного «disconnect»
+     * не навязываемся до перезапуска сервиса.
+     */
+    private fun autoConnectBonded() {
+        autoConnectJob = scope.launch {
+            while (true) {
+                if (autoConnectStopped) return@launch
+                val status = link.status.value
+                if (status is LinkManager.Status.Connected || status is LinkManager.Status.Connecting) {
+                    delay(5_000)
+                    continue
+                }
+                val address = findBondedRadio()
+                if (address != null) {
+                    pushUiState(connection = "BLE $address — подключение…")
+                    runCatching {
+                        val pair = RadioTransports.bleByAddress(address)
+                        link.connect(pair.first, pair.second, "BLE $address")
+                    }.onFailure {
+                        pushUiState(connection = "автоподключение: узел не в эфире, повтор…")
+                    }
+                }
+                delay(if (address != null) 10_000 else AUTOCONNECT_RETRY_MS)
+            }
+        }
+    }
+
+    /**
+     * Забондированные станции, которые реально вещают: сначала кэш скана,
+     * иначе одно скан-окно в поиске рекламы любой спаренной станции.
+     */
+    private suspend fun findBondedRadio(): String? {
+        if (!MeshtasticBle().hasScanPermissions(this)) return null
+        val bonded = RadioTransports.bondedBle(this)
+        if (bonded.isEmpty()) return null
+        val addrs = bonded.map { it.address.uppercase() }.toSet()
+        // 1) Уже слышали в эфире за последнюю минуту — подключаемся без скана
+        val cached = RadioTransports.recentBroadcastAddress(addrs)
+        if (cached != null) return cached
+        // 2) Скан-окно: ждём рекламу любой спаренной станции
+        return try {
+            withTimeoutOrNull(BONDED_SCAN_WINDOW_MS) {
+                ble.scan().first { it.address.uppercase() in addrs }
+            }?.address
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -164,14 +225,19 @@ class NavigatorService : Service() {
         link.connect(identity, provider, "USB $portName")
     }
 
-    fun disconnect() = runIo { link.disconnect() }
+    fun disconnect() = runIo {
+        autoConnectStopped = true
+        link.disconnect()
+    }
 
     /** Выбрать маяк; запускает авто-пинги (want_response раз в 12 с). */
-    fun selectNode(nodeNum: Int?) {
+    fun selectNode(nodeNum: Long?) {
+        Log.d(TAG, "🎯 selectNode: $nodeNum")
         engine.selectedNode = nodeNum
         engine.resetForNode()
         link.stopPings()
         if (nodeNum != null) link.startPingLoop(nodeNum)
+        Log.d(TAG, "🎯 selectedNode set to: ${engine.selectedNode}")
     }
 
     fun pingNow() {
@@ -181,6 +247,12 @@ class NavigatorService : Service() {
     fun startScan360() = engine.scan.start()
 
     fun stopScan360() = engine.scan.finish()
+
+    /** Активно опросить все известные узлы — они ответят и появятся в online-списке. */
+    fun pingAllNodes() {
+        Log.d(TAG, "📡 pingAllNodes: starting discovery of ${link.allNodes.value.size} nodes")
+        link.pingAllNodes()
+    }
 
     fun setHeading(deg: Double) = engine.setHeading(deg)
 
@@ -311,5 +383,11 @@ class NavigatorService : Service() {
     companion object {
         private const val CHANNEL_ID = "nav_channel"
         private const val NOTIF_ID = 1
+
+        /** Пауза между попытками автоподключения, когда спаренных станций нет в эфире. */
+        private const val AUTOCONNECT_RETRY_MS = 15_000L
+
+        /** Окно скана в поиске рекламы спаренной станции. */
+        private const val BONDED_SCAN_WINDOW_MS = 12_000L
     }
 }

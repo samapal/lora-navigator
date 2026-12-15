@@ -15,6 +15,7 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -28,11 +29,14 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.example.loranav.core.NavState
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
+
 import com.example.loranav.service.NavigatorService
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+private const val TAG = "MainActivity"
 
 /**
  * Точка входа: WebView с tma.html + мост [Bridge] ↔ [NavigatorService].
@@ -312,12 +316,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         else service?.listUsbPorts()
                     }
                     "disconnect" -> service?.disconnect()
-                    "selectNode" -> {
-                        // arg — hex-id вида !ab12cd34 или короткое имя
-                        val num = arg.removePrefix("!").toLongOrNull(16)?.toInt()
-                        if (num != null) service?.selectNode(num) else toast("Неверный ID узла: $arg")
-                    }
+                    "selectNode" -> selectById(arg)
                     "pingNow" -> service?.pingNow()
+                    "pingAll" -> service?.pingAllNodes()
                     "scan360Start" -> service?.startScan360()
                     "scan360Stop" -> service?.stopScan360()
                     "calibrate" -> {
@@ -332,6 +333,64 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     else -> toast("Неизвестная команда: $command")
                 }
             }
+        }
+    }
+
+    /**
+     * Выбор маяка-узла из строки «ID искомого модуля».
+     * Порядок разбора СТРОГО по форматам Meshtastic:
+     *  1) !ab12cd34 — hex-id с префиксом «!»;
+     *  2) 12345678 — десятичный node num (БЕЗ префикса всегда число!
+     *     раньше hex пробовался первым и «64385079» парсилось как 0x64385079 —
+     *     движок ждал пакеты от несуществующего маяка);
+     *  3) имя узла (короткое/длинное) из node-db пеленгатора.
+     */
+    private fun selectById(raw: String) {
+        Log.d(TAG, "🔍 selectById: '$raw'")
+        val svc = service
+        if (svc == null) {
+            Log.w(TAG, "⚠️  Service is null")
+            toast("Связь ещё не установлена")
+            return
+        }
+        val arg = raw.trim()
+        if (arg.isEmpty()) {
+            Log.w(TAG, "⚠️  Empty arg")
+            toast("Введите ID узла")
+            return
+        }
+        // 1) hex-id строго с префиксом «!»
+        if (arg.startsWith("!")) {
+            val hexStr = arg.removePrefix("!")
+            Log.d(TAG, "🔍 Parsing hex: '$hexStr'")
+            val byHex = hexStr.toLongOrNull(radix = 16)
+            if (byHex != null) {
+                Log.d(TAG, "✅ Parsed hex '$hexStr' -> $byHex (0x${byHex.toString(16).uppercase()})")
+                svc.selectNode(byHex)
+                return
+            }
+            Log.w(TAG, "❌ Failed to parse hex: '$hexStr'")
+            toast("Неверный ID узла: $arg")
+            return
+        }
+        // 2) десятичный node num
+        val byNum = arg.toLongOrNull()
+        if (byNum != null) {
+            Log.d(TAG, "✅ Parsed decimal: '$arg' -> $byNum")
+            svc.selectNode(byNum)
+            return
+        }
+        // 3) имя узла из node-db (короткое или длинное)
+        val node = svc.link.allNodes.value.values.firstOrNull {
+            it.shortName.equals(arg, true) || it.longName.equals(arg, true)
+        }
+        if (node != null) {
+            Log.d(TAG, "✅ Found node by name: ${node.hexId} (${node.longName})")
+            svc.selectNode(node.id.toLong())
+            toast("Маяк: " + (node.longName ?: node.shortName))
+        } else {
+            Log.w(TAG, "❌ Node not found: '$arg'")
+            toast("Узел «$arg» не найден — нажмите ИСКАТЬ и выберите из списка")
         }
     }
 }
