@@ -1,0 +1,158 @@
+package com.example.loranav.core
+
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.pow
+
+/**
+ * Модель пути «лог-дистанция»:  RSSI(d) = rssi1m − 10·n·log10(d).
+ *
+ * Константы calibrуются полевой калибровкой (тест-план: 10/30/100/300/800 м,
+ * по 5 пакетов на точке, регрессия RSSI vs log d). До калибровки — значения по умолчанию
+ * для пары «Gizont 2.5 dBi (маяк) + штатный штырь (пеленгатор)», rssi1m ≈ −30 дБм.
+ */
+data class RssiCalibration(
+    /** Уровень на 1 метре, дБм (в себя свёрнуты мощности передатчика и усила антенн). */
+    var rssi1m: Double = -30.0,
+    /** Показатель затухания: 2.0 — открытое поле, 3.2 — смешанный лес, 4.0 — застройка. */
+    var n: Double = 3.0,
+    /** Реальный разброс измерений, дБ (σ_r). */
+    var sigmaR: Double = 6.0,
+) {
+    fun predict(distM: Double): Double = rssi1m - 10.0 * n * log10(max(distM, 1.0))
+
+    fun distanceFrom(rssiDb: Double): Double =
+        10.0.pow((rssi1m - rssiDb) / (10.0 * n))
+
+    companion object {
+        /** Выше этого уровня отчёт RSSI (SX1262) насыщается — дистанция по нему не считается. */
+        const val SATURATION_DBM = -40.0
+
+        /** Порог ближней зоны: градиент становится шумным, переходим к «шаг-и-сравнение». */
+        const val CLOSE_DBM = -55.0
+    }
+}
+
+/** Экспоненциальный сглаживатель RSSI (EMA, α≈0.35 — как в HTML-прототипе). */
+class RssiSmoother(private val alpha: Double = 0.35) {
+    private var value: Double? = null
+
+    fun step(x: Double): Double {
+        val prev = value
+        value = if (prev == null) x else prev + alpha * (x - prev)
+        return value!!
+    }
+
+    val current: Double? get() = value
+    fun reset() { value = null }
+}
+
+/**
+ * Трекер градиента по пройденному пути (МНК по метрам, а не по секундам).
+ *
+ * Аппроксимирует rssi = a + b·east + c·north по сэмплам, разнесённым на ≥ minBaseM
+ * пройденных метров; вектор (b, c) — направление роста сигнала.
+ *
+ * Реальность (конус градиента на всенаправленных): градиент достоверен лишь внутри
+ * ~100–250 м от цели — наружу [estimate] помечает результат как недостоверный.
+ */
+class GradientTracker(private val minBaseM: Double = 25.0, private val maxAgeSamples: Int = 40) {
+
+    class Sample(val pathM: Double, val rssi: Double, val east: Double, val north: Double)
+
+    private val samples = ArrayDeque<Sample>()
+
+    /** База градиента в режиме CLOSE (шаг-и-сравнение): короче. */
+    fun reset() { samples.clear() }
+
+    fun add(sample: Sample) {
+        samples.addLast(sample)
+        while (samples.size > maxAgeSamples) samples.removeFirst()
+    }
+
+    data class Gradient(
+        /** Пеленг на рост сигнала, градусы. */
+        val bearingDeg: Double,
+        /** Величина градиента, дБ/м. */
+        val gainDbPerM: Double,
+        /** База, на которой посчитано, метры. */
+        val baseM: Double,
+        /** Изменение сигнала на базе, дБ. */
+        val deltaDb: Double,
+        /** |∇|·база ≥ 2σ_r — направлению можно верить. */
+        val reliable: Boolean,
+    )
+
+    fun estimate(sigmaR: Double): Gradient? {
+        if (samples.size < 3) return null
+        val first = samples.first()
+        val last = samples.last()
+        val base = last.pathM - first.pathM
+        if (base < minBaseM) return null
+
+        // Нормальные уравнения МНК для rssi = a + b·e + c·n
+        var n = 0.0; var se = 0.0; var sn = 0.0
+        var see = 0.0; var sen = 0.0; var snn = 0.0
+        var sy = 0.0; var sey = 0.0; var sny = 0.0
+        for (s in samples) {
+            n += 1.0; se += s.east; sn += s.north
+            see += s.east * s.east; sen += s.east * s.north; snn += s.north * s.north
+            sy += s.rssi; sey += s.east * s.rssi; sny += s.north * s.rssi
+        }
+        val sol = solve3(
+            doubleArrayOf(n, se, sn, se, see, sen, sn, sen, snn),
+            doubleArrayOf(sy, sey, sny),
+        ) ?: return null
+        val (b, c) = Pair(sol[0], sol[1])
+        val gain = hypot(b, c)
+        val bearing = (Math.toDegrees(atan2(b, c)) + 360.0) % 360.0
+        // Оценка Δ на базе: проекция градиента на смещение конец-конец
+        val delta = b * (last.east - first.east) + c * (last.north - first.north)
+        return Gradient(
+            bearingDeg = bearing,
+            gainDbPerM = gain,
+            baseM = base,
+            deltaDb = delta,
+            reliable = gain * base >= 2.0 * sigmaR,
+        )
+    }
+
+    /**
+     * «Теневой клин»: если за ≥ dropBaseM пути сигнал упал на ≥ dropDb —
+     * цель лежит в полуплоскости, противоположной направлению движения.
+     * Возвращает азимут движения, после которого сигнал упал (клин «за спиной» цели),
+     * либо null.
+     */
+    fun detectShadowDrop(dropDb: Double = 3.0, dropBaseM: Double = 15.0): Double? {
+        val last = samples.lastOrNull() ?: return null
+        val ref = samples.firstOrNull { last.pathM - it.pathM in dropBaseM..(dropBaseM * 3) } ?: return null
+        if (last.rssi - ref.rssi > -dropDb) return null
+        // Направление движения между этими точками (в системе ENU: atan2(Δeast, Δnorth))
+        val brg = (Math.toDegrees(atan2(last.east - ref.east, last.north - ref.north)) + 360.0) % 360.0
+        return brg
+    }
+
+    /** Решение системы 3x3 (Гаусс с Partial Pivoting). */
+    private fun solve3(a: DoubleArray, rhs: DoubleArray): DoubleArray? {
+        val m = arrayOf(
+            doubleArrayOf(a[0], a[1], a[2], rhs[0]),
+            doubleArrayOf(a[3], a[4], a[5], rhs[1]),
+            doubleArrayOf(a[6], a[7], a[8], rhs[2]),
+        )
+        for (col in 0..2) {
+            var piv = col
+            for (r in col + 1..2) if (abs(m[r][col]) > abs(m[piv][col])) piv = r
+            if (abs(m[piv][col]) < 1e-9) return null
+            val t = m[col]; m[col] = m[piv]; m[piv] = t
+            for (r in 0..2) {
+                if (r == col) continue
+                val f = m[r][col] / m[col][col]
+                for (k in col..3) m[r][k] -= f * m[col][k]
+            }
+        }
+        return doubleArrayOf(m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2])
+    }
+}

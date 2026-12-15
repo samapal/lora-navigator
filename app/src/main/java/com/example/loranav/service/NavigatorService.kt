@@ -1,0 +1,311 @@
+package com.example.loranav.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.widget.Toast
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.example.loranav.core.MeshNode
+import com.example.loranav.core.NavState
+import com.example.loranav.core.OwnFix
+import com.example.loranav.mesh.BleCandidate
+import com.example.loranav.mesh.LinkManager
+import com.example.loranav.mesh.MeshtasticBle
+import com.example.loranav.mesh.MeshtasticUsb
+import com.example.loranav.mesh.RadioTransports
+import com.example.loranav.core.NavigatorEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground-сервис: держит radio-линк (BLE/USB), GPS и движок пеленга,
+ * пока экран телефона выключен (Android 14+: тип connectedDevice|location обязателен).
+ */
+class NavigatorService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val link = LinkManager(scope)
+    val engine = NavigatorEngine()
+    private val ble = MeshtasticBle()
+    private lateinit var usb: MeshtasticUsb
+
+    /**
+     * @property ownPosFix координаты УЗЛА, к которому подключён пеленгатор
+     *   (Position из его пакетов) — это и есть «моя позиция» для поиска маяка,
+     *   если телефон не имеет собственного GPS-фикса.
+     */
+    data class UiState(
+        val connection: String = "нет связи",
+        val nav: NavState? = null,
+        val nodes: List<MeshNode> = emptyList(),
+        val heading: Double? = null,
+        val selected: Int? = null,
+        val ownPosFix: OwnFix? = null,
+    )
+
+    private val _uiState = MutableStateFlow(UiState())
+    val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    private var tickerJob: Job? = null
+    private var locationManager: LocationManager? = null
+    private var gpsListener: LocationListener? = null
+
+    /** Колбэки для UI: список BLE-станций в эфире и найденные USB-порты. */
+    var onBleResults: ((List<BleCandidate>) -> Unit)? = null
+    var onUsbPorts: ((List<String>) -> Unit)? = null
+
+    inner class NavBinder : Binder() {
+        val service: NavigatorService get() = this@NavigatorService
+    }
+
+    override fun onBind(intent: Intent?): IBinder = NavBinder()
+
+    override fun onCreate() {
+        super.onCreate()
+        usb = MeshtasticUsb(this)
+        createChannel()
+        wireFlows()
+        startTicker()
+        startGps()
+        // Сервис стартует в foreground из MainActivity ПОСЛЕ runtime-разрешений
+        // (иначе на Android 14+ SecurityException при типе connectedDevice).
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android 14+ требует startForeground() из onStartCommand; на более старых
+        // тип FGS не нужен. При отказе (нет прав BT) не роняем приложение.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { startForegroundCompatInternal() }
+                .onFailure { toast("foreground: ${it.message}") }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        tickerJob?.cancel()
+        stopGps()
+        scope.launch { link.disconnect() }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    fun startForegroundCompat() = startForegroundCompatInternal()
+
+    // ── Публичные команды (вызываются из Activity через binder) ─────────────
+
+    fun connectBleByAddress(address: String) = runIo {
+        val (identity, provider) = RadioTransports.bleByAddress(address)
+        link.connect(identity, provider, "BLE $address")
+    }
+
+    /** Сканировать BLE [timeoutMs] и вернуть только реально вещающие станции. */
+    fun scanBle(timeoutMs: Long = 10000) {
+        scope.launch {
+            val list = mutableListOf<BleCandidate>()
+            val seen = mutableSetOf<String>()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            runCatching {
+                ble.scan().collect { r ->
+                    if (seen.add(r.address)) {
+                        val known = link.allNodes.value.values.firstOrNull {
+                            it.longName?.contains(r.name.orEmpty(), true) == true
+                        }
+                        list += BleCandidate(
+                            name = r.name ?: "Meshtastic",
+                            address = r.address,
+                            rssi = r.rssi,
+                            nodeName = known?.longName ?: known?.shortName,
+                            hasPosition = known?.lat != null,
+                        )
+                    }
+                    if (System.currentTimeMillis() > deadline) throw CancellationException()
+                }
+            }
+            onBleResults?.invoke(list)
+        }
+    }
+
+    /** Список USB-портов пеленгатора (для кнопки «USB, если Bluetooth выключен»). */
+    fun listUsbPorts() {
+        val ports = usb.listPorts()
+        onUsbPorts?.invoke(ports.map { it.name })
+        if (ports.isNotEmpty()) connectUsb(ports.first().name)
+    }
+
+    fun connectUsb(portName: String) = runIo {
+        val (identity, provider) = RadioTransports.usbSerial(this@NavigatorService, portName)
+        link.connect(identity, provider, "USB $portName")
+    }
+
+    fun disconnect() = runIo { link.disconnect() }
+
+    /** Выбрать маяк; запускает авто-пинги (want_response раз в 12 с). */
+    fun selectNode(nodeNum: Int?) {
+        engine.selectedNode = nodeNum
+        engine.resetForNode()
+        link.stopPings()
+        if (nodeNum != null) link.startPingLoop(nodeNum)
+    }
+
+    fun pingNow() {
+        engine.selectedNode?.let { link.startPingLoop(it) }
+    }
+
+    fun startScan360() = engine.scan.start()
+
+    fun stopScan360() = engine.scan.finish()
+
+    fun setHeading(deg: Double) = engine.setHeading(deg)
+
+    fun setCalibration(rssi1m: Double, n: Double) {
+        engine.calibration.rssi1m = rssi1m
+        engine.calibration.n = n
+    }
+
+    fun usbManager(): MeshtasticUsb = usb
+
+    // ── Внутреннее ──────────────────────────────────────────────────────────
+
+    private inline fun runIo(crossinline block: suspend () -> Unit) {
+        scope.launch { runCatching { block() }.onFailure { toast("линк: ${it.message}") } }
+    }
+
+    private fun wireFlows() {
+        scope.launch {
+            link.samples.collect { sample ->
+                engine.onSample(sample)
+                // «Моя позиция»: позиция подключённого узла-пеленгатора из его пакетов
+                sample.position?.let { p ->
+                    if (p.lat != 0.0 || p.lon != 0.0) {
+                        pushUiState(ownPosFix = OwnFix(p.lat, p.lon, 20f, 0f, System.currentTimeMillis()))
+                    }
+                }
+                pushUiState()
+            }
+        }
+        scope.launch {
+            link.onlineNodes.collect { nodes ->
+                pushUiState(nodes = nodes)
+            }
+        }
+        scope.launch {
+            link.status.collect { st ->
+                pushUiState(connection = st.toString())
+            }
+        }
+    }
+
+    private fun startTicker() {
+        tickerJob = scope.launch {
+            while (true) {
+                engine.tick()
+                pushUiState()
+                delay(1000)
+            }
+        }
+    }
+
+    private fun pushUiState(
+        connection: String? = null,
+        nodes: List<MeshNode>? = null,
+        ownPosFix: OwnFix? = null,
+    ) {
+        val cur = _uiState.value
+        _uiState.value = cur.copy(
+            connection = connection ?: cur.connection,
+            nav = engine.state(),
+            nodes = nodes ?: cur.nodes,
+            heading = engine.headingDeg,
+            selected = engine.selectedNode,
+            ownPosFix = ownPosFix ?: cur.ownPosFix,
+        )
+    }
+
+    private fun startGps() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        locationManager = lm
+        val listener = LocationListener { loc ->
+            engine.onOwnFix(
+                OwnFix(
+                    lat = loc.latitude,
+                    lon = loc.longitude,
+                    accuracyM = loc.accuracy,
+                    speedMps = if (loc.hasSpeed()) loc.speed else 0f,
+                    tsMs = loc.time,
+                )
+            )
+        }
+        gpsListener = listener
+        runCatching {
+            @Suppress("DEPRECATION")
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener)
+            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 10f, listener)
+        }
+    }
+
+    private fun stopGps() {
+        gpsListener?.let { runCatching { locationManager?.removeUpdates(it) } }
+        gpsListener = null
+        locationManager = null
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID, "Навигация поиска",
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+        }
+    }
+
+    private fun startForegroundCompatInternal() {
+        val notif: Notification = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("LoRa Navigator")
+            .setContentText("Поиск маяка…")
+            .setOngoing(true)
+            .build()
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        else 0
+        ServiceCompat.startForeground(this, NOTIF_ID, notif, type)
+    }
+
+    private fun toast(msg: String) {
+        runCatching { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "nav_channel"
+        private const val NOTIF_ID = 1
+    }
+}

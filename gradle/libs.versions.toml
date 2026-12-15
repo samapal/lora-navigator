@@ -1,0 +1,29 @@
+[versions]
+agp = "9.5.0"
+kotlin = "2.5.0"
+coroutines = "1.11.0"
+meshtasticSdk = "0.9.1"
+usbSerial = "3.12.0"
+coreKtx = "1.13.1"
+appcompat = "1.7.0"
+junit = "4.13.2"
+junitVersion = "1.1.5"
+espressoCore = "3.5.1"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
+junit = { group = "junit", name = "junit", version = "4.13.2" }
+androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
+androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version = "2.8.7" }
+meshtastic-sdk-bom = { group = "org.meshtastic", name = "sdk-bom", version.ref = "meshtasticSdk" }
+meshtastic-sdk-core = { group = "org.meshtastic", name = "sdk-core" }
+meshtastic-sdk-transport-ble = { group = "org.meshtastic", name = "sdk-transport-ble" }
+meshtastic-sdk-transport-serial = { group = "org.meshtastic", name = "sdk-transport-serial" }
+usb-serial-android = { group = "com.github.mik3y", name = "usb-serial-for-android", version.ref = "usbSerial" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }

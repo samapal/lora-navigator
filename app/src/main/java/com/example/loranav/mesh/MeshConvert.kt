@@ -1,0 +1,66 @@
+package com.example.loranav.mesh
+
+import com.example.loranav.core.LocSource
+import com.example.loranav.core.MeshNode
+import com.example.loranav.core.MeshPosition
+import com.example.loranav.core.MeshSample
+import org.meshtastic.proto.MeshPacket
+import org.meshtastic.proto.NodeInfo
+import org.meshtastic.proto.Position
+import org.meshtastic.sdk.PositionUtils
+import org.meshtastic.sdk.asPosition
+
+/**
+ * Конвертация protobuf-типов Meshtastic SDK (Wire, snake_case) в навигационные
+ * модели ядра. Держим всю Proto-зависимость здесь — ядро о протоколе не знает.
+ */
+object MeshConvert {
+
+    /** MeshPacket → MeshSample; null, если пакет не декодирован. */
+    fun toSample(p: MeshPacket): MeshSample? {
+        val d = p.decoded ?: return null
+        val hops = if (p.hop_start > 0) (p.hop_start - p.hop_limit).coerceAtLeast(0) else 0
+        val pos = runCatching { p.asPosition() }.getOrNull()?.let { toPosition(it) }
+        return MeshSample(
+            nodeNum = p.from,
+            // rx_rssi лежит на MeshPacket (не в Data!) и вне шифрта — пеленгуем
+            // даже узел с неизвестным ключом канала
+            rssiDb = p.rx_rssi,
+            snr = p.rx_snr.toDouble(),
+            hops = hops,
+            viaMqtt = p.via_mqtt,
+            portNum = d.portnum.value,
+            position = pos,
+            rxTimeSec = (p.rx_time ?: 0).toLong(),
+        )
+    }
+
+    private fun toPosition(p: Position): MeshPosition = MeshPosition(
+        lat = PositionUtils.intToDegrees(p.latitude_i ?: 0),
+        lon = PositionUtils.intToDegrees(p.longitude_i ?: 0),
+        altM = p.altitude ?: 0,
+        timeSec = p.time.toLong(),
+        // В актуальном proto «свой GNSS маяка» — LOC_INTERNAL
+        source = when (p.location_source) {
+            Position.LocSource.LOC_INTERNAL -> LocSource.LOCAL
+            Position.LocSource.LOC_MANUAL -> LocSource.MANUAL
+            Position.LocSource.LOC_EXTERNAL -> LocSource.REMOTE
+            Position.LocSource.LOC_UNSET -> LocSource.UNSET
+        },
+        sats = p.sats_in_view,
+        precisionBits = p.precision_bits,
+    )
+
+    /** NodeInfo из node-db → MeshNode. */
+    fun toNode(n: NodeInfo): MeshNode = MeshNode(
+        id = n.num,
+        longName = n.user?.long_name?.takeIf { it.isNotBlank() },
+        shortName = n.user?.short_name?.takeIf { it.isNotBlank() },
+        lat = n.position?.let { PositionUtils.intToDegrees(it.latitude_i ?: 0) }
+            ?.takeIf { it != 0.0 },
+        lon = n.position?.let { PositionUtils.intToDegrees(it.longitude_i ?: 0) }
+            ?.takeIf { it != 0.0 },
+        lastHeardSec = n.last_heard.toLong(),
+        lastSnr = n.snr.toDouble(),
+    )
+}

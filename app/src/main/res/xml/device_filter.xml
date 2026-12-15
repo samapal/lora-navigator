@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- USB-устройства Meshtastic/Heltec: CP210x (ESP32-платы Heltec),
+     нативный USB Espressif (T114/Heltec V4 на S3), CH340, FTDI -->
+<resources>
+    <!-- Silicon Labs CP210x: Heltec V3/V4 c мостом -->
+    <usb-device vendor-id="4292" product-id="60064" /> <!-- 0x10C4:0xEA60 -->
+    <!-- Espressif native USB-Serial-JTAG (ESP32-S3/C3) -->
+    <usb-device vendor-id="12346" />                    <!-- 0x303A -->
+    <!-- WCH CH340/CH9102 -->
+    <usb-device vendor-id="6790" />                     <!-- 0x1A86 -->
+    <!-- FTDI -->
+    <usb-device vendor-id="1027" />                     <!-- 0x0403 -->
+</resources>
