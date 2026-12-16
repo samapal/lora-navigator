@@ -251,10 +251,10 @@ function nodeUpd(id,la,lo,r){if(!nodes[id]&&Object.keys(nodes).length>=40)return
   if(id===sel){if(r!=null){rssiHW=r;rssiT=Date.now()}if(la!=null&&(!tgt||Math.abs(tgt.lat-la)>2e-5||Math.abs(tgt.lon-lo)>2e-5))setTarget(la,lo)}
   nodeUI()}
 $('nset').onclick=function(){
-  var v=$('nid').value.trim();
-  /* Пустое поле = «показать онлайн-модули». В WebView список ведёт bridge.js
-     (LN.onSearchRequest), в браузере — локальный симулятор nodeUI(). */
-  if(v){pick(v);return}
+  /* ИСКАТЬ всегда показывает/скрывает список онлайн-модулей. Раньше непустое поле
+     означало «выбрать маяк», и кнопка «переставала работать»: поле оставалось
+     заполненным, и клик уходил в pick() вместо списка. Ручной выбор — кнопка
+     «ВЫБРАТЬ», которую создаёт bridge.js. */
   if(window.LN&&LN.onSearchRequest){LN.onSearchRequest();return}
   st('ВВЕДИТЕ ID МОДУЛЯ ИЛИ НАЖМИТЕ ИСКАТЬ С ПУСТЫМ ПОЛЕМ');
 };

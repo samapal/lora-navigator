@@ -310,6 +310,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     inner class Bridge {
         @JavascriptInterface
         fun cmd(command: String, arg: String) {
+            Log.d(TAG, "🕵️ cmd('$command', '$arg')", Throwable("cmd-trace"))
             runOnUiThread {
                 when (command) {
                     "scanBle" -> {

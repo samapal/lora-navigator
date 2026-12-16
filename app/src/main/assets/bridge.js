@@ -24,6 +24,9 @@
   var ownName = null;
   /* Номер выбранного маяка (node num) — приходит из нативного движка. */
   var selectedNum = null;
+  /* Последняя строка статуса линка: печатаем только при изменении, чтобы
+     статус «МАЯК: … — иду по пеленгу» не затирался каждую секунду. */
+  var lastConn = null;
   /* Симуляторный список узлов отключён: панелью 02 владеет bridge.js. */
   LN.simNodes = true;
 
@@ -43,10 +46,20 @@
   function renderNodes() {
     var box = $('nodesLive');
     if (!box || !listShown) return;
-    var sig = nodesTotal + '|' + onlineSig();
+    var sig = selectedNum + '|' + nodesTotal + '|' + onlineSig();
     if (sig === lastSig) return;
     lastSig = sig;
     box.innerHTML = '';
+
+    /* Строка сброса: пока маяк выбран, у пользователя должна быть кнопка
+       «stop пеленговать» — иначе он залипает на нём. */
+    if (selectedNum != null) {
+      var clr = document.createElement('button');
+      clr.textContent = '✕ сбросить маяк ' + (knownNodes[selectedNum]?.name || ('!' + selectedNum.toString(16)));
+      clr.title = 'Остановить пеленг и авто-пинги';
+      clr.onclick = function () { clearBeacon(); };
+      box.appendChild(clr);
+    }
 
     var head = document.createElement('span');
     head.className = 'dim';
@@ -84,23 +97,40 @@
   function sel() { try { return LN.getSelected(); } catch (e) { return null; } }
 
   var lastSig = '';
-
   /* ── Выбор маяка ───────────────────────────────────────────────────────── */
+
+  /** Остановить пеленг и авто-пинги (кнопка «✕ сбросить маяк»). */
+  function clearBeacon() {
+    cmd('clearNode');
+    selectedNum = null;
+    var f = $('nid');
+    if (f) f.value = '';
+    lastSig = '';
+    renderNodes();
+    LN.status('МАЯК СБРОШЕН — нажмите ИСКАТЬ и выберите модуль');
+  }
+
+  /** Ручной выбор маяка по ID из поля «ID искомого модуля» (кнопка «ВЫБРАТЬ»). */
+  function pickFromField() {
+    var el = $('nid');
+    var v = el ? el.value.trim() : '';
+    if (!v) { LN.status('ВВЕДИТЕ ID МОДУЛЯ: !ab12cd34 или имя узла'); return; }
+    /* pick() разбирает ID в нативе (hex / decimal / имя) и сам шлёт selectNode */
+    LN.pick(v);
+    var known = null;
+    onlineNodes.forEach(function (n) { if (n.id === v) known = n; });
+    if (known) { selectedNum = known.num; lastSig = ''; renderNodes(); }
+    LN.status('МАЯК ВЫБРАН ПО ВВЕДЁННОМУ ID: ' + v);
+  }
 
   function selectNode(n) {
     /* Повторное нажатие на текущего маяка = сброс выбора (пеленг останавливается). */
     if (n.num != null && n.num === selectedNum) {
-      cmd('clearNode');
-      selectedNum = null;
-      var idField = $('nid');
-      if (idField) idField.value = '';
-      lastSig = '';
-      renderNodes();
-      LN.status('МАЯК СБРОШЕН — выберите модуль в списке');
+      clearBeacon();
       return;
     }
-    var idField2 = $('nid');
-    if (idField2) idField2.value = n.id;
+    var idField = $('nid');
+    if (idField) idField.value = n.id;
     /* Список оставляем открытым: выбранный маяк подсвечивается в нём же. */
     selectedNum = n.num != null ? n.num : selectedNum;
     lastSig = '';
@@ -190,6 +220,20 @@
     panel.parentNode.insertBefore(live, panel.nextSibling);
   }
 
+  /* «ВЫБРАТЬ» — единственный способ выбрать маяк по вручную введённому ID.
+     «ИСКАТЬ» теперь занята списком онлайн-модулей, поэтому двойного смысла
+     у кнопки больше нет (именно из-за него кнопка «переставала работать»). */
+  var nidField = $('nid');
+  if (nidField && nidField.parentNode) {
+    var pickBtn = document.createElement('button');
+    pickBtn.id = 'nidPick';
+    pickBtn.textContent = 'Выбрать';
+    pickBtn.onclick = function () { pickFromField(); };
+    nidField.parentNode.insertBefore(pickBtn, $('nset'));
+    /* Enter в поле = тот же выбор */
+    nidField.addEventListener('keydown', function (e) { if (e.key === 'Enter') pickFromField(); });
+  }
+
   /* ── Приём состояния от Kotlin ──────────────────────────────────────────── */
 
   function setScale(q, trend) {
@@ -205,7 +249,12 @@
 
   LN.onState = function (s) {
     if (!s) return;
-    if (s.connection) LN.status('ЛИНК: ' + s.connection);
+    /* Статус линка — только при изменении: иначе он затирает сообщение
+       «МАЯК: … — иду по пеленгу» каждую секунду (tick приходит часто). */
+    if (s.connection && s.connection !== lastConn) {
+      lastConn = s.connection;
+      LN.status('ЛИНК: ' + s.connection);
+    }
 
     /* Список онлайн-модулей приходит уже отсортированным нативно */
     if (Array.isArray(s.nodes)) {
@@ -223,23 +272,21 @@
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
 
     /* Синхронизация выбранного маяка. ВАЖНО: только отражаем состояние.
-       pick() (режим поиска, цели, пины) вызываем ИСКЛЮЧИТЕЛЬНО по действию
-       пользователя: раньше здесь был LN.pick(sid), и это давало два бага —
-       1) пока жив сервис (он переживает перезапуск Activity) маяк из прошлой
-          сессии «захватывался» сам при каждом открытии экрана;
-       2) pick() дублировал команду selectNode в натив второй раз. */
+       1) pick() (режим поиска, цели, пины) зовём ИСКЛЮЧИТЕЛЬНО по действию
+          пользователя — иначе маяк из прошлой сессии «захватывался» сам;
+       2) поле «ID искомого модуля» НЕ трогаем: сервис переживает свайп приложения
+          из recents, и ежесекундная запись прошлой ноды в поле ломала кнопку
+          ИСКАТЬ — пользователь очищал поле, натив возвращал номер обратно,
+          и следующий клик уходил в pick(v) вместо показа списка. */
     if (s.selected != null) {
       if (s.selected !== selectedNum) {
         selectedNum = s.selected;
         lastSig = '';
         renderNodes();
         var known = knownNodes[s.selected];
-        LN.status('ПРОДОЛЖАЮ ПЕЛЕНГ: ' + (known ? known.name : ('!' + selectedNum.toString(16))) +
-          ' — чтобы сменить маяк, выберите модуль в списке');
+        LN.status('В ЭФИРЕ ВЫБРАН МАЯК: ' + (known ? known.name : ('!' + selectedNum.toString(16))) +
+          ' — нажмите ИСКАТЬ, чтобы сменить его');
       }
-      var sid = '!' + ('00000000' + s.selected.toString(16)).slice(-8);
-      var idField = $('nid');
-      if (idField && idField.value !== sid) idField.value = sid;
     } else if (selectedNum != null) {
       selectedNum = null;
       lastSig = '';
