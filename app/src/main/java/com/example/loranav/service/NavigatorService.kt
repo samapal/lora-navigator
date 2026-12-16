@@ -30,15 +30,20 @@ import com.example.loranav.core.NavigatorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "NavigatorService"
@@ -77,6 +82,13 @@ class NavigatorService : Service() {
 
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    /**
+     * Азимут: лёгкий поток на 10–20 Гц (стрелка компаса не дёргается), отдельно
+     * от тяжёлого onState с JSON узлов, который идёт раз в секунду.
+     */
+    private val _heading = MutableSharedFlow<Double>(extraBufferCapacity = 8)
+    val heading: SharedFlow<Double> = _heading.asSharedFlow()
 
     private var tickerJob: Job? = null
     private var locationManager: LocationManager? = null
@@ -160,11 +172,17 @@ class NavigatorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Android 14+ требует startForeground() из onStartCommand; на более старых
-        // тип FGS не нужен. При отказе (нет прав BT) не роняем приложение.
+        // Android 14+ требует startForeground() из onStartCommand. Тип FGS выбираем
+        // по фактически выданным разрешениям (extras от MainActivity):
+        //  - нет BLUETOOTH_CONNECT → тип location (без SecurityException);
+        //  - нет и локации → не стартуем FGS вовсе (сервис живёт только по bind).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            runCatching { startForegroundCompatInternal() }
-                .onFailure { toast("foreground: ${it.message}") }
+            val btOk = intent?.getBooleanExtra(EXTRA_FGS_BT, false) == true
+            val locOk = intent?.getBooleanExtra(EXTRA_FGS_LOCATION, false) == true
+            if (btOk || locOk) {
+                runCatching { startForegroundCompatInternal(btOk, locOk) }
+                    .onFailure { toast("foreground: ${it.message}") }
+            }
         }
         return START_STICKY
     }
@@ -172,12 +190,18 @@ class NavigatorService : Service() {
     override fun onDestroy() {
         tickerJob?.cancel()
         stopGps()
-        scope.launch { link.disconnect() }
+        // BLE должен закрыться даже при отмене scope: disconnect в NonCancellable
+        // (иначе scope.cancel() убивал корутину до client.disconnect()).
+        runCatching {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                withContext(NonCancellable) { link.disconnect() }
+            }
+        }
         scope.cancel()
         super.onDestroy()
     }
 
-    fun startForegroundCompat() = startForegroundCompatInternal()
+    fun startForegroundCompat() = startForegroundCompatInternal(true, true)
 
     // ── Публичные команды (вызываются из Activity через binder) ─────────────
 
@@ -260,12 +284,48 @@ class NavigatorService : Service() {
         link.pingAllNodes()
     }
 
-    fun setHeading(deg: Double) = engine.setHeading(deg)
+    fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
+        engine.setHeading(deg, fusionIsGame)
+        // Лёгкий поток азимута: 10–20 Гц напрямую в WebView без полного onState
+        _heading.tryEmit(deg)
+    }
 
     fun setCalibration(rssi1m: Double, n: Double) {
         engine.calibration.rssi1m = rssi1m
         engine.calibration.n = n
     }
+
+    /**
+     * Мастер калибровки: замер на точке (distM, rssi). После ≥2 разных точек
+     * с ≥ MIN_SAMPLES_PER_POINT замерами каждая — МНК-регрессия RSSI–log d
+     * и запись (rssi1m, n, σ) в движок.
+     *
+     * @return текст результата для UI («точка принята» / «калибровка завершена»).
+     */
+    fun calibratePoint(distM: Double, rssiDb: Double): String {
+        val p = com.example.loranav.core.RssiCalibrationWizard.Point(distM, rssiDb)
+        calPoints += p
+        val byDist = calPoints.groupBy { it.distM }
+        val ready = byDist.count { it.value.size >= com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT }
+        if (ready < 2) {
+            return "ТОЧКА ${"%.0f".format(distM)} М: ${byDist[distM]?.size ?: 0}/" +
+                "${com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT} — нужно ≥2 разных точек"
+        }
+        val fit = com.example.loranav.core.RssiCalibrationWizard.fit(calPoints)
+        if (fit == null) return "Недостаточно данных для регрессии"
+        if (!fit.plausible) {
+            calPoints.clear()
+            return "РЕГРЕССИЯ НЕДОСТОВЕРНА (n=${"%.1f".format(fit.n)}) — сбросьте точки и повторите"
+        }
+        engine.calibration.rssi1m = fit.rssi1m
+        engine.calibration.n = fit.n
+        engine.calibration.sigmaR = fit.sigmaR
+        calPoints.clear()
+        return "КАЛИБРОВКА: rssi1m=${"%.1f".format(fit.rssi1m)} дБм, n=${"%.2f".format(fit.n)}, σ=${"%.1f".format(fit.sigmaR)} дБ — сохранено"
+    }
+
+    /** Точки текущей сессии калибровки (сбрасываются после fit). */
+    private val calPoints = mutableListOf<com.example.loranav.core.RssiCalibrationWizard.Point>()
 
     fun usbManager(): MeshtasticUsb = usb
 
@@ -351,8 +411,9 @@ class NavigatorService : Service() {
                     tsMs = loc.time,
                 )
             )
-            // «Моя позиция» в UI — только GPS/A-GPS телефона
-            pushUiState(ownPosFix = engine.own)
+            // «Моя позиция» в UI — только GPS/A-GPS телефона; грубый cell/Wi-Fi
+            // фикс показывается как есть (engine.ownDisplay), в навигацию не идёт
+            pushUiState(ownPosFix = engine.ownDisplay)
         }
         gpsListener = listener
         runCatching {
@@ -380,17 +441,20 @@ class NavigatorService : Service() {
         }
     }
 
-    private fun startForegroundCompatInternal() {
+    private fun startForegroundCompatInternal(btOk: Boolean = true, locOk: Boolean = true) {
         val notif: Notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentTitle("LoRa Navigator")
             .setContentText("Поиск маяка…")
             .setOngoing(true)
             .build()
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        else 0
+        // Тип FGS строго по выданным разрешениям: connectedDevice без
+        // BLUETOOTH_CONNECT кидает SecurityException, а пропущенный
+        // startForeground() — ForegroundServiceDidNotStartInTimeException.
+        var type = 0
+        if (btOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        if (locOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) type = 0
         ServiceCompat.startForeground(this, NOTIF_ID, notif, type)
     }
 
@@ -399,6 +463,12 @@ class NavigatorService : Service() {
     }
 
     companion object {
+        /** Extra: выдан ли BLUETOOTH_CONNECT/SCAN — определяет тип FGS. */
+        const val EXTRA_FGS_BT = "fgs_bt"
+
+        /** Extra: выдана ли геолокация — определяет тип FGS. */
+        const val EXTRA_FGS_LOCATION = "fgs_location"
+
         private const val CHANNEL_ID = "nav_channel"
         private const val NOTIF_ID = 1
 

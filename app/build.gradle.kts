@@ -50,4 +50,7 @@ dependencies {
     implementation(libs.meshtastic.sdk.transport.serial)
     // USB-serial backend для AndroidUsbSerialPorts (compileOnly в SDK, добавляем хостом)
     implementation(libs.usb.serial.android)
+
+    // Юнит-тесты чистой математики ядра (Scan360, RayFix, RssiCalibrationWizard, AzimuthEstimator)
+    testImplementation("junit:junit:4.13.2")
 }

@@ -45,7 +45,16 @@ class BeaconTracker {
             lastRejectReason = "Координаты вне допустимого диапазона"
             return null
         }
-        val ageS = max(0.0, nowMs / 1000.0 - pos.timeSec)
+        val nowSec = nowMs / 1000L
+        // Часы маяка: без GNSS-фиксации time — время загрузки/мусорный epoch.
+        // Старый код клал будущий epoch в ageS = max(0, …) = 0 и принимал
+        // «свежий» фикс, хотя на экране Meshtastic «no sats, no gps clock».
+        val futureS = pos.timeSec - nowSec
+        if (futureS > CLOCK_SKEW_TOLERANCE_S) {
+            lastRejectReason = "Часы маяка впереди на ${futureS}s — нет GNSS-часов, координатам не верим"
+            return null
+        }
+        val ageS = max(0.0, (nowSec - pos.timeSec).toDouble())
         if (ageS > MAX_AGE_S) {
             lastRejectReason = "Позиция протухла (${ageS.toInt()} с)"
             return null
@@ -75,6 +84,9 @@ class BeaconTracker {
 
     companion object {
         const val MAX_AGE_S = 120.0
+
+        /** Допуск расхождения часов маяка и телефона, сек (часы без GPS-фиксации). */
+        const val CLOCK_SKEW_TOLERANCE_S = 300L
 
         /**
          * Координатная неопределённость маяка, м — из полей Position.

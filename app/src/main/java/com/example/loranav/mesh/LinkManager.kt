@@ -38,8 +38,8 @@ private const val TAG = "LinkManager"
  *    для пеленга по уровню сигнала; онлайн-статус от него не зависит.
  *
  * Пинги: requestPosition (POSITION_APP + want_response) раз в PING_PERIOD_S —
- * контролируемая частота замеров без спама в эфир; duty cycle EU 868 (1%)
- * не нарушается (LONG_FAST airtime ≈ 0.45 с).
+ * контролируемая частота замеров без спама в эфир; duty cycle EU_868 — 869.4–869.65 МГц
+ * с лимитом 10% (не 1%!), ToA LongFast-пакета ≈0.5–0.65 с.
  *
  * Транспорт передаётся как [TransportIdentity] + [RadioTransportProvider] (фабрика):
  * SDK открывает свежий транспорт на каждую авто-реконнекцию.
@@ -225,6 +225,8 @@ class LinkManager(private val scope: CoroutineScope) {
     /**
      * Освежить онлайн-список активным опросом: requestPosition ушёл онлайн-узлам
      * (не всей node-db на 200 узлов — это спам в эфир и час под duty cycle).
+     * Пауза ≥5 с: 80 узлов × (ToA LongFast ~0.5 с / 5 с) ≈ 8% duty cycle —
+     * предел для EU_868 (10%), при 700 мс эфир коллапсировал бы.
      */
     fun pingAllNodes() {
         val c = client ?: return
@@ -375,8 +377,12 @@ class LinkManager(private val scope: CoroutineScope) {
         /** Темп активных пингов: 1 запрос / 12 с (duty cycle + congestion control). */
         const val PING_PERIOD_S = 12L
 
-        /** Пауза между запросами при массовом опросе онлайн-узлов. */
-        private const val PING_ALL_GAP_MS = 700L
+        /**
+         * Пауза между запросами при массовом опросе онлайн-узлов: ≥5 с.
+         * ToA LongFast-пакета ≈0.5–0.65 с; при паузе 5 с duty cycle ≈10% —
+         * предел для EU_868 (869.4–869.65 МГц, лимит 10%, НЕ 1%).
+         */
+        private const val PING_ALL_GAP_MS = 5000L
 
         /** NODEINFO_APP из portnums.proto — справочная запись, для пеленга бесполезна. */
         const val PORT_NODEINFO = 4

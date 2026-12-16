@@ -27,11 +27,35 @@ class NavigatorEngine {
     var own: OwnFix? = null
         private set
 
+    /**
+     * Грубый фикс (cell/Wi-Fi без GNSS-фиксации, точность > MAX_OWN_ACCURACY_M):
+     * в помещении телефон рисует «какие-то координаты» и прыгает на сотни метров.
+     * Такой фикс показывается на карте, но НЕ идёт в одометрию, origin и градиент.
+     */
+    var ownCoarse: OwnFix? = null
+        private set
+
+    /** Позиция для UI: хороший фикс либо, если его нет, грубый (с пометкой в advice). */
+    val ownDisplay: OwnFix? get() = own ?: ownCoarse
+
     var headingDeg: Double? = null
         private set
 
+    /**
+     * true — азимут с GAME_ROTATION_VECTOR (нет магнитометра, не привязан к северу):
+     * пеленг по такому компасу помечаем как недостоверный.
+     */
+    var headingFusionUnreliable: Boolean = false
+        private set
+
+    /** Трекер лучей сканов: оценка координат пересечением (RayFix). */
+    val rayFix = RayFix.Tracker()
+
     private val smoother = RssiSmoother()
     private val gradient = GradientTracker()
+
+    /** Окно медианы перед EMA: одиночные всплески RSSI (насыщение, multipath) режутся. */
+    private val rawWindow = ArrayDeque<Double>()
 
     private var smoothedRssi: Double? = null
     private var lastSnr: Double? = null
@@ -49,9 +73,19 @@ class NavigatorEngine {
     private var originLon: Double? = null
     private var lastSamplePathM = Double.NaN
 
-    fun setHeading(deg: Double) { headingDeg = deg }
+    fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
+        headingDeg = deg
+        headingFusionUnreliable = fusionIsGame
+    }
 
     fun onOwnFix(f: OwnFix) {
+        // Фикс без GNSS-фиксации (точность > 150 м — cell/Wi-Fi в помещении):
+        // координаты «плывут» на сотни метров, в навигацию не берём — только на карту.
+        if (f.accuracyM > MAX_OWN_ACCURACY_M) {
+            ownCoarse = f
+            return
+        }
+        ownCoarse = null
         own = f
         if (originLat == null) {
             originLat = f.lat
@@ -66,7 +100,10 @@ class NavigatorEngine {
         gradient.reset()
         beacon.reset()
         scan.cancel()
+        rayFix.clear()
+        raySolution = null
         smoothedRssi = null
+        rawWindow.clear()
         lastSnr = null
         mode = NavMode.COLD
         bearing = null
@@ -77,6 +114,25 @@ class NavigatorEngine {
         rssiHistory.clear()
     }
 
+    /** Последний завершённый скан добавлен в трекер лучей; пересчитываем оценку. */
+    private fun onScanFinished() {
+        val r = scan.result ?: return
+        val o = own ?: return
+        rayFix.add(
+            RayFix.Ray(
+                lat = o.lat,
+                lon = o.lon,
+                bearingDeg = r.bearingDeg,
+                confidence = r.confidence,
+                timeSec = System.currentTimeMillis() / 1000L,
+            ),
+        )
+        originLat?.let { oLat -> originLon?.let { oLon -> raySolution = rayFix.estimate(oLat, oLon) } }
+    }
+
+    /** Оценка координат цели по пересечению лучей (null — вырожденные лучи). */
+    private var raySolution: RayFix.Solution? = null
+
     fun onSample(s: MeshSample, nowMs: Long = System.currentTimeMillis()) {
         if (s.nodeNum.toLong() != selectedNode) return
         // Не наш канал геометрии и не прямые замеры — в фильтр не берём
@@ -86,11 +142,20 @@ class NavigatorEngine {
             return
         }
         val rssi = s.rssiDb ?: return
-        smoothedRssi = smoother.step(rssi.toDouble())
+        // Медиана-3 перед EMA: уровень около насыщения (устройства рядом) шумит
+        // на ±10–15 дБ, одиночный всплеск не должен дёргать шкалу и режимы.
+        rawWindow.addLast(rssi.toDouble())
+        while (rawWindow.size > RAW_WINDOW) rawWindow.removeFirst()
+        val median = rawWindow.sorted().let { it[it.size / 2] }
+        smoothedRssi = smoother.step(median)
         s.snr?.let { lastSnr = it }
 
-        // Пеленг телом-экраном: косим каждый замер
-        headingDeg?.let { h -> scan.sample(h, rssi.toDouble()) }
+        // Пеленг телом-экраном: косим каждый замер; завершённый скан становится лучом
+        headingDeg?.let { h ->
+            val wasDone = scan.phase == Scan360.Phase.DONE
+            scan.sample(h, rssi.toDouble())
+            if (!wasDone && scan.phase == Scan360.Phase.DONE) onScanFinished()
+        }
 
         // Координаты маяка (если пришли и валидны)
         s.position?.let { beacon.accept(it, nowMs) }
@@ -105,10 +170,12 @@ class NavigatorEngine {
                 val (e, n) = Geo.toENU(oLat, oLon, o.lat, o.lon)
                 gradient.add(GradientTracker.Sample(pathM, smoothedRssi!!, e, n))
                 lastSamplePathM = pathM
-                // Теневой клин: шаг в сторону X уронил RSSI ≥ 3 дБ
+                // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
+                // Запрещённая полуплоскость центрирована именно на этом направлении —
+                // храним БЕЗ +180 (старый код хранил «на цель» и в computeBearing
+                //否决ал градиент ровно тогда, когда тот согласовывался с клином).
                 gradient.detectShadowDrop()?.let { dropBrg ->
-                    wedgeBearing = (dropBrg + 180.0) % 360.0 // цель точно НЕ в этой полуплоскости…
-                    // …точнее: клин — за направлением движения; храним направление «-away»
+                    wedgeBearing = dropBrg
                 }
             }
         }
@@ -158,12 +225,18 @@ class NavigatorEngine {
 
         // Выбор режима. Приоритет: насыщение приёмника → FOUND, ближняя зона → CLOSE,
         // валидный GPS маяка → GO_TO (если RSSI ему не противоречит), иначе градиент/COLD.
+        // Гистерезис на порогах CLOSE/FOUND: без него шумящий RSSI на столе
+        // дёргает advice и режим туда-сюда каждые пару пакетов.
         val prevMode = mode
+        val inCloseZone = prevMode == NavMode.CLOSE || prevMode == NavMode.FOUND
+        val closeThreshold =
+            if (inCloseZone) RssiCalibration.CLOSE_DBM + CLOSE_HYSTERESIS_DB
+            else RssiCalibration.CLOSE_DBM
         mode = when {
             sm == null -> NavMode.COLD
             // SX1262 насыщается около -40 дБм: цель рядом, дистанция по сигналу meaningless
             dist != null && dist < 15.0 && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
-            sm >= RssiCalibration.CLOSE_DBM -> NavMode.CLOSE
+            sm >= closeThreshold -> NavMode.CLOSE
             fix != null && fix.sigmaM <= 100.0 && deltaFailStreak < 2 -> NavMode.GO_TO
             fix != null && fix.sigmaM <= 400.0 -> NavMode.GRADIENT
             else -> NavMode.COLD
@@ -188,18 +261,22 @@ class NavigatorEngine {
             mode == NavMode.FOUND -> return null
             mode == NavMode.GO_TO && fix != null ->
                 return Geo.bearing(o.lat, o.lon, fix.lat, fix.lon)
-            // Скан 360° дал пик — верим ему в ближней зоне
-            scan.result != null && scan.result!!.confidence > 0.3 ->
+            // Скан 360° дал пик — верим ему в ближней зоне; с недостоверным
+            // компасом (GAME_ROTATION_VECTOR) пеленг по скану запрещён
+            scan.result != null && scan.result!!.confidence > 0.3 && !headingFusionUnreliable ->
                 return scan.result!!.bearingDeg
             grad != null && grad.reliable -> {
                 // Конус градиента на всенаправленных: ~250 м
                 val range = estM ?: dist ?: Double.MAX_VALUE
                 if (range <= GRADIENT_CONE_M) {
-                    // Теневой клин否决: если пеленг градиента смотрит в «запретную»
-                    // полуплоскость — разворачиваем и помечаем в совете
+                    // Теневой клин: цель точно НЕ в полуплоскости направления
+                    // движения (wedgeBearing). Если градиент смотрит туда — он
+                    // противоречит теневому наблюдению: НЕ разворачиваем его,
+                    // а否决аем (старый код разворачивал на 180°, получая пеленг
+                    // на сам клин). Ложный градиент без клина оставляем.
                     val w = wedgeBearing
                     if (w != null && Geo.angularDistance(grad.bearingDeg, w) < 90.0) {
-                        return (grad.bearingDeg + 180.0) % 360.0
+                        return null
                     }
                     return grad.bearingDeg
                 }
@@ -221,11 +298,25 @@ class NavigatorEngine {
     ): String {
         if (selectedNode == null) return "Выберите узел-маяк (панель 02)"
         if (sm == null) return "ОЖИДАНИЕ ПАКЕТОВ ОТ МАЯКА…"
-        if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально"
+        // Честный статус собственной позиции: в помещении телефон рисует
+        // «какие-то координаты» по сотам — GNSS-фиксации не было
+        val ownNote = when {
+            ownCoarse != null && own == null ->
+                " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — нет GNSS-фиксации]"
+            else -> ""
+        }
+        if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$ownNote"
         if (mode == NavMode.CLOSE) {
-            val sb = if (scan.phase == Scan360.Phase.RUNNING)
-                " СКАН 360°: ${scan.progressDeg.toInt()}°" else ""
-            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb"
+            val sb = when (scan.phase) {
+                // Честная инструкция «стоп-и-смотри»: RSSI идёт только с пакетом
+                // (раз в 12 с), «360° за 20–30 с» физически невозможно.
+                Scan360.Phase.RUNNING ->
+                    " СКАН 360°: бины ${scan.filledBins()}/${Scan360.MIN_FILLED_BINS}. " +
+                        "Поворачивайтесь по секторам и ЗАМИРАЙТЕ на 30–40 с в каждом — " +
+                        "усредняем RSSI стоя. Телефон держите горизонтально в вытянутой руке."
+                else -> ""
+            }
+            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$ownNote"
         }
         when (mode) {
             NavMode.GO_TO -> {
@@ -235,14 +326,19 @@ class NavigatorEngine {
                 return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig). RSSI — валидатор."
             }
             NavMode.GRADIENT -> {
+                // Физика: критерий |∇|·база ≥ 2σ требует пройти ≈ 0.92·d при σ=6 дБ
+                val needM = (estM ?: dist)?.let { d -> "%.0f".format(0.92 * d) }
+                val baseHint = needM?.let { " (нужно пройти ~$it м)" } ?: ""
                 val g = if (grad?.reliable == true)
                     "градиент достоверен (Δ${"%.1f".format(grad.deltaDb)} дБ / ${grad.baseM.toInt()} м)"
-                else "копите путь: нужно ≥25 м выборки для градиента"
-                return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м."
+                else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
+                return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м, телефон горизонтально в вытянутой руке (хват не менять — поворот корпуса даёт ложные ±5–10 дБ)."
             }
             else -> {
+                // RayFix: «приблизительные координаты по одному сигналу»
+                rayFix.lastRejectReason?.let { return "COLD: скан $it" }
                 beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м." }
-                return "COLD: координат маяка нет. Ходите квадратом/спиралью, следите за RSSI."
+                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей."
             }
         }
     }
@@ -288,6 +384,10 @@ class NavigatorEngine {
             scanPhase = scan.phase.name,
             scanProgressDeg = scan.progressDeg,
             scanBearing = scan.result?.bearingDeg,
+            scanFilledBins = scan.filledBins(),
+            rayFixLat = raySolution?.lat,
+            rayFixLon = raySolution?.lon,
+            rayFixSigmaM = raySolution?.sigmaMajorM,
             advice = adviceText,
         )
     }
@@ -298,6 +398,15 @@ class NavigatorEngine {
 
         /** Сколько сглаженных замеров в окне «приближаюсь/удаляюсь» без градиента. */
         const val TREND_WINDOW = 6
+
+        /** Окно медианы перед EMA (нечётное). */
+        const val RAW_WINDOW = 3
+
+        /** Точность собственного фикса для навигации, м; выше — «грубый» (cell/Wi-Fi). */
+        const val MAX_OWN_ACCURACY_M = 150.0
+
+        /** Гистерезис порога CLOSE, дБ (защита от дёргания режимов на шумящем RSSI). */
+        const val CLOSE_HYSTERESIS_DB = 4.0
     }
 }
 

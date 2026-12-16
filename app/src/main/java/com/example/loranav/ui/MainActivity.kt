@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.hardware.GeomagneticField
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -26,6 +27,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavState
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
@@ -52,8 +54,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var rotationSensor: Sensor? = null
 
+    /**
+     * Аппаратно ли fusion (TYPE_ROTATION_VECTOR: аксель+гироскоп+магнитометр).
+     * У GAME_ROTATION_VECTOR магнитометра нет — азимут дрейфует и НЕ привязан
+     * к северу: пеленг по нему недостоверен, помечаем advice в UI.
+     */
+    private var fusionSensorIsGame = false
+    private var lastSentHeadingMs = 0L
+
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            // Сервис стартуем ТОЛЬКО из этого колбэка: requestRuntimePermissions()
+            // раньше вызывал старт сразу и не дожидаясь диалога — FGS без выданного
+            // BLUETOOTH_CONNECT ронял приложение на Android 14+ (SecurityException /
+            // ForegroundServiceDidNotStartInTimeException).
+            val btOk = result
+                .filterKeys {
+                    it == Manifest.permission.BLUETOOTH_SCAN || it == Manifest.permission.BLUETOOTH_CONNECT
+                }
+                .all { it.value }
+            val locOk = result[Manifest.permission.ACCESS_FINE_LOCATION] ?: granted(Manifest.permission.ACCESS_FINE_LOCATION)
+            startNavigationService(btOk, locOk)
+        }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, ib: IBinder?) {
@@ -66,6 +88,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 postToWeb("window.LN&&LN.onUsbPorts(${JSONArray(ports).toString()})")
             }
             observeService()
+            // Азимут лёгким потоком (10–20 Гц) — стрелка компаса не дёргается;
+            // полный onState с JSON узлов продолжает идти раз в секунду.
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    service?.heading?.collect { deg ->
+                        postToWeb("window.LN&&LN.setNativeHeading(${"%.1f".format(deg)})")
+                    }
+                }
+            }
             pushStateNow()
         }
 
@@ -87,25 +118,44 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         web.loadUrl("file:///android_asset/lora-navigator.html")
         setContentView(web)
 
-        // Компас: ROTATION_VECTOR (адаптивный, с fusion магнитометра+гироскопа)
+        // Компас: ROTATION_VECTOR (аппаратный fusion магнитометра+гироскопа).
+        // GAME_ROTATION_VECTOR — только как fallback, с пометкой «пеленг недостоверен».
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        val rv = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        rotationSensor = rv ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        fusionSensorIsGame = rv == null
 
         handleUsbAttachIntent(intent)
     }
 
     /**
      * Foreground-сервис: линк и пеленг живут, даже когда экран выключен.
-     * Стартуем только ПОСЛЕ runtime-разрешений: на Android 14+ FGS типа
-     * connectedDevice без BLUETOOTH_CONNECT/SCAN падает с SecurityException.
+     * Стартуем только ПОСЛЕ runtime-разрешений (из колбэка permissionLauncher):
+     * на Android 14+ FGS типа connectedDevice без BLUETOOTH_CONNECT падает с
+     * SecurityException, а система ждёт startForeground() ~5 с и роняет
+     * приложение (ForegroundServiceDidNotStartInTimeException).
+     *
+     * @param btOk выданы ли BT-разрешения — иначе тип FGS только location
+     *             (и без location сервис не стартует: только bind, без FGS).
+     * @param locOk выдана ли геолокация.
      */
-    private fun startNavigationService() {
-        val intent = Intent(this, NavigatorService::class.java)
-        ContextCompat.startForegroundService(this, intent)
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    private fun startNavigationService(btOk: Boolean = granted(Manifest.permission.BLUETOOTH_CONNECT) ||
+        granted(Manifest.permission.BLUETOOTH_SCAN), locOk: Boolean = granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+        if (btOk || locOk) {
+            val intent = Intent(this, NavigatorService::class.java)
+            intent.putExtra(NavigatorService.EXTRA_FGS_BT, btOk)
+            intent.putExtra(NavigatorService.EXTRA_FGS_LOCATION, locOk)
+            ContextCompat.startForegroundService(this, intent)
+        } else {
+            toast("Нет разрешений — работа без foreground-сервиса")
+        }
+        val bindIntent = Intent(this, NavigatorService::class.java)
+        bindService(bindIntent, connection, Context.BIND_AUTO_CREATE)
         bound = true
     }
+
+    private fun granted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -135,17 +185,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // ── Компас ──────────────────────────────────────────────────────────────
 
     private val rotationMatrix = FloatArray(9)
+    private var lastLat: Double? = null
+    private var lastLon: Double? = null
 
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR &&
             event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR
         ) return
         SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-        val orientation = FloatArray(3)
-        SensorManager.getOrientation(rotationMatrix, orientation)
-        val azimuth = Math.toDegrees(orientation[0].toDouble()).toFloat()
-        val deg = ((azimuth + 360f) % 360f).toDouble()
-        service?.setHeading(deg)
+
+        // Истинный азимут оси корпуса с поправкой на магнитное склонение.
+        // Склонение считаем от последней известной позиции (fix GPS)
+        val pos = service?.engine?.own
+        if (pos != null) { lastLat = pos.lat; lastLon = pos.lon }
+        val lat = lastLat; val lon = lastLon
+        val declination = if (lat != null && lon != null) {
+            runCatching {
+                GeomagneticField(
+                    lat.toFloat(), lon.toFloat(),
+                    (pos?.let { 0f } ?: 0f), System.currentTimeMillis(),
+                ).declination.toDouble()
+            }.getOrDefault(0.0)
+        } else 0.0
+
+        val deg = AzimuthEstimator.trueAzimuth(rotationMatrix, kotlin.math.abs(rotationMatrix[8]), declination)
+
+        // Азимут — дешёвый и быстрый: в WebView шлём на 15 Гц (стрелка не дёргается),
+        // полный onState (панель узлов, JSON) приходит из сервиса раз в секунду.
+        val now = System.currentTimeMillis()
+        if (now - lastSentHeadingMs >= HEADING_MIN_INTERVAL_MS) {
+            lastSentHeadingMs = now
+            service?.setHeading(deg, fusionSensorIsGame)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -269,9 +340,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             onAllGranted()
             return
         }
+        // ВАЖНО: onAllGranted() вызывается ТОЛЬКО из колбэка permissionLauncher.
+        // Прямой вызов здесь гонял старт FGS раньше результата диалога.
         permissionLauncher.launch(needed.toTypedArray())
-        // Сервис стартуем и после отказа — UI нужен, но без BT-скана
-        onAllGranted()
     }
 
     // ── USB: подключение пеленгатора по cable ──────────────────────────────
@@ -347,6 +418,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             if (r1 != null && n != null) service?.setCalibration(r1, n)
                         }
                     }
+                    // Мастер полевой калибровки: arg = "distM,rssi" —
+                    // замер на точке; после ≥2 точек МНК даёт (rssi1m, n, σ)
+                    "calibratePoint" -> {
+                        val parts = arg.split(",")
+                        val d = parts.getOrNull(0)?.toDoubleOrNull()
+                        val r = parts.getOrNull(1)?.toDoubleOrNull()
+                        val svc = service
+                        if (d != null && r != null && svc != null) {
+                            val msg = svc.calibratePoint(d, r)
+                            toast(msg)
+                        }
+                    }
                     else -> toast("Неизвестная команда: $command")
                 }
             }
@@ -409,5 +492,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             Log.w(TAG, "❌ Node not found: '$arg'")
             toast("Узел «$arg» не найден — нажмите ИСКАТЬ и выберите из списка")
         }
+    }
+
+    companion object {
+        /** Минимальный интервал отправки азимута в WebView (≈15 Гц). */
+        private const val HEADING_MIN_INTERVAL_MS = 66L
     }
 }

@@ -16,21 +16,32 @@ import org.meshtastic.sdk.asPosition
  */
 object MeshConvert {
 
-    /** MeshPacket → MeshSample; null, если пакет не декодирован. */
+    /**
+     * MeshPacket → MeshSample.
+     *
+     * Зашифрованные пакеты НЕ отбрасываем: rx_rssi / rx_snr / hop_start лежат
+     * на MeshPacket вне шифрования. Для поиска чужого узла (другой канал/ключ)
+     * это критично — возвращаем sample с portNum = UNKNOWN, position = null,
+     * но живым RSSI (пеленгуем даже узел с неизвестным ключом канала).
+     */
     fun toSample(p: MeshPacket): MeshSample? {
-        val d = p.decoded ?: return null
+        val d = p.decoded
         val hops = if (p.hop_start > 0) (p.hop_start - p.hop_limit).coerceAtLeast(0) else 0
-        val pos = runCatching { p.asPosition() }.getOrNull()?.let { toPosition(it) }
+        val pos = if (d != null) runCatching { p.asPosition() }.getOrNull()?.let { toPosition(it) } else null
+        // rx_rssi == 0 — сентинел protobuf (уровень не мерили: replay из кэша,
+        // MQTT, служебные пакеты), а не реальные 0 дБм. Раньше такой « ноль»
+        // летел в EMA-сглаживатель и дёргал шкалу сигнала до самого дна.
+        val rssi = p.rx_rssi?.takeIf { it != 0 }
         return MeshSample(
             nodeNum = p.from.toUInt().toLong(),
             // rx_rssi лежит на MeshPacket (не в Data!) и вне шифрта — пеленгуем
             // даже узел с неизвестным ключом канала
-            rssiDb = p.rx_rssi,
+            rssiDb = rssi,
             // rx_snr также из MeshPacket; если пакет replay из кэша — может быть null
-            snr = p.rx_snr?.toDouble(),
+            snr = p.rx_snr?.takeIf { it != 0f }?.toDouble(),
             hops = hops,
             viaMqtt = p.via_mqtt,
-            portNum = d.portnum.value,
+            portNum = d?.portnum?.value ?: PORT_UNKNOWN,
             position = pos,
             rxTimeSec = (p.rx_time ?: 0).toLong(),
         )
@@ -73,4 +84,7 @@ object MeshConvert {
         hopsAway = n.hops_away?.takeIf { it >= 0 },
         viaMqtt = n.via_mqtt,
     )
+
+    /** portNum для пакета без decoded (зашифрован/неизвестен). */
+    private const val PORT_UNKNOWN = 0
 }

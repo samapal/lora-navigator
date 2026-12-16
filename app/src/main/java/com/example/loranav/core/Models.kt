@@ -108,10 +108,20 @@ data class NavState(
     val gradientReliable: Boolean,
     val beaconSigmaM: Double?,
     val beaconAgeS: Double?,
-    /** Направление «теневой клин» (цель точно НЕ там), градусы. */
+    /**
+     * Направление, В КОТОРОМ ДВИГАЛИСЬ, когда сигнал упал ≥3 дБ (теневой клин).
+     * Цель точно НЕ в этой полуплоскости; обратное направление (−180°) — на цель.
+     */
     val wedgeBearing: Double?,
     val scanPhase: String,
     val scanProgressDeg: Double,
     val scanBearing: Double?,
+    /** Покрытие скана: заполненные бины из Scan360.MIN_FILLED_BINS. */
+    val scanFilledBins: Int = 0,
+    /** Оценка координат цели пересечением лучей (RayFix), null — вырожденные лучи. */
+    val rayFixLat: Double? = null,
+    val rayFixLon: Double? = null,
+    /** Эллипс неопределённости оценки по лучам: большая полуось, метры. */
+    val rayFixSigmaM: Double? = null,
     val advice: String,
 )
