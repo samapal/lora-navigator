@@ -62,6 +62,22 @@ class NavigatorService : Service() {
     private lateinit var usb: MeshtasticUsb
 
     /**
+     * BLE-линк до станции-пеленгатора: типизированный статус для UI
+     * (подсветка кнопки BLE и строка «Подключен к …» под панелью 03).
+     *
+     * @property connected линк установлен (Status.Connected с меткой «BLE …»).
+     * @property label адрес станции («AA:BB:CC:DD:EE:FF»).
+     * @property synced узел синхронизирован с mesh: пришёл ownNode из node-db
+     *   (handshake SDK прошёл, база узлов получена). Если ownNode ещё не пришёл
+     *   — BLE есть, а синхронизации с Meshtastic нет: UI это показывает.
+     */
+    data class BleConn(
+        val connected: Boolean = false,
+        val label: String? = null,
+        val synced: Boolean = false,
+    )
+
+    /**
      * @property ownPosFix координаты телефона (GPS/A-GPS фикс) — «моя позиция»
      *   для поиска маяка. Позиция mesh-узлов сюда намеренно НЕ подмешивается.
      * @property nodes узлы, которые сейчас онлайн (фильтр как в приложении Meshtastic).
@@ -78,6 +94,7 @@ class NavigatorService : Service() {
         val heading: Double? = null,
         val selected: Long? = null,
         val ownPosFix: OwnFix? = null,
+        val ble: BleConn = BleConn(),
     )
 
     private val _uiState = MutableStateFlow(UiState())
@@ -356,13 +373,32 @@ class NavigatorService : Service() {
         scope.launch {
             // Напрямую: имя пеленгатора должно сбрасываться в null при disconnect,
             // а pushUiState(...) с null-аргументом сохраняет прежнее значение.
+            // ownNode != null — признак синхронизации с mesh: SDK прошёл handshake
+            // и получил узел из node-db пеленгатора.
             link.ownNode.collect { own ->
-                _uiState.value = _uiState.value.copy(ownNodeName = own?.displayName)
+                _uiState.value = _uiState.value.copy(
+                    ownNodeName = own?.displayName,
+                    ble = _uiState.value.ble.copy(synced = own != null),
+                )
             }
         }
         scope.launch {
             link.status.collect { st ->
-                pushUiState(connection = st.toString())
+                // Типизированный BLE-статус: метка «BLE …» = линк до станции-пеленгатора,
+                // «USB …» — проводной; всё остальное = нет BLE.
+                val label = (st as? LinkManager.Status.Connected)?.label
+                val isBle = label != null && label.startsWith("BLE")
+                pushUiState(
+                    connection = st.toString(),
+                    ble = BleConn(
+                        connected = isBle,
+                        label = label?.takeIf { isBle }?.removePrefix("BLE")?.trim()?.ifEmpty { null },
+                        // Синхронизация с mesh: ownNode мог прийти ДО статуса
+                        // Connected (handshake до перехода в Connected) — тогда
+                        // не затираем; иначе ownNode-коллбек выставит synced=true
+                        synced = link.ownNode.value != null,
+                    ),
+                )
             }
         }
     }
@@ -382,6 +418,7 @@ class NavigatorService : Service() {
         nodes: List<MeshNode>? = null,
         nodesTotal: Int? = null,
         ownPosFix: OwnFix? = null,
+        ble: BleConn? = null,
     ) {
         val cur = _uiState.value
         _uiState.value = cur.copy(
@@ -392,6 +429,7 @@ class NavigatorService : Service() {
             heading = engine.headingDeg,
             selected = engine.selectedNode,
             ownPosFix = ownPosFix ?: cur.ownPosFix,
+            ble = ble ?: cur.ble,
         )
     }
 

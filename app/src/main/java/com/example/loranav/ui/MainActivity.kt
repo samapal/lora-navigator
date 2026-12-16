@@ -275,6 +275,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     JSONObject().apply { put("lat", f.lat); put("lon", f.lon) }
                 )
             }
+            // BLE-линк до станции-пеленгатора: подсветка кнопки и строка статуса
+            // «Подключен к …» под панелью 03 (bridge.js)
+            put(
+                "ble",
+                JSONObject().apply {
+                    put("connected", state.ble.connected)
+                    put("label", state.ble.label ?: JSONObject.NULL)
+                    put("synced", state.ble.synced)
+                }
+            )
             if (nav != null) put("nav", navJson(nav))
         }
         return "window.LN&&LN.onState($root)"

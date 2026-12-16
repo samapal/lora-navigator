@@ -150,6 +150,8 @@
   }
 
   var row = ser && ser.parentNode;
+  /* Кнопка BLE: подсвечивается классом .on, пока линк до станции установлен */
+  var bleBtn = null;
   if (row) {
     /* BLE — подключение к самой станции-пеленгатору (не к mesh-узлам). */
     var ble = document.createElement('button');
@@ -160,6 +162,7 @@
       LN.status('ПОИСК СТАНЦИЙ В ЭФИРЕ…');
     };
     row.insertBefore(ble, ser.nextSibling);
+    bleBtn = ble;
 
     /* Обновить список — активный опрос онлайн-узлов (requestPosition). */
     var refresh = document.createElement('button');
@@ -177,6 +180,40 @@
       LN.status('СКАН 360°: прижмите пеленгатор к груди и медленно повернитесь на 360° за 20–30 с');
     };
     row.appendChild(s360);
+
+    /* Строка статуса BLE-линк под кнопками панели 03 «СВЯЗЬ И РЕЖИМЫ» */
+    var bleInfo = document.createElement('div');
+    bleInfo.id = 'bleInfo';
+    bleInfo.className = 'dim';
+    bleInfo.style.cssText = 'width:100%;font-size:11px;text-align:center;letter-spacing:.06em;margin-top:2px';
+    bleInfo.textContent = 'BLE не подключён — нажмите BLE для поиска станции';
+    row.parentNode.insertBefore(bleInfo, row.nextSibling);
+  }
+
+  /* Отражение BLE-линка: кнопка + строка под панелью 03.
+     synced — узел пеленгатора синхронизирован с mesh (ownNode из node-db
+     получен): имя/номер станции и размер базы узлов. */
+  var lastBleSig = '';
+  function updateBle(s) {
+    if (!bleBtn) return;
+    var b = s.ble;
+    var sig = b ? (b.connected ? '1' + (b.label || '') + (b.synced ? '1' : '0') + (ownName || '') : '0') : 'x';
+    if (sig === lastBleSig) return;
+    lastBleSig = sig;
+    var info = $('bleInfo');
+    if (b && b.connected) {
+      bleBtn.classList.add('on');
+      var txt = 'ПОДКЛЮЧЕН К BLE: ' + (b.label || '—');
+      if (b.synced) {
+        txt += ' · ' + (ownName || 'узел mesh') + (nodesTotal ? ' · синхронизирован с mesh (' + nodesTotal + ' узлов)' : '');
+      } else {
+        txt += ' · ожидание синхронизации с mesh (node-db)…';
+      }
+      if (info) { info.textContent = txt; info.style.color = b.synced ? '#2de05f' : '#d9a13b'; }
+    } else {
+      bleBtn.classList.remove('on');
+      if (info) { info.textContent = 'BLE не подключён — нажмите BLE для поиска станции'; info.style.color = ''; }
+    }
   }
 
   /* «ИСКАТЬ» (панель 02): показать живой онлайн-список.
@@ -264,6 +301,9 @@
     }
     if (typeof s.nodesTotal === 'number') { nodesTotal = s.nodesTotal; renderNodes(); }
     if (s.ownName && s.ownName !== ownName) { ownName = s.ownName; lastSig = ''; renderNodes(); }
+
+    /* Кнопка BLE и строка «Подключен к …» под панелью 03 */
+    updateBle(s);
 
     if (s.heading != null) LN.setNativeHeading(s.heading);
 
