@@ -52,7 +52,13 @@ object MeshConvert {
         precisionBits = p.precision_bits,
     )
 
-    /** NodeInfo из node-db → MeshNode. */
+    /**
+     * NodeInfo из node-db → MeshNode.
+     *
+     * last_heard и hops_away приходят от пеленгатора вместе с node-db, поэтому статус
+     * «online» известен сразу после handshake — ждать радио-пакетов не нужно
+     * (ровно как в приложении Meshtastic).
+     */
     fun toNode(n: NodeInfo): MeshNode = MeshNode(
         id = n.num.toUInt().toLong(),
         longName = n.user?.long_name?.takeIf { it.isNotBlank() },
@@ -61,7 +67,10 @@ object MeshConvert {
             ?.takeIf { it != 0.0 },
         lon = n.position?.let { PositionUtils.intToDegrees(it.longitude_i ?: 0) }
             ?.takeIf { it != 0.0 },
-        lastHeardSec = n.last_heard.toLong(),
-        lastSnr = n.snr.toDouble(),
+        // last_heard — uint32 epoch-секунды; 0 = «никогда не слышали»
+        lastHeardSec = n.last_heard.toLong() and 0xFFFFFFFFL,
+        lastSnr = n.snr.takeIf { it != 0f }?.toDouble(),
+        hopsAway = n.hops_away?.takeIf { it >= 0 },
+        viaMqtt = n.via_mqtt,
     )
 }

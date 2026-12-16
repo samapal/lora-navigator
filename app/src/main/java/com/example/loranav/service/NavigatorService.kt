@@ -59,11 +59,17 @@ class NavigatorService : Service() {
     /**
      * @property ownPosFix координаты телефона (GPS/A-GPS фикс) — «моя позиция»
      *   для поиска маяка. Позиция mesh-узлов сюда намеренно НЕ подмешивается.
+     * @property nodes узлы, которые сейчас онлайн (фильтр как в приложении Meshtastic).
+     * @property nodesTotal сколько узлов всего в node-db пеленгатора — для
+     *   счётчика «онлайн N из M» в шапке списка.
      */
     data class UiState(
         val connection: String = "нет связи",
         val nav: NavState? = null,
         val nodes: List<MeshNode> = emptyList(),
+        val nodesTotal: Int = 0,
+        /** Имя собственного узла пеленгатора (в приложении Meshtastic это тоже online-нода). */
+        val ownNodeName: String? = null,
         val heading: Double? = null,
         val selected: Long? = null,
         val ownPosFix: OwnFix? = null,
@@ -248,9 +254,9 @@ class NavigatorService : Service() {
 
     fun stopScan360() = engine.scan.finish()
 
-    /** Активно опросить все известные узлы — они ответят и появятся в online-списке. */
+    /** Освежить список активным опросом онлайн-узлов (не всей node-db). */
     fun pingAllNodes() {
-        Log.d(TAG, "📡 pingAllNodes: starting discovery of ${link.allNodes.value.size} nodes")
+        Log.d(TAG, "📡 pingAllNodes: online ${link.onlineNodes.value.size} of ${link.allNodes.value.size}")
         link.pingAllNodes()
     }
 
@@ -285,6 +291,16 @@ class NavigatorService : Service() {
             }
         }
         scope.launch {
+            link.allNodes.collect { pushUiState(nodesTotal = it.size) }
+        }
+        scope.launch {
+            // Напрямую: имя пеленгатора должно сбрасываться в null при disconnect,
+            // а pushUiState(...) с null-аргументом сохраняет прежнее значение.
+            link.ownNode.collect { own ->
+                _uiState.value = _uiState.value.copy(ownNodeName = own?.displayName)
+            }
+        }
+        scope.launch {
             link.status.collect { st ->
                 pushUiState(connection = st.toString())
             }
@@ -304,6 +320,7 @@ class NavigatorService : Service() {
     private fun pushUiState(
         connection: String? = null,
         nodes: List<MeshNode>? = null,
+        nodesTotal: Int? = null,
         ownPosFix: OwnFix? = null,
     ) {
         val cur = _uiState.value
@@ -311,6 +328,7 @@ class NavigatorService : Service() {
             connection = connection ?: cur.connection,
             nav = engine.state(),
             nodes = nodes ?: cur.nodes,
+            nodesTotal = nodesTotal ?: cur.nodesTotal,
             heading = engine.headingDeg,
             selected = engine.selectedNode,
             ownPosFix = ownPosFix ?: cur.ownPosFix,

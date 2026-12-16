@@ -28,6 +28,15 @@ private const val TAG = "LinkManager"
 /**
  * Выбор транспорта (BLE / USB) + жизненный цикл [RadioClient] + авто-пинги маяка.
  *
+ * ## Два независимых признака узла
+ *
+ * 1. **online** — «узел сейчас в сети». Берётся из `last_heard` в node-db, которую
+ *    пеленгатор отдаёт сразу после handshake. Поэтому список онлайн-нод появляется
+ *    мгновенно, без ожидания радио-пакетов — ровно как в приложении Meshtastic
+ *    (фильтр «Онлайн», окно [ONLINE_WINDOW_SEC] = 2 часа, как DEFAULT_ONLINE_THRESHOLD SDK).
+ * 2. **live** — «узел слышит НАШ приёмник» (rx_rssi есть, hop-ов ноль). Нужно только
+ *    для пеленга по уровню сигнала; онлайн-статус от него не зависит.
+ *
  * Пинги: requestPosition (POSITION_APP + want_response) раз в PING_PERIOD_S —
  * контролируемая частота замеров без спама в эфир; duty cycle EU 868 (1%)
  * не нарушается (LONG_FAST airtime ≈ 0.45 с).
@@ -55,19 +64,33 @@ class LinkManager(private val scope: CoroutineScope) {
     val allNodes: StateFlow<Map<Long, MeshNode>> = _allNodes.asStateFlow()
 
     /**
-     * Узлы, реально СЛЫШАННЫЕ пеленгатором по радио за ONLINE_WINDOW_SEC —
-     * только они годятся в список «модули в эфире». Собственный узел пеленгатора
-     * исключён.
+     * Узлы, которые сейчас в сети (фильтр «Онлайн» как в приложении Meshtastic):
+     * `last_heard` из node-db свежее, либо узел слышался нашим радио только что.
+     * Собственный узел пеленгатора исключён.
      */
     private val _onlineNodes = MutableStateFlow<List<MeshNode>>(emptyList())
     val onlineNodes: StateFlow<List<MeshNode>> = _onlineNodes.asStateFlow()
+
+    /**
+     * Собственный узел пеленгатора (та станция, к которой подключены). В списке
+     * маяков не участвует, но в UI нужен: в приложении Meshtastic он тоже
+     * считается одной из «online» нод.
+     */
+    private val _ownNode = MutableStateFlow<MeshNode?>(null)
+    val ownNode: StateFlow<MeshNode?> = _ownNode.asStateFlow()
 
     private var client: RadioClient? = null
     private val jobs = mutableListOf<Job>()
     private var pingJob: Job? = null
     private var ownNodeNum: Long? = null
-    /** Время перехода в Connected (мс) — для отсечения replay-пакетов при реконнекте. */
-    private var connectedAtMs: Long = 0L
+
+    /**
+     * Живые приёмы нашим радио: узел → (время, rx_rssi, rx_snr, hops).
+     * Нужны для пеленга и шкалы сигнала; онлайн-статус от них НЕ зависит.
+     */
+    private class LiveRx(val atMs: Long, val rssi: Int?, val snr: Double?, val hops: Int)
+
+    private val liveRx = mutableMapOf<Long, LiveRx>()
 
     /** Подключиться транспортом, заданным фабрикой. */
     suspend fun connect(
@@ -86,39 +109,14 @@ class LinkManager(private val scope: CoroutineScope) {
         jobs += scope.launch { c.connection.collect { onConnectionState(it, label) } }
         jobs += scope.launch {
             c.packets.collect { p ->
-                runCatching { MeshConvert.toSample(p) }.getOrNull()?.let { s ->
-                    val isConnected = _status.value is Status.Connected
-                    val isAfterInitDelay = isConnected &&
-                        (System.currentTimeMillis() - connectedAtMs) > INIT_DELAY_MS
-
-                    Log.d(TAG, "📦 Packet: node=${s.nodeNum} hops=${s.hops} rssi=${s.rssiDb} port=${s.portNum} " +
-                        "afterDelay=$isAfterInitDelay")
-
-                    if (!isAfterInitDelay) {
-                        Log.d(TAG, "⏭️  Skipping packet (init delay): node=${s.nodeNum}")
-                        return@let
-                    }
-
-                    // «Узел рядом» = пакет реально принят радио прямо сейчас:
-                    //  - rssiDb != null (пакет принят нашим радио; null = replay/служебный)
-                    //  - hops == 0 (прямой, не через ретранслятор)
-                    //  - НЕ NodeInfo (port 5) и не RoutingApp (port 65) — служебные
-                    //  - НЕ свой узел (пеленгатор сам себе не маяк)
-                    val isServicePort = s.portNum == PORT_NODEINFO || s.portNum == 65
-                    val isOwnNode = s.nodeNum == ownNodeNum
-                    if (s.hops == 0 && s.rssiDb != null && !isServicePort && !isOwnNode) {
-                        Log.d(TAG, "✅ Marking online: node=${s.nodeNum}")
-                        touchOnline(s.nodeNum)
-                    }
-                    _samples.tryEmit(s)
-                }
+                runCatching { MeshConvert.toSample(p) }.getOrNull()?.let { s -> onPacket(s) }
             }
         }
         jobs += scope.launch { c.nodes.collect { onNodeChange(it) } }
         jobs += scope.launch {
             c.ownNode.collect { ni ->
                 ownNodeNum = ni?.num?.toUInt()?.toLong()
-                Log.d(TAG, "🏠 ownNodeNum set to: $ownNodeNum")
+                _ownNode.value = ownNodeNum?.let { _allNodes.value[it] }
                 val cur = _status.value
                 if (cur is Status.Connected && ni != null) {
                     val numLong = ni.num.toUInt().toLong()
@@ -130,12 +128,6 @@ class LinkManager(private val scope: CoroutineScope) {
             }
         }
         startOnlineJanitor()
-        // Автоматически опросить все узлы после задержки инициализации
-        jobs += scope.launch {
-            delay(INIT_DELAY_MS + 2000) // ждём задержку + 2 секунды запаса
-            Log.d(TAG, "📡 Auto-pinging all nodes after init delay")
-            pingAllNodes()
-        }
         runCatching { c.connect() }.onFailure { e ->
             if (_status.value !is Status.Connected) {
                 _status.value = Status.Error(e.message ?: e::class.simpleName.orEmpty())
@@ -148,7 +140,6 @@ class LinkManager(private val scope: CoroutineScope) {
         _status.value = Status.Disconnected
         _allNodes.value = emptyMap()
         _onlineNodes.value = emptyList()
-        lastHeardMs.clear()
     }
 
     private suspend fun disconnectInternal() {
@@ -158,6 +149,57 @@ class LinkManager(private val scope: CoroutineScope) {
         client?.disconnect()
         client = null
         ownNodeNum = null
+        liveRx.clear()
+    }
+
+    // ── Приём пакетов ───────────────────────────────────────────────────────
+
+    /**
+     * Пакет из SDK: обновляем живые замеры и всегда отдаём sample в движок пеленга.
+     * Никаких «окон инициализации» — rx_rssi присутствует только у пакета, который
+     * реально принял наш радиомодуль в текущей сессии.
+     */
+    private fun onPacket(s: MeshSample) {
+        val nowMs = System.currentTimeMillis()
+        if (s.nodeNum != ownNodeNum) {
+            // Служебные порты для пеленга бесполезны, но узел от них слышен —
+            // запоминаем замер, в фильтр «прямой» не берём.
+            val isServicePort = s.portNum == PORT_NODEINFO || s.portNum == PORT_ROUTING
+            val direct = !isServicePort && s.hops == 0 && !s.viaMqtt
+            liveRx[s.nodeNum] = LiveRx(nowMs, s.rssiDb, s.snr, s.hops)
+            if (direct) {
+                Log.d(
+                    TAG, "📡 Live: node=${s.nodeNum} rssi=${s.rssiDb} snr=${s.snr} " +
+                        "hops=${s.hops} port=${s.portNum}",
+                )
+            }
+        }
+        // Узел обязан быть в node-db: если Snapshot ещё не пришёл — добавим из пакета.
+        if (s.nodeNum != ownNodeNum && s.nodeNum !in _allNodes.value) upsertFromSample(s)
+        rebuildOnline()
+        _samples.tryEmit(s)
+    }
+
+    /** Узел впервые встречен: заводим запись (имя подтянется из NODEINFO позже). */
+    private fun upsertFromSample(s: MeshSample) {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val node = MeshNode(
+            id = s.nodeNum,
+            longName = null,
+            shortName = null,
+            lat = s.position?.lat,
+            lon = s.position?.lon,
+            lastHeardSec = nowSec,
+            lastSnr = s.snr,
+            hopsAway = if (s.hops > 0) s.hops else null,
+            viaMqtt = s.viaMqtt,
+            liveRssiDb = s.rssiDb,
+            liveSnr = s.snr,
+            liveHops = s.hops,
+            liveAgeMs = 0L,
+            live = s.hops == 0 && s.rssiDb != null && !s.viaMqtt,
+        )
+        _allNodes.value = _allNodes.value + (node.id to node)
     }
 
     /**
@@ -181,78 +223,106 @@ class LinkManager(private val scope: CoroutineScope) {
     }
 
     /**
-     * Активно опросить все известные узлы (как на экране Meshtastic).
-     * Отправляет requestPosition с want_response каждому узлу — он ответит,
-     * и мы его увидим в online-списке.
+     * Освежить онлайн-список активным опросом: requestPosition ушёл онлайн-узлам
+     * (не всей node-db на 200 узлов — это спам в эфир и час под duty cycle).
      */
     fun pingAllNodes() {
         val c = client ?: return
-        val nodesToSkip = setOf(ownNodeNum)
+        val targets = onlineNodes.value.filter { it.id != ownNodeNum }
+        Log.d(TAG, "📡 pingOnline: ${targets.size} online nodes")
+        if (targets.isEmpty()) return
         scope.launch {
-            _allNodes.value.values
-                .filter { it.id !in nodesToSkip }
-                .forEach { node ->
-                    runCatching {
-                        c.requestPosition(NodeId(node.id.toUInt().toInt()), ChannelIndex(0))
-                    }
-                    delay(500) // пауза между запросами (duty cycle)
+            targets.forEach { node ->
+                runCatching {
+                    c.requestPosition(NodeId(node.id.toUInt().toInt()), ChannelIndex(0))
                 }
+                delay(PING_ALL_GAP_MS) // пауза между запросами (duty cycle)
+            }
+            Log.d(TAG, "📡 pingOnline: done")
         }
     }
 
-    // ── Онлайн-окно ────────────────────────────────────────────────────────
+    // ── Онлайн ──────────────────────────────────────────────────────────────
 
-    /**
-     * «Онлайн» = радио-пакет узла принят пеленгатором менее ONLINE_WINDOW_MS назад.
-     * last_heard из node-db НЕ используем: это время, когда узел был услышан ЛЮБОЙ
-     * станцией сети (в т.ч. через ретрансляцию за километры).
-     */
-    private val lastHeardMs = mutableMapOf<Long, Long>()
-
-    private fun touchOnline(nodeNum: Long) {
-        lastHeardMs[nodeNum] = System.currentTimeMillis()
-        rebuildOnline()
-    }
-
-    /** Раз в пол-окна вычищаем протухшие записи и пересобираем список. */
+    /** Раз в [JANITOR_PERIOD_MS] пересобираем список: записи «протухают» сами. */
     private fun startOnlineJanitor() {
         jobs += scope.launch {
             while (isActive) {
-                delay(ONLINE_WINDOW_MS / 2)
-                val now = System.currentTimeMillis()
-                if (lastHeardMs.values.removeAll { now - it >= ONLINE_WINDOW_MS }) rebuildOnline()
+                delay(JANITOR_PERIOD_MS)
+                if (isActive) rebuildOnline()
             }
         }
     }
 
+    /**
+     * «Онлайн» — тот же критерий, что у фильтра Online в приложении Meshtastic:
+     * `last_heard` из node-db свежее [ONLINE_WINDOW_SEC] назад. Дополнительно узел
+     * считается онлайн, если его слышало наше радио в последние [LIVE_WINDOW_MS]
+     * (закрывает расхождение часов пеленгатора и телефона).
+     */
     private fun rebuildOnline() {
-        val now = System.currentTimeMillis()
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val own = ownNodeNum
         val online = _allNodes.value.values
-            .filter { it.id != ownNodeNum }                      // пеленгатор сам себе не маяк
+            .filter { it.id != own }                                  // пеленгатор сам себе не маяк
             .filter { node ->
-                val lastHeard = lastHeardMs[node.id]
-                lastHeard != null && (now - lastHeard) < ONLINE_WINDOW_MS
+                val ageSec = node.networkAgeSec(nowSec)
+                val heardByNetwork = ageSec != null &&
+                    ageSec <= ONLINE_WINDOW_SEC + CLOCK_SKEW_TOLERANCE_SEC
+                val heardByUs = liveRx[node.id]?.let { nowMs - it.atMs <= LIVE_WINDOW_MS } == true
+                heardByNetwork || heardByUs
             }
-            .sortedByDescending { lastHeardMs[it.id] ?: 0L }
-        Log.d(TAG, "🔄 rebuildOnline: ${online.size} online nodes out of ${_allNodes.value.size} total")
-        online.forEach { node ->
-            val age = now - (lastHeardMs[node.id] ?: 0L)
-            Log.d(TAG, "  ✅ Online: ${node.hexId} (${node.longName}) age=${age}ms")
+            .map { decorate(it, nowMs) }
+            // Сначала те, кого слышит наше радио (годны для пеленга), затем по свежести
+            .sortedWith(
+                compareByDescending<MeshNode> { it.live }
+                    .thenByDescending { it.lastHeardSec },
+            )
+        if (online.size != _onlineNodes.value.size) {
+            Log.d(TAG, "🔄 rebuildOnline: ${online.size} online out of ${_allNodes.value.size} nodes")
+            val ownName = ownNodeNum?.let { id -> _allNodes.value[id]?.displayName }
+            Log.d(TAG, "   🏠 свой узел пеленгатора: ${ownName ?: ownNodeNum} (в список маяков не входит)")
+            online.forEach {
+                Log.d(
+                    TAG,
+                    "   ✅ ${it.displayName} ${it.hexId} " +
+                        "last_heard=${it.networkAgeSec(nowSec)}с назад " +
+                        "rssi=${it.liveRssiDb} hops_away=${it.hopsAway} " +
+                        "live=${it.live} pos=${it.lat != null}",
+                )
+            }
         }
+        _ownNode.value = own?.let { id -> _allNodes.value[id] }
         _onlineNodes.value = online
+    }
+
+    /** Приклеиваем к узлу данные живого приёма (RSSI/SNR/hops/давность). */
+    private fun decorate(node: MeshNode, nowMs: Long): MeshNode {
+        val rx = liveRx[node.id] ?: return node
+        val ageMs = nowMs - rx.atMs
+        if (ageMs > LIVE_WINDOW_MS) return node
+        return node.copy(
+            liveRssiDb = rx.rssi ?: node.liveRssiDb,
+            liveSnr = rx.snr ?: node.liveSnr,
+            liveHops = rx.hops,
+            liveAgeMs = ageMs,
+            // Пеленгуем только прямой приём: свой rx_rssi + ноль ретрансляций + не MQTT
+            live = rx.hops == 0 && rx.rssi != null && !node.viaMqtt,
+        )
     }
 
     private fun onConnectionState(st: ConnectionState, label: String) {
         when (st) {
             is ConnectionState.Connected -> {
-                // Запоминаем время перехода в Connected — для отсечения replay-пакетов
-                connectedAtMs = System.currentTimeMillis()
                 _status.value = Status.Connected(label, client?.ownNode?.value?.num?.toUInt()?.toLong())
             }
             is ConnectionState.Connecting -> _status.value = Status.Connecting(label)
             is ConnectionState.Configuring -> _status.value = Status.Connecting("$label (handshake)…")
-            is ConnectionState.Reconnecting ->
+            is ConnectionState.Reconnecting -> {
+                liveRx.clear()
                 _status.value = Status.Connecting("$label — реконнект #${st.attempt}")
+            }
             is ConnectionState.Failed ->
                 _status.value = Status.Error(st.cause.message ?: "связь потеряна")
             else -> Unit
@@ -262,45 +332,42 @@ class LinkManager(private val scope: CoroutineScope) {
     private fun onNodeChange(ch: org.meshtastic.sdk.NodeChange) {
         when (ch) {
             is org.meshtastic.sdk.NodeChange.Snapshot -> {
-                Log.d(TAG, "📋 Snapshot received: ${ch.nodes.size} nodes, clearing lastHeardMs")
-                // При получении Snapshot очищаем lastHeardMs — это начало выгрузки node-db,
-                // и старые записи не должны влиять на online-статус после реконнекта
-                lastHeardMs.clear()
                 val map = ch.nodes.values.mapNotNull { n ->
                     runCatching { MeshConvert.toNode(n) }.getOrNull()
                 }.associateBy { it.id }
                 _allNodes.value = map
-                Log.d(TAG, "📋 Loaded ${map.size} nodes from snapshot")
+                Log.d(TAG, "📋 Snapshot: ${map.size} nodes from device node-db")
+                // ONLINE доступен сразу — ждать радио-пакеты не нужно
                 rebuildOnline()
             }
             is org.meshtastic.sdk.NodeChange.Added -> {
                 Log.d(TAG, "➕ Node added: ${ch.node.num}")
                 upsert(ch.node)
             }
-            is org.meshtastic.sdk.NodeChange.Updated -> {
-                Log.d(TAG, "🔄 Node updated: ${ch.node.num}")
-                upsert(ch.node)
-            }
-            is org.meshtastic.sdk.NodeChange.WentOffline -> {
-                Log.d(TAG, "🔴 Node went offline: ${ch.nodeId.raw}")
-                // Узел вышел из сети — сразу убираем из online-списка
-                lastHeardMs.remove(ch.nodeId.raw.toLong())
-                rebuildOnline()
-            }
+            is org.meshtastic.sdk.NodeChange.Updated -> upsert(ch.node)
+            is org.meshtastic.sdk.NodeChange.WentOffline,
+            is org.meshtastic.sdk.NodeChange.CameOnline,
+            -> rebuildOnline()
             is org.meshtastic.sdk.NodeChange.Removed -> {
                 Log.d(TAG, "🗑️  Node removed: ${ch.nodeId.raw}")
-                lastHeardMs.remove(ch.nodeId.raw.toLong())
+                val id = ch.nodeId.raw.toUInt().toLong()
+                liveRx.remove(id)
+                _allNodes.value = _allNodes.value - id
                 rebuildOnline()
             }
-            else -> Log.d(TAG, "❓ Unknown NodeChange: $ch")
         }
     }
 
     private fun upsert(node: org.meshtastic.proto.NodeInfo) {
-        val n = runCatching { MeshConvert.toNode(node) }.getOrNull() ?: return
-        _allNodes.value = _allNodes.value + (n.id to n)
-        // ВАЖНО: NodeInfo из node-db НЕ делает узел онлайн — это справочная запись
-        // (в т.ч. про узлы за ретрансляторами). Онлайн — только по принятым пакетам.
+        val fresh = runCatching { MeshConvert.toNode(node) }.getOrNull() ?: return
+        // Данные живого приёма (наш rx_rssi) из node-db не затираем
+        val old = _allNodes.value[fresh.id]
+        val merged = if (old != null && old.liveRssiDb != null) {
+            fresh.copy(liveRssiDb = old.liveRssiDb, liveSnr = old.liveSnr, liveAgeMs = old.liveAgeMs)
+        } else {
+            fresh
+        }
+        _allNodes.value = _allNodes.value + (merged.id to merged)
         rebuildOnline()
     }
 
@@ -308,14 +375,31 @@ class LinkManager(private val scope: CoroutineScope) {
         /** Темп активных пингов: 1 запрос / 12 с (duty cycle + congestion control). */
         const val PING_PERIOD_S = 12L
 
-        /** NODEINFO_APP из mesh.proto — справочные записи, не радио-трафик. */
-        const val PORT_NODEINFO = 5
+        /** Пауза между запросами при массовом опросе онлайн-узлов. */
+        private const val PING_ALL_GAP_MS = 700L
 
-        /** «Онлайн» = радио-пакет от узла принят пеленгатором менее этой давности назад. */
-        const val ONLINE_WINDOW_SEC = 60L
-        private const val ONLINE_WINDOW_MS = ONLINE_WINDOW_SEC * 1000L
+        /** NODEINFO_APP из portnums.proto — справочная запись, для пеленга бесполезна. */
+        const val PORT_NODEINFO = 4
 
-        /** Задержка после Connected перед началом отслеживания online (отсечение replay). */
-        private const val INIT_DELAY_MS = 15_000L
+        /** ROUTING_APP (ACK/NAK) из portnums.proto — служебный трафик. */
+        const val PORT_ROUTING = 5
+
+        /**
+         * «Онлайн» = last_heard свежее этого окна. Совпадает с фильтрами
+         * Meshtastic Android (DEFAULT_ONLINE_THRESHOLD = 2 часа).
+         */
+        const val ONLINE_WINDOW_SEC = 2 * 3600L
+
+        /** «Слышит наше радио» — окно свежести живого приёма. */
+        private const val LIVE_WINDOW_MS = 5 * 60_000L
+
+        /**
+         * Допуск на расхождение часов пеленгатора и телефона: last_heard ставит
+         * пеленгатор своим временем, а окно считаем по часам телефона.
+         */
+        private const val CLOCK_SKEW_TOLERANCE_SEC = 15 * 60L
+
+        /** Период пересборки онлайн-списка (окно в 2 часа — чаще не нужно). */
+        private const val JANITOR_PERIOD_MS = 60_000L
     }
 }

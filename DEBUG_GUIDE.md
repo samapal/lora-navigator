@@ -1,125 +1,97 @@
-# Руководство по отладке проблем выбора узлов
+# Руководство по отладке: список онлайн-узлов и пеленг
 
-## Добавленное логирование
+## Как определяется «онлайн» (главное)
 
-### 1. LinkManager (tag: `LinkManager`)
-- 📦 **Packet** — каждый принятый пакет с параметрами (node, hops, rssi, port)
-- ⏭️ **Skipping** — пропущенные пакеты в первые 10 секунд
-- ✅ **Marking online** — узлы, помеченные как онлайн
-- 📋 **Snapshot** — загрузка node-db
-- ➕/🔄/🔴/🗑️ **Node changes** — изменения узлов
-- 🔄 **rebuildOnline** — пересчёт онлайн-списка с деталями
+Онлайн-список строится **по `last_heard` из node-db** пеленгатора — тот же критерий,
+что у фильтра «Онлайн» в приложении Meshtastic (`DEFAULT_ONLINE_THRESHOLD` = 2 часа).
 
-### 2. NavigatorService (tag: `NavigatorService`)
-- 🎯 **selectNode** — вызов выбора узла с ID
+Следствия:
 
-### 3. MainActivity (tag: `MainActivity`)
-- 🔍 **selectById** — парсинг ID узла (hex/decimal/name)
-- ✅/❌ **Parsing results** — успешный/неудачный парсинг
+* список доступен **сразу после handshake** (приходит `NodeChange.Snapshot`),
+  ждать радио-пакетов не нужно;
+* в списке все online-узлы сети, а не только те, кого слышит наш приёмник;
+* в приложении Meshtastic «online» включает и саму станцию-пеленгатор, поэтому
+  счётчик может быть на 1 больше: у нас она показывается в шапке как «пеленгатор X».
 
-### 4. HTML (консоль браузера)
-- 🎯 **pick** — выбор узла в HTML
-- 📤 **selectNode** — отправка команды в Android
-- 🔍 **ИСКАТЬ** — нажатие кнопки «ИСКАТЬ»
+Пеленгование — отдельный признак **live**: пакет принят нашим радио
+(`rx_rssi != null`, `hops == 0`, не MQTT). Только такие узлы годятся для пеленга
+по уровню сигнала, у них в списке появляется RSSI и метка «● слышу».
+
+| Признак | Источник | Где живёт |
+|---|---|---|
+| `online` | `NodeInfo.last_heard` из node-db | `LinkManager.rebuildOnline()` |
+| `live` + RSSI/SNR | `MeshPacket.rx_rssi` / `rx_snr` | `LinkManager.liveRx` |
+| `hops_away` | `NodeInfo.hops_away` | `MeshConvert.toNode()` |
+
+## Константы (LinkManager.companion)
+
+| Имя | Значение | Смысл |
+|---|---|---|
+| `ONLINE_WINDOW_SEC` | 2 часа | окно `last_heard` — как в приложении Meshtastic |
+| `LIVE_WINDOW_MS` | 5 минут | сколько «свежим» считать приём нашим радио |
+| `CLOCK_SKEW_TOLERANCE_SEC` | 15 минут | допуск: `last_heard` ставит пеленгатор своим часом |
+| `PING_PERIOD_S` | 12 с | темп авто-пингов выбранного маяка (duty cycle) |
+
+> [!NOTE]
+> Константы `INIT_DELAY_MS` (15 с) и «окно online = 60 с по принятым пакетам»
+> **удалены**. Именно из-за них список молчал ~20 секунд и показывал одну ноду.
 
 ## Как смотреть логи
 
-### Android Logcat
 ```bash
-# Все логи приложения
-adb logcat | grep -E "(LinkManager|NavigatorService|MainActivity)"
-
-# Только ошибки и предупреждения
-adb logcat | grep -E "(W|E)/.*(LinkManager|NavigatorService|MainActivity)"
-
-# Конкретный тег
-adb logcat -s LinkManager
-adb logcat -s NavigatorService
-adb logcat -s MainActivity
+adb logcat -s LinkManager        # онлайн-список, Snapshot, живые приёмы
+adb logcat -s NavigatorService   # выбор маяка
+adb logcat -s MainActivity       # разбор ID узла
 ```
 
-### HTML консоль
-1. Подключитесь к WebView через Chrome DevTools:
-   ```
-   chrome://inspect/#devices
-   ```
-2. Найдите ваше приложение и нажмите "inspect"
-3. Откройте вкладку Console
+Консоль WebView (кнопки, `LN.onState`): `chrome://inspect/#devices`.
 
-## Ожидаемое поведение
+### Что должно быть в логах сразу после подключения
 
-### При выборе узла:
-1. **HTML**: `🎯 pick: !ea47ecc9` → `📤 Sending selectNode to Android: !ea47ecc9`
-2. **MainActivity**: `🔍 selectById: '!ea47ecc9'` → `🔍 Parsing hex: 'ea47ecc9'` → `✅ Parsed hex 'ea47ecc9' -> 3930090697`
-3. **NavigatorService**: `🎯 selectNode: 3930090697` → `🎯 selectedNode set to: 3930090697`
-
-### При загрузке node-db:
-1. **LinkManager**: `📋 Snapshot received: 80 nodes, clearing lastHeardMs`
-2. **LinkManager**: `📋 Loaded 80 nodes from snapshot`
-3. **LinkManager**: `🔄 rebuildOnline: 0 online nodes out of 80 total`
-
-### При получении реального пакета:
-1. **LinkManager**: `📦 Packet: node=3930090697 hops=0 rssi=-85 port=3 afterDelay=true`
-2. **LinkManager**: `✅ Marking online: node=3930090697`
-3. **LinkManager**: `🔄 rebuildOnline: 1 online nodes out of 80 total`
-
-## Проблема с конвертацией ID
-
-### Было (Int):
-- `!ea47ecc9` = 0xEA47ECC9 = 3,930,090,697 (не помещается в Int!)
-- Переполнение → другое значение
-
-### Стало (Long):
-- `!ea47ecc9` = 3,930,090,697L ( помещается в Long)
-- Правильная конвертация
-
-## Проблема со списком узлов
-
-### Причина:
-1. После реконнекта SDK проигрывает сохранённую историю (replay)
-2. Все узлы из node-db получают "свежее" время
-3. Отображается вся база (80 узлов) вместо реально слышимых (2)
-
-### Решение:
-1. **Задержка 10 секунд** после подключения (`INIT_DELAY_MS = 10_000L`)
-2. **Игнорирование всех пакетов** в первые 10 секунд
-3. **Очистка lastHeardMs** при получении Snapshot
-
-## Проверка исправлений
-
-### 1. Выберите узел и проверьте логи:
-```bash
-adb logcat -s MainActivity | grep "selectById"
 ```
-Должно быть: `✅ Parsed hex 'ea47ecc9' -> 3930090697`
-
-### 2. Проверьте, что selectedNode правильный:
-```bash
-adb logcat -s NavigatorService | grep "selectNode"
-```
-Должно быть: `🎯 selectedNode set to: 3930090697`
-
-### 3. Проверьте онлайн-список:
-```bash
-adb logcat -s LinkManager | grep "rebuildOnline"
-```
-Должно быть: `🔄 rebuildOnline: 2 online nodes out of 80 total` (или другое число реально слышимых)
-
-### 4. Проверьте HTML консоль:
-Должно быть:
-```
-🎯 pick: !ea47ecc9 nodes: [...]
-📤 Sending selectNode to Android: !ea47ecc9
+D/LinkManager: 📋 Snapshot: 80 nodes from device node-db
+D/LinkManager: 🔄 rebuildOnline: 1 online out of 80 nodes
+D/LinkManager:    🏠 свой узел пеленгатора: HL-Home (в список маяков не входит)
+D/LinkManager:    ✅ Half-life-2026 !ea47ecc9 last_heard=31с назад rssi=null hops_away=0 live=false pos=true
 ```
 
-## Если проблема сохранится
+`rssi=null` здесь — это нормально: узел известен из node-db, но наше радио его
+в этой сессии ещё не слышало. RSSI появляется после живого приёма:
 
-### Возможные причины:
-1. **Пакеты приходят до инициализации** — увеличьте `INIT_DELAY_MS`
-2. **Snapshot приходит после пакетов** — проверьте порядок событий в логах
-3. **HTML не синхронизируется** — проверьте консоль браузера
+```
+D/LinkManager: 📡 Live: node=3930582217 rssi=-9 snr=6.25 hops=0 port=3
+```
 
-### Дополнительные шаги:
-1. Сделайте скриншот логов при воспроизведении проблемы
-2. Проверьте, какие пакеты приходят в первые 10 секунд
-3. Проверьте, когда приходит Snapshot относительно пакетов
+### Выбор маяка
+
+```
+D/MainActivity: ✅ Parsed hex 'ea47ecc9' -> 3930582217
+D/NavigatorService: 🎯 selectedNode set to: 3930582217
+```
+
+## Кнопки панели «Связь и режимы»
+
+| Кнопка | Что делает |
+|---|---|
+| **ИСКАТЬ** (пустое поле ID) | показать/скрыть список online-узлов |
+| **ИСКАТЬ** (ID в поле) | выбрать этот узел маяком |
+| **Обновить** | активный опрос `requestPosition` у online-узлов |
+| **BLE** | скан Bluetooth-станций (это пеленгаторы, не mesh-узлы) |
+
+> [!WARNING]
+> `pingAllNodes()` опрашивает **только online-узлы**, а не всю node-db: рассылка
+> `requestPosition` 200 узлам — это спам в эфир и часы под duty cycle (EU 868, 1%).
+
+## Панель 02 в UI
+
+Список ведёт `bridge.js` (переменная `onlineNodes`), нативный `nodeUI()` из
+`lora-navigator.html` в WebView отключён флагом `LN.simNodes` — иначе кнопка
+выбранного узла дублировалась в двух местах.
+
+## Если список пуст
+
+1. `Snapshot: 0 nodes` — handshake ещё не прошёл; подождать 5–10 с после подключения.
+2. `Snapshot: 80 nodes`, но `0 online` — у всех узлов `last_heard` старше 2 часов:
+   проверьте часы телефона и пеленгатора (окно считается по часам телефона).
+3. Список есть, но без RSSI — узел слышен только сетью; для пеленга нужен прямой
+   приём (`hops_away == 0`) и его нужно выбрать маяком, чтобы пошли авто-пинги.

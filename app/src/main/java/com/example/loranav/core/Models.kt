@@ -30,7 +30,20 @@ data class MeshSample(
     val rxTimeSec: Long,
 )
 
-/** Узел из node-db (для панели «Модули в эфире»). */
+/**
+ * Узел из node-db (для панели «Модули в эфире»).
+ *
+ * @property lastHeardSec last_heard из node-db — epoch-секунды, когда узел был услышан
+ *   ЛЮБОЙ станцией сети (не обязательно нашим радио). Именно по нему приложение
+ *   Meshtastic рисует «online» и поэтому не нужно ничего ждать после подключения.
+ * @property hopsAway hops_away из node-db — ретрансляции до узла (0 = прямой сосед);
+ *   null — неизвестно.
+ * @property liveRssiDb rx_rssi последнего пакета, принятого НАШИМ приёмником в этой сессии;
+ *   null — в этой сессии его не слышали (узел известен только из node-db).
+ * @property live true — пакет узла принят нашим радио в этой сессии (годен для пеленга).
+ * @property liveHops ретрансляции последнего живого пакета (0 — прямой приём, пеленгуем).
+ * @property liveAgeMs давность последнего живого приёма, мс.
+ */
 data class MeshNode(
     val id: Long,
     val longName: String?,
@@ -38,10 +51,27 @@ data class MeshNode(
     val lat: Double?,
     val lon: Double?,
     val lastHeardSec: Long,
-    val lastSnr: Double?,
+    /** SNR последнего пакета из node-db (сеть целиком); для пеленга не используется. */
+    val lastSnr: Double? = null,
+    val hopsAway: Int? = null,
+    val viaMqtt: Boolean = false,
+    /** RSSI последнего пакета, принятого НАШИМ радио (для пеленга и шкалы сигнала). */
+    val liveRssiDb: Int? = null,
+    val liveSnr: Double? = null,
+    val liveHops: Int? = null,
+    val liveAgeMs: Long? = null,
+    /** Пеленгуем: пакет принят нашим радио напрямую (hops == 0), не через MQTT. */
+    val live: Boolean = false,
 ) {
     /** Человекочитаемый идентификатор: !a1b2c3d4. */
     val hexId: String get() = "!%08x".format(id)
+
+    /** Отображаемое имя: длинное → короткое → hex-id. */
+    val displayName: String get() = longName ?: shortName ?: hexId
+
+    /** Давность, с которой узел вообще был услышан сетью (сек), null — никогда. */
+    fun networkAgeSec(nowSec: Long = System.currentTimeMillis() / 1000L): Long? =
+        lastHeardSec.takeIf { it > 0 }?.let { (nowSec - it).coerceAtLeast(0L) }
 }
 
 /** Fix собственной позиции телефона. */

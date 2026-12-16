@@ -62,8 +62,9 @@ async function idb(k,v){var d=await db();if(!d)return null;return new Promise(fu
   if(v){o.put(v,k);tx.oncomplete=function(){r(1)};tx.onerror=tx.onabort=function(){r(null)};return}
   q=k==='*'?o.getAllKeys():o.get(k);q.onsuccess=function(){r(q.result)};q.onerror=function(){r(null)}}catch(e){r(null)}})}
 /* ---------- geo ---------- */
-function kx(){return 111320*Math.cos(A.lat0*Math.PI/180)}
-function toXY(lat,lon){return[(lon-A.lon0)*kx(),(lat-A.lat0)*110540]}
+/* Метр на градус долготы; 0 пока участок не загружен (A=null) — иначе toXY() падает */
+function kx(){return A?111320*Math.cos(A.lat0*Math.PI/180):0}
+function toXY(lat,lon){return A?[(lon-A.lon0)*kx(),(lat-A.lat0)*110540]:[0,0]}
 function hAt(x,y){var gx=(x+R)/(2*R)*N,gy=(y+R)/(2*R)*N;gx=Math.max(0,Math.min(N-.001,gx));gy=Math.max(0,Math.min(N-.001,gy));var i=gx|0,j=gy|0,fx=gx-i,fy=gy-j,Z=A.Z,a=Z[j*W+i],b=Z[j*W+i+1],c=Z[(j+1)*W+i],d=Z[(j+1)*W+i+1];return(a*(1-fx)+b*fx)*(1-fy)+(c*(1-fx)+d*fx)*fy}
 function demoElev(){var Z=new Float32Array(W*W);for(var j=0;j<W;j++)for(var i=0;i<W;i++){var x=-R+i*2*R/N,y=-R+j*2*R/N;Z[j*W+i]=300+60*Math.sin(x/400)*Math.cos(y/500)+30*Math.sin((x+y)/260)}return Z}
 async function getElev(lat,lon){
@@ -131,7 +132,10 @@ async function listSaved(){var ks=await idb('*')||[];var s=$('saved');s.innerHTM
 function setTarget(lat,lon,keep){
   if(!isFinite(lat)||!isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180){st('НЕВЕРНЫЕ КООРДИНАТЫ');return}
   tgt={lat:lat,lon:lon};if(!keep){blind=false;route=null;planTo=null;est2=null}
-  if(!A||(!keep&&Math.max(Math.abs((lon-A.lon0)*kx()),Math.abs((lat-A.lat0)*110540))>1400)){if(!keep){loadArea(lat,lon);return}}
+  /* Участок ещё не загружен (A=null) — цели некуда класть: сначала грузим район.
+     Без этой проверки keep=true падал в toXY() с A=null (TypeError … lon0). */
+  if(!A){loadArea(lat,lon);return}
+  if(!keep&&Math.max(Math.abs((lon-A.lon0)*kx()),Math.abs((lat-A.lat0)*110540))>1400){loadArea(lat,lon);return}
   var q=toXY(lat,lon);tgt.x=q[0];tgt.y=q[1];st('ЦЕЛЬ'+(sel?' ['+sel+']':'')+': '+lat.toFixed(5)+', '+lon.toFixed(5))}
 /* ---------- input: serial / gps ---------- */
 function ddm(v,h){var d=Math.floor(v/100),m=v-d*100,r=d+m/60;return(h==='S'||h==='W')?-r:r}
@@ -230,7 +234,8 @@ $('blind').onclick=async function(){
   st('ИИ ИЩЕТ ИСТОЧНИК ПО СИГНАЛУ — ИДИТЕ ПО СТРЕЛКЕ')};
 /* ---------- modules, prefetch, sensor ---------- */
 var CR=/(-?\d{1,3}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/;
-function nodeUI(){var d=$('nd'),ids=Object.keys(nodes);if(!ids.length)return;d.innerHTML='';ids.sort(function(a,b){return(nodes[b].r||-999)-(nodes[a].r||-999)}).forEach(function(id){var n=nodes[id],b=document.createElement('button');b.textContent=id+(n.r!=null?' · '+n.r+' дБм':'')+(n.lat!=null?' · 📍':'')+(Date.now()-n.t>30000?' · давно':'');if(id===sel)b.className='on';b.onclick=function(){pick(id)};d.appendChild(b)})}
+/* Симуляторный список в браузере; в WebView им владеет bridge.js (LN.simNodes) */
+function nodeUI(){if(window.LN&&LN.simNodes)return;var d=$('nd'),ids=Object.keys(nodes);if(!ids.length)return;d.innerHTML='';ids.sort(function(a,b){return(nodes[b].r||-999)-(nodes[a].r||-999)}).forEach(function(id){var n=nodes[id],b=document.createElement('button');b.textContent=id+(n.r!=null?' · '+n.r+' дБм':'')+(n.lat!=null?' · 📍':'')+(Date.now()-n.t>30000?' · давно':'');if(id===sel)b.className='on';b.onclick=function(){pick(id)};d.appendChild(b)})}
 function pick(id){
   console.log('🎯 pick:', id, 'nodes:', Object.keys(nodes));
   sel=id;var n=nodes[id]||(nodes[id]={id:id,t:Date.now()});rssiHW=n.r!=null?n.r:null;rssiT=Date.now();nodeUI();
@@ -245,27 +250,13 @@ function nodeUpd(id,la,lo,r){if(!nodes[id]&&Object.keys(nodes).length>=40)return
   // НЕ выбираем автоматически — пользователь сам нажимает «ИСКАТЬ»
   if(id===sel){if(r!=null){rssiHW=r;rssiT=Date.now()}if(la!=null&&(!tgt||Math.abs(tgt.lat-la)>2e-5||Math.abs(tgt.lon-lo)>2e-5))setTarget(la,lo)}
   nodeUI()}
-var searchMode=false;
 $('nset').onclick=function(){
   var v=$('nid').value.trim();
-  console.log('🔍 ИСКАТЬ clicked, value:', v);
-  if(v){
-    // Если введено значение — выбираем узел
-    pick(v);
-  } else {
-    // Пустое поле — обнаружение узлов
-    if(searchMode){
-      // Повторное нажатие — скрываем список
-      searchMode=false;
-      $('nd').innerHTML='<span class="dim">пока не слышно ни одного</span>';
-      st('СПИСОК СКРЫТ');
-    } else {
-      searchMode=true;
-      st('ОБНАРУЖЕНИЕ УЗЛОВ В ЭФИРЕ…');
-      $('nd').innerHTML='<span class="dim">опрашиваю узлы…</span>';
-      if(window.Android&&Android.cmd){Android.cmd('pingAll','')}
-    }
-  }
+  /* Пустое поле = «показать онлайн-модули». В WebView список ведёт bridge.js
+     (LN.onSearchRequest), в браузере — локальный симулятор nodeUI(). */
+  if(v){pick(v);return}
+  if(window.LN&&LN.onSearchRequest){LN.onSearchRequest();return}
+  st('ВВЕДИТЕ ID МОДУЛЯ ИЛИ НАЖМИТЕ ИСКАТЬ С ПУСТЫМ ПОЛЕМ');
 };
 var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m)setTarget(+m[1],+m[2])},700)});
 $('pre').onclick=async function(){
@@ -386,16 +377,7 @@ window.LN={
   onState:function(state){
     // Обновляем статус связи
     if(state.connection){st(state.connection)}
-    // Обновляем список онлайн-узлов в панели 02
-    if(state.nodes&&state.nodes.length>0&&searchMode){
-      var row=$('nd');row.innerHTML='';
-      state.nodes.forEach(function(n){
-        var b=document.createElement('button');
-        b.textContent=n.name||n.id;
-        if(n.id===sel)b.className='on';
-        b.onclick=function(){pick(n.id)};
-        row.appendChild(b)});
-    }
+    /* Список онлайн-модулей ведёт bridge.js (LN.onState переопределяется там) */
   }
 };
 })();

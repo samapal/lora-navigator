@@ -175,10 +175,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 JSONObject().apply {
                     put("id", n.hexId)
                     put("num", n.id)
-                    put("name", n.longName ?: n.shortName ?: n.hexId)
+                    put("name", n.displayName)
                     put("hasPos", n.lat != null)
                     n.lat?.let { put("lat", it) }
                     n.lon?.let { put("lon", it) }
+                    // Сигнал: наш rx_rssi (есть только у узлов, слышанных пеленгатором)
+                    n.liveRssiDb?.let { put("rssi", it) }
+                    n.liveSnr?.let { put("snr", it) }
+                    // Ретрансляции: из node-db (hops_away) либо по последнему живому пакету
+                    (n.liveHops ?: n.hopsAway)?.let { put("hops", it) }
+                    // Давность last_heard — по ней приложение Meshtastic рисует «online»
+                    n.networkAgeSec()?.let { put("ageSec", it) }
+                    // Пеленгуем: пакет принят нашим радио напрямую (0 хопов, не MQTT)
+                    put("live", n.live)
                 }
             )
         }
@@ -187,6 +196,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             put("heading", state.heading ?: JSONObject.NULL)
             put("selected", state.selected ?: JSONObject.NULL)
             put("nodes", nodes)
+            put("nodesTotal", state.nodesTotal)
+            state.ownNodeName?.let { put("ownName", it) }
             state.ownPosFix?.let { f ->
                 put(
                     "ownPos",
@@ -317,6 +328,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     "disconnect" -> service?.disconnect()
                     "selectNode" -> selectById(arg)
+                    // Сброс маяка: движок перестаёт пеленговать и гасит авто-пинги
+                    "clearNode" -> {
+                        service?.selectNode(null)
+                        toast("Маяк сброшен")
+                    }
                     "pingNow" -> service?.pingNow()
                     "pingAll" -> service?.pingAllNodes()
                     "scan360Start" -> service?.startScan360()
