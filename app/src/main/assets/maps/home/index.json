@@ -1,0 +1,14 @@
+{
+  "key": "home",
+  "lat0": 45.8326,
+  "lon0": 6.8652,
+  "sizeKm": 9.0,
+  "osmZmin": 6,
+  "osmZmax": 14,
+  "demZmin": 0,
+  "demZmax": 12,
+  "planetUrl": "https://build.protomaps.com/20251201.pmtiles",
+  "ready": true,
+  "fromAssets": true,
+  "note": "Заглушка first-run: тайлы генерируются tools/prepare-home-region.py на десктопе (см. assets/maps/README.md). До генерации карта показывает hillshade/contours из DEM-заглушки и fallback canvas-рендер."
+}

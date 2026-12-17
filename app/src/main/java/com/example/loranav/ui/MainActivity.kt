@@ -27,12 +27,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavState
+import com.example.loranav.maps.MapDownloader
+import com.example.loranav.maps.TileFileServer
+import com.example.loranav.maps.TileStore
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 
 import com.example.loranav.service.NavigatorService
+import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -108,14 +114,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions { startNavigationService() }
-
-        web = WebView(this)
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.setBackgroundColor(0xFF0A0E0A.toInt())
-        web.addJavascriptInterface(Bridge(), "Android")
-        web.webViewClient = WebViewClient()
-        web.loadUrl("file:///android_asset/lora-navigator.html")
+        MapDownloader.init(this)
+        tileStore = TileStore(this)
+        tileFileServer = TileFileServer(tileStore)
+        web = createWeb()
         setContentView(web)
 
         // Компас: ROTATION_VECTOR (аппаратный fusion магнитометра+гироскопа).
@@ -127,6 +129,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         handleUsbAttachIntent(intent)
     }
+
+    private lateinit var tileStore: TileStore
+    private lateinit var tileFileServer: TileFileServer
+
+    /**
+     * WebView на WebViewAssetLoader (домен app.local, same-origin для обоих
+     * фреймов):assets (lora-navigator.html, map.html, glyphs, sprite) —
+     * AssetsPathHandler; тайлы — TileFileServer.PathHandler("/maps/")
+     * (механизмы не смешиваем). file:// убран: fetch тайлов упёрся бы в
+     * CORS/null-origin.
+     */
+    private fun createWeb(): WebView {
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/maps/", tileFileServer.pathHandler())
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/vendor/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+        val w = WebView(this)
+        w.settings.javaScriptEnabled = true
+        w.settings.domStorageEnabled = true
+        w.setBackgroundColor(0xFF0A0E0A.toInt())
+        w.addJavascriptInterface(Bridge(), "Android")
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView, request: android.webkit.WebResourceRequest,
+            ): android.webkit.WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+            // rev.4 robust-recovery: смерть renderer-процесса -> вернуть true,
+            // пересоздать WebView и пересобрать UI из снапшота uiState сервиса.
+            override fun onRenderProcessGone(
+                view: WebView, detail: android.webkit.RenderProcessGoneDetail,
+            ): Boolean {
+                recoverRenderProcess(view)
+                return true
+            }
+        }
+        w.loadUrl("https://app.local/assets/lora-navigator.html")
+        // 🟠 rev.4 — robust-recovery: onRenderProcessGone убивает и iframe,
+        // и родителя (процесс общий). Возвращаем true, пересоздаём WebView
+        // и пересобираем UI из снапшота NavigatorService.uiState (StateFlow —
+        // состояние живёт в сервисе, не в WebView).
+        return w
+    }
+
+    /**
+     * rev.4 robust-recovery: единственный реальный защита от смерти
+     * renderer-процесса (iframe её не даёт - процесс общий).
+     */
+    private fun recoverRenderProcess(dead: WebView) {
+        runOnUiThread {
+            runCatching { dead.destroy() }
+            web = createWeb()
+            setContentView(web)
+            pushStateNow()
+        }
+    }
+
+    /**
+     * Прогресс всех задач докачки: uniqueWork имя каждого региона известно
+     * из Bridge-команды downloadRegion; храним активный ключ и подписываемся
+     * на его поток. Пока ключ не задан — пусто.
+     */
+    @Volatile
+    private var activeDownloadKey: String? = null
+
+    private fun subscribeDownloadProgress(key: String) {
+        activeDownloadKey = key
+        lifecycleScope.launch {
+            WorkManager.getInstance(this@MainActivity)
+                .getWorkInfosForUniqueWorkFlow(MapDownloader.workName(key))
+                .collect { infos ->
+                    val wi = infos.firstOrNull() ?: return@collect
+                    val p = wi.progress
+                    postToWeb(
+                        "window.LN&&LN.onDownloadProgress(${
+                            JSONObject().apply {
+                                put("done", p.getInt("done", 0))
+                                put("total", p.getInt("total", 0))
+                                put("text", p.getString("text"))
+                                put("state", wi.state.name)
+                            }
+                        })"
+                    )
+                }
+        }
+    }
+
 
     /**
      * Foreground-сервис: линк и пеленг живут, даже когда экран выключен.
@@ -440,10 +529,59 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             toast(msg)
                         }
                     }
+                    // ── Офлайн-регионы (панель 06) ──────────────────────────────
+                    // arg = "lat,lon,sizeKm,planetUrl[,etag]" — постановка докачки
+                    "downloadRegion" -> {
+                        val p = arg.split(",")
+                        val lat = p.getOrNull(0)?.toDoubleOrNull()
+                        val lon = p.getOrNull(1)?.toDoubleOrNull()
+                        val size = p.getOrNull(2)?.toDoubleOrNull() ?: 9.0
+                        val url = p.getOrNull(3)
+                        val etag = p.getOrNull(4)
+                        if (lat != null && lon != null && url != null) {
+                            val key = TileStore.Region.makeKey(lat, lon, size)
+                            MapDownloader.enqueue(this@MainActivity, key, lat, lon, size, url, etag)
+                            subscribeDownloadProgress(key)
+                            toast("Докачка региона $key запущена")
+                        } else {
+                            toast("downloadRegion: нужны lat,lon,planetUrl")
+                        }
+                    }
+                    // Список регионов для панели 06 (LN.regionList)
+                    "regionList" -> postToWeb("window.LN&&LN.regionList(${regionListJson()})")
+                    // Удаление региона; home заблокирован (TileStore)
+                    "regionDelete" -> {
+                        val ok = tileStore.deleteRegion(arg)
+                        postToWeb("window.LN&&LN.regionList(${regionListJson()})")
+                        toast(if (ok) "Регион $arg удалён" else "Домашний регион удалить нельзя")
+                    }
+                    "regionCancel" -> {
+                        MapDownloader.cancel(this@MainActivity, arg)
+                        tileStore.discardStaging(arg)
+                        toast("Докачка $arg отменена")
+                    }
                     else -> toast("Неизвестная команда: $command")
                 }
             }
         }
+    }
+
+    /** JSON-список регионов для bridge.js (панель 06). */
+    private fun regionListJson(): String {
+        val arr = JSONArray()
+        tileStore.listRegions().forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("key", r.key)
+                    put("lat", r.lat0)
+                    put("lon", r.lon0)
+                    put("sizeKm", r.sizeKm)
+                    put("ready", r.ready)
+                    put("fromAssets", r.fromAssets)
+                }
+            )
+        }
+        return arr.toString()
     }
 
     /**

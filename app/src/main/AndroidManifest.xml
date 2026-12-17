@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Сеть: WebView грузит OSM (Overpass API) и тайлы высот Terrarium -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -17,6 +18,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- Докачка офлайн-регионов: отдельный dataSync-FGS (WorkManager) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -55,6 +58,15 @@
             android:name=".service.NavigatorService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
+
+        <!-- 🔴3 (rev.3): WorkManager декларирует этот сервис в своём манифесте
+             БЕЗ типа — домерживаем dataSync. Имя строго с пакетом .foreground:
+             опечатка → ClassNotFoundException при первом setForeground (A14+).
+             tools:node="merge" обязателен, иначе merge-конфликт атрибутов. -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
     </application>
 
 </manifest>

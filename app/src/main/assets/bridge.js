@@ -383,4 +383,129 @@
       box.appendChild(b);
     });
   };
+  };
+
+  /* ── Офлайн-регионы (панель 06, rev.4) ─────────────────────────────
+   * Мост iframe ↔ parent ↔ Kotlin: addJavascriptInterface живёт в основном
+   * фрейме — в map.html LN.* недоступен, всё идёт через postMessage.
+   * Тест «команда из iframe доходит до Kotlin и обратно» — в Verification. */
+
+  var PLANET_URL = 'https://build.protomaps.com/20251201.pmtiles'; // датированный иммутабельный билд
+  var lastRegionSig = '';
+
+  function frameCmd(obj) {
+    var f = $('mapframe');
+    if (f && f.contentWindow) { try { f.contentWindow.postMessage(obj, '*'); } catch (e) {} }
+  }
+
+  /* Команды для iframe-карты: init/setMe/addTarget/set3d */
+  LN.mapInit = function (key) { frameCmd({ lnCmd: 'init', key: key }); };
+  LN.mapAddTarget = function (lat, lon) { frameCmd({ lnCmd: 'addTarget', lat: lat, lon: lon }); };
+  LN.mapSet3d = function (on) { frameCmd({ lnCmd: 'set3d', on: !!on }); };
+  /* 🟡 троттлинг камеры: setMe приходит на 20 Гц, в iframe уйдёт ≤10 Гц
+   * и только при смещении выше порога (второй фильтр — внутри map.html). */
+  var lastSetMe = 0, lastMePos = null;
+  LN.setMe = function (lat, lon, heading) {
+    var now = Date.now();
+    var moved = !lastMePos || Math.hypot(lat - lastMePos[0], lon - lastMePos[1]) > 5e-6; // ~0.5 м
+    if (now - lastSetMe < 100 || !moved) return;
+    lastSetMe = now; lastMePos = [lat, lon];
+    frameCmd({ lnCmd: 'setMe', lat: lat, lon: lon, heading: heading });
+  };
+
+  /* Прогресс докачки: WorkInfo → LN.onDownloadProgress → панель 06 */
+  LN.onDownloadProgress = function (p) {
+    var el = $('rgprog');
+    if (!el) return;
+    if (p.state === 'RUNNING' || p.state === 'WORKING') {
+      el.textContent = p.total > 0
+        ? 'СКАЧИВАНИЕ: ' + p.done + '/' + p.total + (p.text ? ' · ' + p.text : '')
+        : 'СКАЧИВАНИЕ… ' + (p.text || '');
+    } else if (p.state === 'SUCCEEDED') {
+      el.textContent = 'РЕГИОН ГОТОВ';
+      cmd('regionList');
+    } else if (p.state === 'FAILED') {
+      el.textContent = 'ОШИБКА КАЧКИ — повторите';
+    }
+  };
+
+  /* Список регионов (Kotlin → bridge): панель 06, home удалить нельзя */
+  LN.regionList = function (list) {
+    var box = $('saved');
+    if (!box) return;
+    var sig = (list || []).map(function (r) { return r.key + (r.ready ? '1' : '0'); }).join(',');
+    if (sig === lastRegionSig) return;
+    lastRegionSig = sig;
+    box.innerHTML = '';
+    if (!list || !list.length) {
+      box.innerHTML = '<span class="dim">регионов нет — скачайте район заранее</span>';
+      return;
+    }
+    list.forEach(function (r) {
+      var b = document.createElement('button');
+      b.textContent = r.key + (r.ready ? ' ✓' : ' …');
+      if (r.fromAssets) { b.title = 'домашний регион (удаление заблокировано)'; }
+      b.onclick = function () {
+        if (r.ready) { LN.mapInit(r.key); LN.status('РЕГИОН: ' + r.key); }
+      };
+      box.appendChild(b);
+      if (!r.fromAssets) {
+        var d = document.createElement('button');
+        d.textContent = '✕';
+        d.title = 'удалить регион ' + r.key;
+        d.onclick = function () { cmd('regionDelete', r.key); };
+        box.appendChild(d);
+      }
+    });
+  };
+
+  /* «Скачать район»: координаты + размер → Bridge.downloadRegion */
+  var preBtn = $('pre');
+  if (preBtn) {
+    preBtn.onclick = function () {
+      var m = (($('rglat') && $('rglat').value) || '').match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);
+      var lat, lon;
+      if (m) { lat = +m[1]; lon = +m[2]; }
+      else if (LN.__me) { lat = LN.__me[0]; lon = LN.__me[1]; }
+      else { LN.status('ВВЕДИТЕ КООРДИНАТЫ ЦЕНТРА РАЙОНА'); return; }
+      var size = +(($('rg') && $('rg').value) || 9);
+      cmd('downloadRegion', lat + ',' + lon + ',' + size + ',' + PLANET_URL);
+      LN.status('ДОКАЧКА РЕГИОНА ' + lat.toFixed(3) + ',' + lon.toFixed(3) + ' (' + size + ' км)…');
+    };
+  }
+
+  /* Инициализация карты после onState (home-first) */
+  var mapKeyInited = null;
+  var origOnState = LN.onState;
+  LN.onState = function (s) {
+    if (origOnState) origOnState(s);
+    if (!s) return;
+    if (s.ownPos && s.ownPos.lat != null) LN.__me = [s.ownPos.lat, s.ownPos.lon];
+    if (mapKeyInited == null && s.regions) {
+      var home = s.regions.filter(function (r) { return r.fromAssets && r.ready; })[0] ||
+                 s.regions.filter(function (r) { return r.ready; })[0];
+      if (home) { mapKeyInited = home.key; LN.mapInit(home.key); }
+    }
+    if (s.nav && s.nav.targetLat != null && s.nav.targetLon != null) {
+      LN.mapAddTarget(s.nav.targetLat, s.nav.targetLon);
+    }
+  };
+
+  /* WebGL2-fallback: iframe сообщает nowebgl2 → родитель скрывает его и
+   * показывает свой canvas-рендер drawMap() (fallback в родителе, не в iframe) */
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || !d.lnMap) return;
+    if (d.lnMap === 'nowebgl2') {
+      var f = $('mapframe'), c = $('mv');
+      if (f) f.style.display = 'none';
+      if (c) c.style.display = 'block';
+      LN.status('WEBGL2 НЕДОСТУПЕН — карта в fallback-режиме');
+    } else if (d.lnMap === 'ready' && mapKeyInited) {
+      LN.mapInit(mapKeyInited);
+    }
+  });
+
+  /* Первый regionList — при загрузке */
+  cmd('regionList');
 })();

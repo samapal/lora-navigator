@@ -53,4 +53,9 @@ dependencies {
 
     // Юнит-тесты чистой математики ядра (Scan360, RayFix, RssiCalibrationWizard, AzimuthEstimator)
     testImplementation("junit:junit:4.13.2")
+
+    // Офлайн-карты: фоновая докачка регионов (CoroutineWorker + FGS dataSync)
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    // WebViewAssetLoader (app.local): раздача map.html/glyphs/sprite + same-origin
+    implementation("androidx.webkit:webkit:1.18.0")
 }
