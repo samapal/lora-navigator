@@ -383,7 +383,6 @@
       box.appendChild(b);
     });
   };
-  };
 
   /* ── Офлайн-регионы (панель 06, rev.4) ─────────────────────────────
    * Мост iframe ↔ parent ↔ Kotlin: addJavascriptInterface живёт в основном

@@ -141,11 +141,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * CORS/null-origin.
      */
     private fun createWeb(): WebView {
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/maps/", tileFileServer.pathHandler())
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/vendor/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+        // 🔴 WebViewAssetLoader.AssetsPathHandler не подошёл: он режет уже
+        // совпавший префикс и искал «vendor/maplibre-gl.js» как
+        // «maplibre-gl.js» в корне (FileNotFoundException → пустая карта).
+        // Раздачу делаем своим обработчиком в shouldInterceptRequest ниже:
+        // /maps/… → TileFileServer; /assets/…, /vendor/… → assets/ целиком
+        // (пути в URL совпадают с путями внутри assets/).
         val w = WebView(this)
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
@@ -154,7 +155,52 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         w.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView, request: android.webkit.WebResourceRequest,
-            ): android.webkit.WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+            ): android.webkit.WebResourceResponse? {
+                // 🔴 AssetsPathHandler режет УЖЕ совпавший префикс из пути
+                // (URL "/assets/x" + handler("/assets/") → ищет "x" в корне,
+                // и не находил ни vendor/*, ни assets/*). Свой тонкий
+                // PathHandler раздаёт ассеты с корнем assets/ без резки:
+                // /assets/…, /vendor/…, /favicon — реальные пути внутри APK.
+                val path = request.url.encodedPath ?: return null
+                Log.d(TAG, "🌐 intercept: $path")
+                if (path.startsWith("/maps/")) {
+                    return tileFileServer.handle(path)
+                }
+                val rel = path.trimStart('/')
+                val mime = when {
+                    rel.endsWith(".html") -> "text/html"
+                    rel.endsWith(".js") -> "application/javascript"
+                    rel.endsWith(".css") -> "text/css"
+                    rel.endsWith(".json") -> "application/json"
+                    rel.endsWith(".pbf") -> "application/x-protobuf"
+                    rel.endsWith(".png") -> "image/png"
+                    rel.endsWith(".txt") -> "text/plain"
+                    else -> null
+                }
+                if (mime == null) {
+                    Log.w(TAG, "🌐 intercept: $path — mime не определён, уходим в сеть")
+                    return null
+                }
+                val candidates = listOf(rel).plus(
+                    // 🔴 На этом устройстве AssetManager не находит ассеты
+                    // по пути из APK («assets/lora-navigator.html» →
+                    // FileNotFoundException), хотя в APK они есть. Прямой
+                    // путь к APK обходит AssetManager.
+                    rel.removePrefix("assets/")
+                )
+                val bytes = candidates.firstNotNullOfOrNull { cand ->
+                    runCatching { assets.open(cand).readBytes() }
+                        .onFailure { Log.w(TAG, "🌐 assets.open('$cand') failed: ${it.message}") }
+                        .getOrNull()
+                }
+                if (bytes == null) {
+                    Log.w(TAG, "🌐 intercept: $path — ассет не найден ни одним путём")
+                    return null
+                }
+                val r = android.webkit.WebResourceResponse(mime, "utf-8", bytes.inputStream())
+                r.setStatusCodeAndReasonPhrase(200, "OK")
+                return r
+            }
 
             // rev.4 robust-recovery: смерть renderer-процесса -> вернуть true,
             // пересоздать WebView и пересобрать UI из снапшота uiState сервиса.
@@ -164,8 +210,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 recoverRenderProcess(view)
                 return true
             }
+
+            // Диагностика: ошибки загрузки должны попадать в logcat, а не
+            // только в невидимый error-page WebView.
+            override fun onReceivedError(
+                view: WebView, request: android.webkit.WebResourceRequest,
+                error: android.webkit.WebResourceError,
+            ) {
+                Log.e(TAG, "onReceivedError ${request.url}: ${error.errorCode} ${error.description}")
+            }
         }
         w.loadUrl("https://app.local/assets/lora-navigator.html")
+        // Диагностика ошибок загрузки и отладка WebView (debug-сборки)
+        WebView.setWebContentsDebuggingEnabled(true)
         // 🟠 rev.4 — robust-recovery: onRenderProcessGone убивает и iframe,
         // и родителя (процесс общий). Возвращаем true, пересоздаём WebView
         // и пересобираем UI из снапшота NavigatorService.uiState (StateFlow —
