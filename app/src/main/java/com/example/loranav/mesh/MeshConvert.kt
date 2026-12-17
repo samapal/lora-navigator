@@ -29,16 +29,19 @@ object MeshConvert {
         val hops = if (p.hop_start > 0) (p.hop_start - p.hop_limit).coerceAtLeast(0) else 0
         val pos = if (d != null) runCatching { p.asPosition() }.getOrNull()?.let { toPosition(it) } else null
         // rx_rssi == 0 — сентинел protobuf (уровень не мерили: replay из кэша,
-        // MQTT, служебные пакеты), а не реальные 0 дБм. Раньше такой « ноль»
-        // летел в EMA-сглаживатель и дёргал шкалу сигнала до самого дна.
-        val rssi = p.rx_rssi?.takeIf { it != 0 }
+        // MQTT, служебные пакеты), а не реальные 0 дБм. Также отбрасываем
+        // синтетические значения вне физического диапазона LoRa: прошивка/кэш
+        // иногда подставляют rx_rssi = rx_snr − 192 (типичный мусор на экране:
+        // −189 дБм при шумовом полу ≈−110…−120) — такие значения дёргали шкалу
+        // и давали «дистанцию по сигналу» в тысячи километров.
+        val rssi = p.rx_rssi?.takeIf { it != 0 && it in RSSI_PLAUSIBLE }
         return MeshSample(
             nodeNum = p.from.toUInt().toLong(),
             // rx_rssi лежит на MeshPacket (не в Data!) и вне шифрта — пеленгуем
             // даже узел с неизвестным ключом канала
             rssiDb = rssi,
-            // rx_snr также из MeshPacket; если пакет replay из кэша — может быть null
-            snr = p.rx_snr?.takeIf { it != 0f }?.toDouble(),
+            // rx_snr также из MeshPacket; 0 и значения вне ±20 дБ — мусор replay/кэша
+            snr = p.rx_snr?.takeIf { it != 0f && it in SNR_PLAUSIBLE }?.toDouble(),
             hops = hops,
             viaMqtt = p.via_mqtt,
             portNum = d?.portnum?.value ?: PORT_UNKNOWN,
@@ -46,6 +49,12 @@ object MeshConvert {
             rxTimeSec = (p.rx_time ?: 0).toLong(),
         )
     }
+
+    /** Физический диапазон rx_rssi LoRa (SX1262): ниже −135 дБм сигнала не бывает. */
+    private val RSSI_PLAUSIBLE = -135..0
+
+    /** Рабочий диапазон rx_snr LoRa, дБ. */
+    private val SNR_PLAUSIBLE = -20f..20f
 
     private fun toPosition(p: Position): MeshPosition = MeshPosition(
         lat = PositionUtils.intToDegrees(p.latitude_i ?: 0),

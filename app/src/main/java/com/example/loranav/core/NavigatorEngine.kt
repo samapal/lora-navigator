@@ -157,8 +157,29 @@ class NavigatorEngine {
             if (!wasDone && scan.phase == Scan360.Phase.DONE) onScanFinished()
         }
 
-        // Координаты маяка (если пришли и валидны)
-        s.position?.let { beacon.accept(it, nowMs) }
+        // Координаты маяка (если пришли и валидны) + кросс-валидация с сигналом.
+        // Узел БЕЗ GNSS-лока («no sats, no gps lock») часто ретранслирует
+        // stale/manual координаты: RTC синхронизирован приложением → время
+        // «свежее», sats_in_view может быть >0 (спутники видны, но нет lock).
+        // Физика не дрейфует: мощный сигнал рядом не может соответствовать
+        // фиксу в сотни километров — такой фикс отклоняем.
+        s.position?.let { pos ->
+            val fix = beacon.accept(pos, nowMs)
+            val o2 = own
+            val sm = smoothedRssi
+            if (fix != null && o2 != null && sm != null) {
+                val maxM = if (sm < RssiCalibration.SATURATION_DBM)
+                    calibration.distanceFrom(sm) * 8.0 + 300.0
+                else 100.0 // насыщение приёмника: цель в пределах десятков метров
+                val d = Geo.distance(o2.lat, o2.lon, fix.lat, fix.lon)
+                if (d > maxM) {
+                    beacon.rejectCurrent(
+                        "координаты маяка (%.0f км) не сходятся с сигналом (~%.0f м по RSSI) — " .format(d / 1000.0, maxM) +
+                            "узел без GNSS-лока, координата stale/manual"
+                    )
+                }
+            }
+        }
 
         // Сэмпл градиента — по метрам пути, не по времени
         val o = own

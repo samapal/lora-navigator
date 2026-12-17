@@ -355,6 +355,16 @@ class NavigatorService : Service() {
     private fun wireFlows() {
         scope.launch {
             link.samples.collect { sample ->
+                // Диагностика GPS маяка: видно, какие координаты/часы/sats шлёт узел
+                // (отлова «no sats, no gps lock» + stale manual-координат).
+                sample.position?.let { p ->
+                    Log.d(
+                        TAG,
+                        "📍 pos node=${sample.nodeNum} lat=${"%.5f".format(p.lat)} " +
+                            "lon=${"%.5f".format(p.lon)} sats=${p.sats} src=${p.source} " +
+                            "timeSec=${p.timeSec} rssi=${sample.rssiDb} snr=${sample.snr}",
+                    )
+                }
                 engine.onSample(sample)
                 // «Моя позиция» — ТОЛЬКО GPS/A-GPS телефона (startGps → engine.onOwnFix).
                 // Позиция mesh-узла сюда НЕ подмешивается: она перезаписывала реальный

@@ -79,6 +79,15 @@ class BeaconTracker {
     /** При выборе другого узла история маяка сбрасывается. */
     fun reset() { lastFix = null; lastRejectReason = null }
 
+    /**
+     * Отклонить только что принятый фикс внешней кросс-валидацией
+     * (например, по непротиворечивости с измеренным RSSI).
+     */
+    fun rejectCurrent(reason: String) {
+        lastFix = null
+        lastRejectReason = reason
+    }
+
     private fun absOutliers(p: MeshPosition): Boolean =
         p.lat !in -90.0..90.0 || p.lon !in -180.0..180.0
 
