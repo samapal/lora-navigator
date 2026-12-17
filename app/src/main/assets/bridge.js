@@ -136,7 +136,10 @@
     lastSig = '';
     /* нативный движок: выбрать маяк + авто-пинги */
     if (n.num != null) cmd('selectNode', String(n.num));
-    if (n.lat != null && n.lon != null) LN.setBearingTarget(n.lat, n.lon);
+    /* Координаты из node-db — last-known (у узла без GNSS-лока они stale/manual).
+       НЕ ставим их целью: достоверный фикс приходит из живых POSITION_APP-пакетов
+       и отражается через nav.targetLat (кросс-валидирован с сигналом в движке).
+       Узел с «no sats, no gps lock» больше не рисует fantomную ЦЕЛЬ в городах. */
     LN.status('МАЯК: ' + (n.name || n.id) + ' — иду по пеленгу');
   }
 
