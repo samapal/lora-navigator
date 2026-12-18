@@ -322,6 +322,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("scanRunPhase", nav.scanRunPhase ?: JSONObject.NULL)
         put("scanAbortReason", nav.scanAbortReason ?: JSONObject.NULL)
         put("scanDiag", nav.scanDiag ?: JSONObject.NULL)
+        /* Пассивная «живая модель круга» (ПОИСК БЕЗ КООРДИНАТ без скана):
+           заполненные бины; null — сбор выключен (bridge.js не рисует). */
+        nav.passiveBins?.let { put("passiveBins", it) }
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

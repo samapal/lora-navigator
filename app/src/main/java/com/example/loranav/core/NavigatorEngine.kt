@@ -166,6 +166,8 @@ class NavigatorEngine {
         blindEstDistanceM = null
         blindNote = ""
         scanAbortReason = null
+        // Смена маяка = другая картина круга: пассивное окно чистое.
+        if (!blindMode) scan.stopCollecting()
     }
 
     /**
@@ -174,7 +176,12 @@ class NavigatorEngine {
      */
     fun setBlindMode(on: Boolean) {
         blindMode = on
-        if (!on) {
+        if (on) {
+            // Пассивный сбор «живой модели круга»: бины копятся с каждого
+            // пакета маяка (с привязкой к GNSS-фиксу телефона) без СКАН 360.
+            scan.startCollecting()
+        } else {
+            scan.stopCollecting()
             blindPhase = null
             blindEstDistanceM = null
             blindNote = ""
@@ -257,6 +264,14 @@ class NavigatorEngine {
                         "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
                 )
             }
+        } else if (scan.collecting && own != null) {
+            /* Пассивный сбор «живой модели круга» (ПОИСК БЕЗ КООРДИНАТ):
+               каждый пакет маяка — замер в бин по курсу, привязанный к
+               текущему GNSS-фиксу телефона (own != null: без спутниковой
+               фиксации бин без координат бесполезен — не кладём).
+               Именно эта привязка «пакет × курс × координаты» давала
+               раньше постоянные обращения к GPS при слепом поиске. */
+            scan.onPacket(nowMs, sTrue, s.packetId)
         }
 
         // Координаты маяка (если пришли и валидны) + кросс-валидация с сигналом.
@@ -327,6 +342,9 @@ class NavigatorEngine {
         )
         scanAbortReason = null
         scan.start(nowMs)
+        // Ручной прогон имеет приоритет: пассивное окно чистое, пока идёт
+        // скан (сбор возобновится сам после finish — collecting не сбрасываем).
+        scan.stopCollecting(nowMs)
         // Синхронизация blindPhase: во время RUNNING advice НЕ печатает
         // «направление ещё не определено» (чинит мерцание ПОИСК ПО СИГНАЛУ).
         if (blindMode || blindActive()) blindPhase = BlindLocator.Phase.NEEDS_SCAN
@@ -347,6 +365,10 @@ class NavigatorEngine {
      */
     private fun tickScan(nowMs: Long) {
         if (scan.phase != Scan360.Phase.RUNNING) {
+            // Пассивное окно («живая модель круга», blind-режим): тик
+            // публикует живой фит в scan.result (passive=true) или гасит
+            // его при тонком покрытии; фаза скана при этом не меняется.
+            if (scan.collecting) scan.tick(nowMs)
             // Scan360 мог сам сделать abort (пропали пакеты/пустой фит) —
             // ловим причину и пробрасываем в UI (scanAbortReason).
             scan.abortReason?.let { r ->
@@ -370,6 +392,12 @@ class NavigatorEngine {
             }
             // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
             onScanFinished()
+            /* Ручной прогон закончился: в blind-режиме пассивный сбор
+               («живая модель круга») ПРОДОЛЖАЕТСЯ на накопленных бинах —
+               keepResult=true: результат DONE и бины НЕ сбрасываются,
+               стрелка не гаснет после финиша скана; новые пакеты лишь
+               уточняют φ живой модели. */
+            if (blindMode) scan.startCollecting(nowMs, keepResult = true)
         }
     }
 
@@ -642,7 +670,14 @@ class NavigatorEngine {
             Scan360.Phase.DONE -> scan.result?.let { r -> gateHint(r) } ?: ""
             else -> ""
         }
-        return base + scanHint + ownNote
+        /* Пассивная «живая модель круга»: статус накопления бинов виден
+           всегда (и при NEEDS_SCAN, и при FOLLOW_BEARING) — пользователь
+           понимает, что сбор идёт сам, без СКАН 360. */
+        val passiveHint = if (scan.collecting && scan.phase != Scan360.Phase.RUNNING) {
+            " [ЖИВАЯ МОДЕЛЬ КРУГА: бины ${scan.filledBins()}/${scan.binCount} — " +
+                "направление уточняется по мере прохода; СКАН 360° не обязателен]"
+        } else ""
+        return base + scanHint + passiveHint + ownNote
     }
 
     /** Пояснение ворота уверенности для advice (стрелка при gate ≥ MEDIUM). */
@@ -708,10 +743,10 @@ class NavigatorEngine {
             /* Диагностика в UI: бины, сектор добора, gate/σ/depth результата. */
             scanDiag = if (scan.phase == Scan360.Phase.RUNNING) {
                 val p = scanPrompt
-                "бины=${p?.filled ?: scan.filledBins()}/${p?.total ?: scan.binCount} " +
-                    (p?.targetDeg?.let { "добор=${"%.0f".format(it)}° ($p.sectorSamples/$p.sectorTarget)" }
-                        ?: "bootstrap: свободный оборот") +
-                    " (${"%.0f".format(scan.cfg.sectorDeg)}°/бин, МНК-фит)"
+                val tgt = p?.targetDeg
+                val binsStr = scan.filledBins().toString() + "/" + scan.binCount
+                val topupStr = if (tgt != null) " добор=" + "%.0f".format(tgt) + "° (" + p!!.sectorSamples + "/" + p.sectorTarget + ")" else ""
+                binsStr + topupStr + " (" + "%.0f".format(scan.cfg.sectorDeg) + "°/бин)"
             } else scan.result?.let { r ->
                 "gate=${r.gate} φ=${"%.0f".format(r.bearingDeg)}° σ≈${"%.0f".format(r.sigmaDeg)}° " +
                     "depth=${"%.1f".format(r.depthDb)} дБ бины=${r.coveredSectors}/${r.totalSectors}"
@@ -719,6 +754,9 @@ class NavigatorEngine {
             scanAbortReason = scanAbortReason,
             scanBinsTotal = scan.binCount,
             scanRunPhase = if (scan.phase == Scan360.Phase.RUNNING) "FREE" else null,
+            /* Пассивное «живое» окно (ПОИСК БЕЗ КООРДИНАТ): диагностика
+               накопления бинов; null — сбор выключен. */
+            passiveBins = if (scan.collecting) scan.filledBins() else null,
         )
     }
 

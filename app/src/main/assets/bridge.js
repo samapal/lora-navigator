@@ -464,8 +464,9 @@
         Math.abs(((tgtBrg - course + 540) % 360) - 180) <= SCAN_ALIGN_DEG;
       var bins = nav.scanFilledBins || 0;
       /* Всего бинов — из native (8 при 45°/бин); знаменатель ФИКСИРОВАН
-         на прогон, добор — отдельной строкой (не сменой знаменателя). */
-      var binsTotal = nav.scanBinsTotal || 0;
+         на прогон, добор — отдельной строкой (не сменой знаменателя).
+         fallback 8: поле могло не прийти в первом кадре прогона. */
+      var binsTotal = nav.scanBinsTotal || 8;
       var hint;
       if (tgtBrg == null) {
         hint = 'СВОБОДНО СДЕЛАЙТЕ 1–2 ОБОРОТА — бины копятся по пакетам · ' + bins + '/' + binsTotal;
@@ -494,6 +495,9 @@
       (nav.blindMode ? ' · ПОИСК БЕЗ КООРДИНАТ' : '') +
       (nav.sigma != null ? ' · σ=' + Math.round(nav.sigma) + 'м' : '') +
       (nav.rssi != null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') +
+      /* Пассивная «живая модель круга» (blind-режим без скана): бины
+         копятся сами — показываем прогресс, чтобы было видно, что сбор идёт. */
+      (nav.passiveBins != null ? ' · нав.бины ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8) : '') +
       '\n' + (nav.advice || '') + scanTxt;
 
     if (nav.targetLat != null && nav.targetLon != null) LN.setTarget(nav.targetLat, nav.targetLon, true);

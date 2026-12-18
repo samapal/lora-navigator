@@ -404,6 +404,184 @@ class Scan360Test {
         }
     }
 
+    // ── Пассивное collecting-окно («живая модель круга», blind-режим) ────────
+
+    @Test fun `collecting accumulates bins without start`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        // Полный круг по центрам бинов: 8 бинов × 2 замера (12 с).
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        assertEquals("все 8 бинов заполнены", 8, scan.filledBins())
+        assertEquals("фаза скана не меняется", Scan360.Phase.IDLE, scan.phase)
+    }
+
+    @Test fun `collecting publishes passive fit same as manual scan`() {
+        // Тот же набор «по центрам бинов × 2 замера», что и в accumulating-тесте:
+        // пассивное окно и finish() ручного скана должны сойтись по φ.
+        val passive = Scan360(cfg())
+        var t = 0L
+        passive.startCollecting(t)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            passive.onHeading(t, h)
+            t += 12_000; passive.onPacket(t, rssiAt(h))
+            t += 12_000; passive.onPacket(t, rssiAt(h))
+        }
+        passive.tick(t + 1_000)
+        val pr = passive.result
+        assertNotNull("пассивный фит должен публиковаться при устойчивом покрытии", pr)
+        assertTrue("результат помечен passive", pr!!.passive)
+        assertTrue(
+            "пассивная φ=${pr.bearingDeg} ≈ $trueBrg°",
+            ang(pr.bearingDeg, trueBrg) <= 15.0,
+        )
+
+        val manual = Scan360(cfg())
+        var mt = 0L
+        manual.start(mt)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            manual.onHeading(mt, h)
+            mt += 12_000; manual.onPacket(mt, rssiAt(h))
+            mt += 12_000; manual.onPacket(mt, rssiAt(h))
+        }
+        val mr = manual.finish()
+        assertNotNull(mr)
+        assertTrue(
+            "φ пассива и finish() ручного скана сходятся: ${pr.bearingDeg} vs ${mr!!.bearingDeg}",
+            ang(pr.bearingDeg, mr.bearingDeg) <= 10.0,
+        )
+    }
+
+    @Test fun `collecting thin coverage no result`() {
+        // 2 бина < bootstrapMinBins(5): фит не устойчив — result не публикуем.
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        for (bin in 0 until 2) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        scan.tick(t + 1_000)
+        assertNull("тонкое покрытие — стрелку не ведём", scan.result)
+    }
+
+    @Test fun `collecting window resets by age`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        assertEquals(8, scan.filledBins())
+        // Тик после collectMaxAgeMs (10 мин) — окно сброшено, результата нет.
+        scan.tick(t + Scan360.Config().collectMaxAgeMs + 1_000)
+        assertEquals("окно сброшено по возрасту", 0, scan.filledBins())
+        assertNull(scan.result)
+    }
+
+    @Test fun `stopCollecting clears window and result`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        scan.tick(t + 1_000)
+        assertNotNull(scan.result)
+        scan.stopCollecting(t + 2_000)
+        assertEquals(0, scan.filledBins())
+        assertNull(scan.result)
+        // Пакеты после stop не копятся.
+        scan.onHeading(t + 3_000, 90.0)
+        scan.onPacket(t + 3_000, rssi(90.0))
+        assertEquals(0, scan.filledBins())
+    }
+
+    @Test fun `start resets collecting window`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        for (bin in 0 until 4) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        assertEquals(4, scan.filledBins())
+        // Ручной прогон: окно чистое, начинаем с нуля.
+        scan.start(t)
+        assertEquals(Scan360.Phase.RUNNING, scan.phase)
+        assertEquals(0, scan.filledBins())
+    }
+
+    @Test fun `passive collecting after DONE keeps manual result`() {
+        // После finish() (DONE) с keepResult=true пассивный сбор НЕ гасит
+        // результат ручного скана: бины и φ сохраняются, новые пакеты
+        // лишь уточняют модель (полевой сценарий: стрелка не должна
+        // пропадать сразу после завершения СКАН 360).
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        val manual = scan.finish()
+        assertNotNull(manual)
+        val manualBrg = manual!!.bearingDeg
+        // Возобновление сбора после DONE: результат и бины сохраняются.
+        scan.startCollecting(t, keepResult = true)
+        assertEquals("бины ручного скана сохранены", 8, scan.filledBins())
+        assertNotNull(scan.result)
+        scan.tick(t + 1_000)
+        assertEquals("φ ручного скана не сброшена", manualBrg, scan.result!!.bearingDeg, 1e-9)
+        // Стрелка живая: при расхождении живой модели с DONE-результатом
+        // она обновляется (пометка passive) — без разрыва и без зависания.
+        // Новый пакет в уже заполненный бин не ломает φ (медиана устойчива).
+        scan.onHeading(t + 2_000, 45.0)
+        scan.onPacket(t + 2_000, rssiAt(45.0))
+        scan.tick(t + 3_000)
+        assertTrue(
+            "φ остаётся ≈ ручной: ${scan.result!!.bearingDeg}",
+            ang(scan.result!!.bearingDeg, manualBrg) <= 15.0,
+        )
+    }
+
+    @Test fun `passive tick does not clear result on thin coverage`() {
+        // Тонкое покрытие в живом окне НЕ гасит результат ручного скана:
+        // result сохраняется, бины копятся дальше.
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        assertNotNull(scan.finish())
+        val brg = scan.result!!.bearingDeg
+        scan.startCollecting(t, keepResult = true)
+        // Тик при уже покрытом круге: fit не вырожден — результат жив.
+        scan.tick(t + 1_000)
+        assertNotNull("результат не погашен", scan.result)
+        assertEquals(brg, scan.result!!.bearingDeg, 1e-9)
+    }
+
     private fun ang(a: Double, b: Double): Double {
         val d = kotlin.math.abs(a - b) % 360; return if (d > 180) 360 - d else d
     }

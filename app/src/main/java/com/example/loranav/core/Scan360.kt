@@ -67,6 +67,8 @@ class Scan360(val cfg: Config = Config()) {
         val bootstrapMinBins: Int = 5,
         val bootstrapMinCoverageDeg: Double = 180.0,
         val bootstrapMinDepthDb: Double = 2.0,
+        /** Возраст пассивного окна: старше — авто-сброс (модель свежая). */
+        val collectMaxAgeMs: Long = 600_000,
     ) {
         /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
         val saturationEnabled: Boolean get() = !saturateDb.isNaN()
@@ -94,6 +96,8 @@ class Scan360(val cfg: Config = Config()) {
         val bearingDeg: Double, val gate: Gate, val confidence: Double, val sigmaDeg: Double,
         val depthDb: Double, val residualDb: Double,
         val coveredSectors: Int, val totalSectors: Int,
+        /** true — результат пассивного окна (живая модель круга вне скана). */
+        val passive: Boolean = false,
     )
 
     /** Частичный фит: результат solve3 + метрики качества для bootstrap/gate. */
@@ -116,6 +120,44 @@ class Scan360(val cfg: Config = Config()) {
     /** Сколько сэмплов отсеяно как выбросы/дубли — диагностика в UI. */
     var rejectedCount = 0; private set
 
+    /**
+     * Пассивный сбор («живая модель круга»): бины копятся с каждого пакета
+     * маяка БЕЗ запуска скана (включается движком в режиме «ПОИСК БЕЗ
+     * КООРДИНАТ»). Фаза при этом остаётся IDLE — механика RUNNING/DONE
+     * не затрагивается. Устойчивый фит окна пересчитывается в [tick] и
+     * публикуется в `result` с [Result.passive]=true.
+     */
+    var collecting = false; private set
+
+    /** Время начала текущего пассивного окна (для сброса по возрасту). */
+    private var collectStartMs = 0L
+
+    /**
+     * Включить пассивный сбор. По умолчанию окно чистое; [keepResult]=true —
+     * «продолжение после ручного скана»: результат DONE и накопленные бины
+     * СОХРАНЯЮТСЯ (стрелка не гаснет после финиша скана), новые пакеты
+     * уточняют медианы существующих бинов.
+     */
+    fun startCollecting(nowMs: Long = System.currentTimeMillis(), keepResult: Boolean = false) {
+        collecting = true
+        if (!keepResult) {
+            result = null
+            abortReason = null
+            saturatedCount = 0; rejectedCount = 0
+            samples.forEach { it.clear() }
+        }
+        collectStartMs = nowMs
+    }
+
+    /** Выключить пассивный сбор и очистить окно. */
+    fun stopCollecting(nowMs: Long = System.currentTimeMillis()) {
+        collecting = false
+        result = null
+        saturatedCount = 0; rejectedCount = 0
+        samples.forEach { it.clear() }
+        collectStartMs = nowMs
+    }
+
     private val samples = Array(binCount) { mutableListOf<Double>() }
     private var startMs = 0L
     private var lastHeadingMs = 0L; private var lastPacketMs = 0L
@@ -132,9 +174,16 @@ class Scan360(val cfg: Config = Config()) {
         startMs = nowMs; lastHeadingMs = nowMs; lastPacketMs = nowMs
         consecutiveSat = 0
         ring.clear(); lastPacketId = null
+        // Ручной прогон имеет приоритет: окно пассивного сбора чистое.
+        collectStartMs = nowMs
     }
 
-    fun cancel() { phase = Phase.IDLE; result = null; abortReason = null }
+    fun cancel() {
+        phase = Phase.IDLE; result = null; abortReason = null
+        // Пассивное окно тоже чистое: cancel — полный сброс сканера.
+        saturatedCount = 0; rejectedCount = 0
+        samples.forEach { it.clear() }
+    }
 
     fun filledBins(): Int = samples.count { it.isNotEmpty() }
 
@@ -158,7 +207,13 @@ class Scan360(val cfg: Config = Config()) {
      *        сэмпл); null — дедуп отключён (тесты/legacy).
      */
     fun onPacket(rxTimeMs: Long, sDb: Double, packetId: Int? = null) {
-        if (phase != Phase.RUNNING) return
+        if (phase != Phase.RUNNING) {
+            // Пассивный сбор: тот же пайплайн, но без abort-таймеров и prompt-тики.
+            // Окно чистится по возрасту в [tick]; старт/стоп — движок (blind-режим).
+            if (!collecting || phase == Phase.DONE) return
+            collectPacket(rxTimeMs, sDb)
+            return
+        }
         // Дедуп: повторный проход одного и того же пакета (SDK/routing-ack) —
         // не новый замер, а тот же самый.
         if (packetId != null && packetId == lastPacketId) { rejectedCount++; return }
@@ -184,11 +239,35 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     /**
+     * Сэмпл пассивного окна: дедуп, насыщение-прокол, outlier-отсев, бин по
+     * курсу. Без lastPacketId-дедупа между окнами (панель дедупа общая) —
+     * packetId в пассиве не дедупим: окно живёт долго и id могут повторяться.
+     */
+    private fun collectPacket(rxTimeMs: Long, sDb: Double) {
+        if (cfg.saturationEnabled && sDb >= cfg.saturateDb) {
+            saturatedCount++
+            return
+        }
+        val h = headingAt(rxTimeMs) ?: return
+        val bin = binOf(h)
+        val cur = samples[bin]
+        if (cur.isNotEmpty()) {
+            val med = median(cur)
+            if (abs(sDb - med) > cfg.outlierDb) { rejectedCount++; return }
+        }
+        cur.add(sDb)
+    }
+
+    /**
      * Тик 1 Гц из движка: stale-abort, авто-финиш по покрытию/runTimeout.
      * @return [Prompt] для UI или null (abort/финиш/не-Running).
      */
     fun tick(nowMs: Long): Prompt? {
-        if (phase != Phase.RUNNING) return null
+        if (phase != Phase.RUNNING) {
+            // Пассивный режим: сброс по возрасту + публикация живого фита.
+            if (collecting) tickCollecting(nowMs)
+            return null
+        }
         // Таймаут БЕЗ пакетов: маяк молчит дольше stalePacketMs — скан без
         // пакетов бессмыслен, abort с честной причиной.
         if (lastPacketMs != 0L && nowMs - lastPacketMs > cfg.stalePacketMs) {
@@ -241,6 +320,48 @@ class Scan360(val cfg: Config = Config()) {
         )
         phase = Phase.DONE
         return result
+    }
+
+    // ── Пассивное окно («живая модель круга») ────────────────────────────────
+
+    /**
+     * Тик пассивного сбора: авто-сброс окна по возрасту
+     * ([Config.collectMaxAgeMs]) и публикация фита в `result`
+     * (passive=true), когда покрытие устойчиво (fitStable). Фаза
+     * остаётся IDLE; окно НЕ очищается — модель живая, каждый новый
+     * пакет уточняет φ.
+     */
+    private fun tickCollecting(nowMs: Long) {
+        if (nowMs - collectStartMs >= cfg.collectMaxAgeMs) {
+            saturatedCount = 0; rejectedCount = 0
+            samples.forEach { it.clear() }
+            result = null
+            collectStartMs = nowMs
+            return
+        }
+        val fit = quickFit()
+        // Публикация живого фита: достаточно 3 бинов с покрытием ≥180°
+        // (fit != null уже гарантирует разрешимость МНК). Тонкое покрытие
+        // — result НЕ трогаем (не гасим результат ручного скана), копим.
+        val f = fit ?: return
+        if (f.coverageDeg < cfg.bootstrapMinCoverageDeg) return
+        // Публикация: живой фит публикуется, если его ещё нет ИЛИ φ/depth
+        // заметно изменились (пассивное окно уточняет модель; бины после
+        // keepResult — те же, что и у ручного скана, поэтому DONE-результат
+        // эволюционирует в живую модель без разрыва стрелки).
+        val cur = result
+        if (cur != null &&
+            angDist(cur.bearingDeg, f.phiDeg) <= 0.5 &&
+            abs(cur.depthDb - f.depthDb) <= 0.05
+        ) return
+        val gate = gateOf(f)
+        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+        result = Result(
+            bearingDeg = f.phiDeg, gate = gate, confidence = conf,
+            sigmaDeg = f.sigmaDeg(), depthDb = f.depthDb, residualDb = f.residualDb,
+            coveredSectors = f.coveredBins, totalSectors = binCount,
+            passive = true,
+        )
     }
 
     // ── Внутреннее: фит, gate, промпт ────────────────────────────────────────

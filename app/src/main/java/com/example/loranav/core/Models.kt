@@ -158,4 +158,9 @@ data class NavState(
     val scanBinsTotal: Int = 0,
     /** Текущий прогон скана: COARSE / REFINE / null — скан не идёт. */
     val scanRunPhase: String? = null,
+    /**
+     * Заполненные бины пассивного «живого» окна (ПОИСК БЕЗ КООРДИНАТ без
+     * СКАН 360). null — пассивный сбор выключен.
+     */
+    val passiveBins: Int? = null,
 )
