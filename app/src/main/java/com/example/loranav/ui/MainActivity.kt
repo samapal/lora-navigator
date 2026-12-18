@@ -316,6 +316,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
            undefined и не показывал «СТРЕЛКА → X°» (проверено на устройстве: 0/24). */
         put("scanTargetBearing", nav.scanTargetBearingDeg ?: JSONObject.NULL)
         put("scanBinsFilled", nav.scanFilledBins)
+        /* Всего бинов текущего прогона из native (8 для coarse 45°, 24 для refine 10°)
+           + фаза прогона: bridge.js больше не хардкодит 24 и не путает COARSE/REFINE. */
+        put("scanBinsTotal", nav.scanBinsTotal)
+        put("scanRunPhase", nav.scanRunPhase ?: JSONObject.NULL)
+        put("scanAbortReason", nav.scanAbortReason ?: JSONObject.NULL)
+        put("scanDiag", nav.scanDiag ?: JSONObject.NULL)
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

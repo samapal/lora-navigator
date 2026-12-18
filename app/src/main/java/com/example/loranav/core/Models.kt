@@ -28,6 +28,12 @@ data class MeshSample(
     val portNum: Int,
     val position: MeshPosition?,
     val rxTimeSec: Long,
+    /**
+     * id меш-пакета (MeshPacket.id): дедуп burst-повторов в скане — один пакет
+     * не должен давать несколько сэмплов в бин (position+routing-ack+nodeinfo
+     * в одну секунду). 0 — не передан (дедуп отключён).
+     */
+    val packetId: Int = 0,
 )
 
 /**
@@ -140,4 +146,16 @@ data class NavState(
      * бина. Стрелка компаса ведёт пользователя на этот угол; null — скан не идёт.
      */
     val scanTargetBearingDeg: Double? = null,
+    /**
+     * Диагностика Скан-360° для UI: «почему бины не копятся» — принято сэмплов,
+     * в текущем секторе, азимут компаса. Показываем пользователю вместо гадания
+     * по logcat (на MIUI/LineageOS debug-логи режутся прошивкой).
+     */
+    val scanDiag: String? = null,
+    /** Причина abort скана (насыщение/пропали пакеты) — для advice; null — скан цел. */
+    val scanAbortReason: String? = null,
+    /** Число бинов текущего прогона (8 для coarse 45°, 24 для refine 10°). */
+    val scanBinsTotal: Int = 0,
+    /** Текущий прогон скана: COARSE / REFINE / null — скан не идёт. */
+    val scanRunPhase: String? = null,
 )

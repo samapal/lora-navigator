@@ -40,8 +40,9 @@
     if (++diagN % 5 !== 1) return;
     console.log('LNBridge nav: ' + sig);
   }
-  /* Скан 360°: всего бинов для счётчика прогресса в UI (зеркало Scan360.BIN_COUNT). */
-  var SCAN_BINS_TOTAL = 24;
+  /* Скан 360°: всего бинов приходит из native (nav.scanBinsTotal): 8 для
+  coarse 45°, 24 для refine 10°. Хардкод 24 врал на coarse-прогоне («0/24»
+  при фактически 8 бинах). Fallback 24 — только если поле ещё не пришло. */
   /* Допуск совпадения курса со стрелкой, ° — «пользователь встал на сектор». */
   var SCAN_ALIGN_DEG = 8;
   /* Последний азимут компаса: приходит лёгким потоком LN.setNativeHeading (15 Гц),
@@ -462,21 +463,28 @@
       var aligned = tgtBrg != null && course != null &&
         Math.abs(((tgtBrg - course + 540) % 360) - 180) <= SCAN_ALIGN_DEG;
       var bins = nav.scanFilledBins || 0;
+      /* Всего бинов — из native (coarse=8, refine=24); fallback 24 до первого onState. */
+      var binsTotal = nav.scanBinsTotal || 24;
+      var runPhase = nav.scanRunPhase || '';
+      var hint;
       if (tgtBrg == null) {
-        setScanHint('СКАН 360° · ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов — ждём азимут компаса…');
-        scanTxt = '\nСКАН 360° ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов';
+        hint = 'СКАН 360° ' + (runPhase ? '(' + runPhase + ') ' : '') + '· ' + bins + '/' + binsTotal + ' бинов — ждём азимут компаса…';
+        scanTxt = '\nСКАН 360° ' + bins + '/' + binsTotal + ' бинов';
       } else if (!aligned) {
-        setScanHint('▶ ПОВЕРНИТЕСЬ НА ' + pad3(tgtBrg) + '° — совместите стрелку с треугольником сверху\n' +
-          'Сбор: ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов · курс ' + (course != null ? pad3(Math.round(course)) + '°' : '—'));
-        scanTxt = '\nСКАН 360° ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов\nПОВЕРНИТЕСЬ НА ' +
+        hint = '▶ ПОВЕРНИТЕСЬ НА ' + pad3(tgtBrg) + '° — совместите стрелку с треугольником сверху\n' +
+          'Сбор: ' + bins + '/' + binsTotal + ' бинов · курс ' + (course != null ? pad3(Math.round(course)) + '°' : '—');
+        scanTxt = '\nСКАН 360° ' + bins + '/' + binsTotal + ' бинов\nПОВЕРНИТЕСЬ НА ' +
           pad3(tgtBrg) + '° (сейчас ' + (course != null ? pad3(Math.round(course)) + '°' : '—') + ')';
       } else {
-        setScanHint('⏸ ЗАМИРАЙТЕ — копим уровень в секторе ' + pad3(tgtBrg) + '°\n' +
-          'Сбор: ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов' +
-          (nav.scanPaceHint ? ' · ' + nav.scanPaceHint : ''));
+        hint = '⏸ ЗАМИРАЙТЕ — копим уровень в секторе ' + pad3(tgtBrg) + '°\n' +
+          'Сбор: ' + bins + '/' + binsTotal + ' бинов';
         scanTxt = '\nЗАМИРАЙТЕ на ' + pad3(tgtBrg) + '° — копим уровень (' +
-          bins + '/' + SCAN_BINS_TOTAL + ' бинов)';
+          bins + '/' + binsTotal + ' бинов)';
       }
+      /* Диагностика под рукой: если бины не растут, сразу видно причину
+         (нет сэмплов / нет азимута / копится сектор) без logcat. */
+      if (nav.scanDiag) hint += '\n' + nav.scanDiag;
+      setScanHint(hint);
     } else {
       if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
       setScanHint('');

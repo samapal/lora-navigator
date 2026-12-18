@@ -47,6 +47,8 @@ object MeshConvert {
             portNum = d?.portnum?.value ?: PORT_UNKNOWN,
             position = pos,
             rxTimeSec = (p.rx_time ?: 0).toLong(),
+            // id пакета для дедупа burst-повторов в скане (один пакет = один сэмпл)
+            packetId = p.id,
         )
     }
 

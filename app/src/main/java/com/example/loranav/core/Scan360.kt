@@ -1,287 +1,251 @@
 package com.example.loranav.core
 
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
 /**
- * Пеленг «телом-экраном» (360°): пользователь прижимает пеленгатор к груди
- * и поворачивается; тело гасит сигнал со спины на 8–15 дБ, компас даёт азимут.
+ * Секторный скан «тело-экран», управляемый ВРЕМЕНЕМ (dwell), не пакетами.
+ * Пакет только кладёт замер в бин (атрибуция по heading в момент приёма);
+ * переход сектора — по dwell+наполнению либо таймауту (не виснет).
  *
- * Протокол «стоп-и-смотри» (главная физическая поправка: RSSI приходит только
- * с пакетом, а авто-пинг — раз в 12 с, поэтому крутиться «за 20–30 секунд»
- * физически невозможно — бины остаются пустыми):
- *  - пользователь поворачивается по секторам и ЗАМИРАЕТ;
- *  - пока heading стабилен [STAND_STILL_DEG], все приходящие RSSI усредняются
- *    в текущий сектор (усреднение снижает σ и добавляет сэмплы в бин);
- *  - покрытие считается по непустым бинам, finish при [MIN_FILLED_BINS] бинах;
- *  - пик ищется по максимуму средних; дополнительно проверяется минимум (+180°):
- *    при «body fade» минимум часто резче пика.
+ * Два прогона без переписывания автомата:
+ *   COARSE = Config(sectorDeg=45, subset=null, minSamplesPerBin=2)  // полный круг
+ *   REFINE = refineConfig(coarseResult, sectorDeg=10, minSamplesPerBin=3)
  *
- * Чистая математика — тестируется без Android.
+ * Робастность (из разбора полевого провала):
+ *  - [Config.saturateDb]: сэмпл выше порога насыщения НЕ кладётся в бин и
+ *    считается насыщением — [saturatedCount]. Скан в зоне насыщения физически
+ *    не работает (плоская диаграмма): движок по saturatedCount>=2 делает abort.
+ *  - Робастный отсев: сэмпл, отклоняющийся от бегущей медианы бина более чем
+ *    на [Config.outlierDb], игнорируется (fading/burst-мусор).
+ *  - Дедуп по packetId: burst «position+routing-ack+nodeinfo» в одну секунду
+ *    даёт один сэмпл в бин, а не три.
+ *  - Таймаут без пакетов (lastPacketMs старше [Config.stalePacketMs]) — abort
+ *    скана, а не молоть пустые сектора; таймаут с недобором — noData-сектор.
+ *
+ * Gate: HIGH = (пик−антипод ≥ 8) И (пик−БОКА ±90° ≥ 3).
+ * Бока именно ±90°, НЕ ±15°: тело-экран — широкая косинусная диаграмма,
+ * контраст пик−сосед(±15°) ≈ 0.2 дБ и порог 3 дБ там недостижим.
  */
-class Scan360 {
+class Scan360(val cfg: Config = Config()) {
+
+    data class Config(
+        val sectorDeg: Double = 15.0,
+        val subset: List<Int>? = null,          // null = полный круг
+        val minSamplesPerBin: Int = 3,
+        /** Дwell под естественный темп пинга 12 с: ≥3 пакета с запасом на пропуск. */
+        val dwellMs: Long = 42_000,
+        /** Не закрывать сектор раньше, чем можно набрать minSamples при пинге 12 с. */
+        val sectorTimeoutMs: Long = 50_000,
+        /** Сэмпл старше этой давности = «пакеты маяка пропали» → abort, не таймаут. */
+        val stalePacketMs: Long = 40_000,
+        /** Насыщение приёмника: выше порога сэмпл недостоверен (плоская диаграмма). */
+        val saturateDb: Double = Double.NaN,
+        /** Отклонение от бегущей медианы бина, дБ — за это считаем выбросом. */
+        val outlierDb: Double = 8.0,
+        val gateAntipodeDb: Double = 8.0,
+        val gateNeighborDb: Double = 3.0,
+    ) {
+        /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
+        val saturationEnabled: Boolean get() = !saturateDb.isNaN()
+    }
 
     enum class Phase { IDLE, RUNNING, DONE }
-
+    enum class Gate { HIGH, MEDIUM, LOW }
+    data class Prompt(val sector: Int, val targetDeg: Double, val dwellLeftMs: Long, val note: String)
     data class Result(
-        val bearingDeg: Double,
-        /** 0..1: насколько пик выражен относительно соседних секторов. */
-        val confidence: Double,
-        val samples: Int,
-        val coverageDeg: Double,
-        /** true — выбран минимум (цель за спиной), азимут уже развёрнут на 180°. */
-        val viaMinimum: Boolean = false,
+        val bearingDeg: Double, val gate: Gate, val confidence: Double, val sigmaDeg: Double,
+        val peakAntipodeDb: Double?, val peakNeighborDb: Double?,
+        val filledBins: Int, val noDataSectors: List<Int>, val sectorDeg: Double,
     )
 
-    var phase: Phase = Phase.IDLE
-        private set
+    val binCount = (360.0 / cfg.sectorDeg).roundToInt()
+    private val targets = cfg.subset ?: (0 until binCount).toList()
 
-    /** Угол, пройденный при вращении (сумма модулей покрытых дуг), градусы. */
-    var progressDeg: Double = 0.0
-        private set
+    var phase = Phase.IDLE; private set
+    var result: Result? = null; private set
 
-    var result: Result? = null
-        private set
+    /** Причина abort (насыщение / пропали пакеты) — читает движок для advice. */
+    var abortReason: String? = null; private set
 
-    private val bins = DoubleArray(BIN_COUNT)
-    private val binHits = IntArray(BIN_COUNT)
-    private var lastHeading: Double? = null
-    private var totalSamples = 0
+    /** Сколько сэмплов отсеяно как насыщение (для гейта abort в движке). */
+    var saturatedCount = 0; private set
 
-    /** Текущий «стояночный» сектор: heading усредняется в него, пока не сдвинулся. */
-    private var standHeading: Double = Double.NaN
-    private var standSum = 0.0
-    private var standCount = 0
+    /** Сколько сэмплов отсеяно как выбросы/дубли — диагностика в UI. */
+    var rejectedCount = 0; private set
 
-    /** Сглаженный темп вращения, °/с (0 — стоит/нет данных). Для подсказок UI. */
-    var rotationRateDegPerSec: Double = 0.0
-        private set
+    private val samples = Array(binCount) { mutableListOf<Double>() }
+    private val visited = BooleanArray(binCount)
+    private val sectorNoData = mutableListOf<Int>()
+    private var ti = 0                                   // индекс в targets
+    private var sectorStart = 0L; private var dwellStart: Long? = null
+    private var lastHeadingMs = 0L; private var lastPacketMs = 0L
+    private val ring = ArrayDeque<Pair<Long, Double>>()
+    /** packetId последнего принятого пакета — дедуп burst-повторов. */
+    private var lastPacketId: Int? = null
 
-    /** Момента последнего заметного движения (мс) — для подсказки «замерь». */
-    private var lastMoveMs: Long = 0L
-
-    /** Стоит ли пользователь сейчас (heading стабилен и движения не было). */
-    val isStanding: Boolean
-        get() = System.currentTimeMillis() - lastMoveMs >= STAND_DWELL_MS
-
-    /**
-     * Подсказка темпа для UI: «крутитесь медленно», «ЗАМИРИТЕ — копим уровень», …
-     * Опирается на сглаженный темп вращения и признак стоянки.
-     */
-    fun paceHint(): String = when {
-        rotationRateDegPerSec <= 0.0 -> "ждём первый замер…"
-        isStanding -> "ЗАМИРАЙТЕ — копим уровень в этом секторе"
-        rotationRateDegPerSec > FAST_RATE_DPS ->
-            "СЛИШКОМ БЫСТРО (${rotationRateDegPerSec.toInt()}°/с) — тормозите, уровни не успевают"
-        rotationRateDegPerSec > STAND_RATE_DPS ->
-            "Крутитесь (~${rotationRateDegPerSec.toInt()}°/с) — медленно, ~15°/с"
-        else -> "Хорошо — держите темп и замирайте в секторе"
+    fun start(nowMs: Long) {
+        phase = Phase.RUNNING; result = null
+        abortReason = null; saturatedCount = 0; rejectedCount = 0
+        samples.forEach { it.clear() }; visited.fill(false)
+        sectorNoData.clear()
+        ti = 0; sectorStart = nowMs; dwellStart = null
+        ring.clear(); lastHeadingMs = nowMs; lastPacketMs = nowMs
+        lastPacketId = null
     }
+    fun cancel() { phase = Phase.IDLE; result = null; abortReason = null }
+    fun filledBins(): Int = samples.count { it.isNotEmpty() }
 
-    /**
-     * Целевой азимут «стоп-и-смотри» протокола: центр ближайшего НЕзаполненного
-     * бина. Стрелка компаса ведёт пользователя на этот угол — он поворачивается
-     * вместе с телефоном/пеленгатором и замирает, пока бин не накопит пакеты.
-     * null — вне RUNNING (все бины заполнены или скан не запущен).
-     */
-    val nextBinBearingDeg: Double?
-        get() {
-            if (phase != Phase.RUNNING) return null
-            for (k in 0 until BIN_COUNT) {
-                val i = (firstEmptyBin() + k).mod(BIN_COUNT)
-                if (binHits[i] == 0) return (i + 0.5) * 360.0 / BIN_COUNT
-            }
-            return null
-        }
+    /** Насыщение в зоне текущего прогона: гейт abort для движка. */
+    val inSaturationZone: Boolean get() = cfg.saturationEnabled && saturatedCount >= 2
 
-    /** Индекс ближайшего пустого бина от текущего курса (стрелка-указатель). */
-    private fun firstEmptyBin(): Int {
-        val h = lastHeading ?: return 0
-        val cur = ((h / 360.0 * BIN_COUNT).toInt()).mod(BIN_COUNT)
-        return cur
-    }
-
-    fun start() {
-        phase = Phase.RUNNING
-        progressDeg = 0.0
-        result = null
-        bins.fill(0.0); binHits.fill(0)
-        lastHeading = null
-        totalSamples = 0
-        standHeading = Double.NaN
-        standSum = 0.0
-        standCount = 0
-        rotationRateDegPerSec = 0.0
-        lastMoveMs = System.currentTimeMillis()
-    }
-
-    fun cancel() {
-        phase = Phase.IDLE
-        result = null
-    }
-
-    /**
-     * Добавить замер. headingDeg — истинный азимут телефона (компас),
-     * rssiDb — сырой rx_rssi пакета.
-     */
-    fun sample(headingDeg: Double, rssiDb: Double, dtSec: Double = 0.0) {
+    /** Завершить скан abort-ом (насыщение/пропали пакеты): результат не считается. */
+    fun abort(reason: String) {
         if (phase != Phase.RUNNING) return
-        val prev = lastHeading
-        if (prev != null) {
-            val d = Geo.angularDistance(headingDeg, prev)
-            progressDeg += d
-            // Темп вращения, °/с — для подсказки «крутите медленнее».
-            // dtSec == 0 (тесты/старый вызов) — темп не обновляем.
-            if (dtSec > 0.0) {
-                val inst = d / dtSec
-                //EMA сглаживание: одиночный рывок компаса не должен дёргать подсказку
-                rotationRateDegPerSec =
-                    if (rotationRateDegPerSec == 0.0) inst
-                    else rotationRateDegPerSec + 0.5 * (inst - rotationRateDegPerSec)
-                // Момент последнего движения — для подсказки «замерь».
-                if (inst > STAND_RATE_DPS) lastMoveMs = System.currentTimeMillis()
-            }
-        }
-        lastHeading = headingDeg
-        totalSamples++
-
-        // Стояночное усреднение: если не сдвинулись более чем на STAND_STILL_DEG,
-        // копим сэмплы в один сектор — каждый пакет даёт вклад в его среднее.
-        if (standHeading.isNaN() || Geo.angularDistance(headingDeg, standHeading) > STAND_STILL_DEG) {
-            flushStand()
-            standHeading = headingDeg
-            standSum = 0.0
-            standCount = 0
-        }
-        standSum += rssiDb
-        standCount++
-
-        /* Диагностика: сколько сэмплов уже в «не сброшенном» секторе и сколько
-           всего принято. Если samples растёт, а filledBins — 0, значит
-           flushStand() никогда не вызывался (heading скачет внутри 7.5°)
-           или финиш не наступает по другой причине. */
-        lastSamples = totalSamples
-        lastFilledBins = filledBins()
-        lastPending = standCount
-
-        if (filledBins() >= MIN_FILLED_BINS) finish()
+        phase = Phase.IDLE; result = null; abortReason = reason
     }
 
-    // ── Счётчики диагностики (adb logcat -s NavigatorEngine) ────────────────
+    fun onHeading(tsMs: Long, deg: Double) {
+        lastHeadingMs = tsMs
+        ring.addLast(tsMs to deg); while (ring.size > 400) ring.removeFirst()
+    }
 
-    /** Всего принято сэмплов в этом скане. */
-    var lastSamples: Int = 0
-        private set
-
-    /** Заполненных бинов на момент последнего замера. */
-    var lastFilledBins: Int = 0
-        private set
-
-    /** сэмплов в текущем (ещё не сброшенном в бин) секторе. */
-    var lastPending: Int = 0
-        private set
-
-    /** Завершить вручную; возвращает результат или null (мало данных).
-     *
-     *  autoFinish=true (путь из [sample]): при полном покрытии режим
-     *  автоматически отключается (DONE) — пользователь ничего не нажимает.
-     *  autoFinish=false (кнопка «стоп»): покрытых бинов может не хватать —
-     *  считаем результат по тому, что успели накопить (нужен ≥1 бин).
+    /**
+     * @param packetId id меш-пакета (дедуп burst-повторов: один пакет = один сэмпл);
+     *        null — дедуп отключён (тесты/legacy).
      */
-    fun finish(autoFinish: Boolean = true): Result? {
-        flushStand()
-        val filled = filledBins()
-        val minBins = if (autoFinish) MIN_FILLED_BINS else 1
-        if (filled < minBins) {
-            phase = Phase.IDLE
+    fun onPacket(rxTimeMs: Long, sDb: Double, packetId: Int? = null) {
+        if (phase != Phase.RUNNING) return
+        // Дедуп: повторный проход одного и того же пакета (SDK/routing-ack) —
+        // не новый замер, а тот же самый.
+        if (packetId != null && packetId == lastPacketId) { rejectedCount++; return }
+        lastPacketId = packetId
+        lastPacketMs = rxTimeMs
+        // Насыщение: замер недостоверен (плоская диаграмма, прыжки ±10 дБ).
+        // Не кладём в бин; движок по saturatedCount>=2 отказывается от скана.
+        if (cfg.saturationEnabled && sDb >= cfg.saturateDb) { saturatedCount++; return }
+        val h = headingAt(rxTimeMs) ?: return
+        val bin = binOf(h)
+        // Робастный отсев: внутри сектора (dwell) истинный уровень ~постоянен,
+        // поэтому отклонение от бегущей медианы > outlierDb — fading/мусор.
+        val cur = samples[bin]
+        if (cur.isNotEmpty()) {
+            val med = median(cur)
+            if (abs(sDb - med) > cfg.outlierDb) { rejectedCount++; return }
+        }
+        cur.add(sDb)
+    }
+
+    fun tick(nowMs: Long): Prompt? {
+        if (phase != Phase.RUNNING) return null
+        // Таймаут БЕЗ пакетов: маяк молчит дольше stalePacketMs — скан без пакетов
+        // бессмыслен, abort с честной причиной (не крутим пустые сектора).
+        if (lastPacketMs != 0L && nowMs - lastPacketMs > cfg.stalePacketMs) {
+            abort("нет пакетов маяка ${nowMs - lastPacketMs} мс — проверьте выбор узла/пинг")
             return null
         }
-        // Среднее по непустым бинам
-        val means = DoubleArray(BIN_COUNT) { i ->
-            if (binHits[i] > 0) bins[i] / binHits[i] else Double.NaN
+        val note = when {
+            nowMs - lastHeadingMs > 2_000 -> "КОМПАС МОЛЧИТ — проверьте датчик/экран"
+            nowMs - lastPacketMs > 24_000 -> "НЕТ ПАКЕТОВ МАЯКА — проверьте выбор/пинг"
+            else -> ""
         }
-        // Круговые максимум и минимум среди непустых
-        var peak = -1; var peakVal = Double.NEGATIVE_INFINITY
-        var trough = -1; var troughVal = Double.POSITIVE_INFINITY
-        for (i in 0 until BIN_COUNT) {
-            if (binHits[i] == 0) continue
-            if (means[i] > peakVal) { peakVal = means[i]; peak = i }
-            if (means[i] < troughVal) { troughVal = means[i]; trough = i }
+        val cur = targets[ti]
+        val center = cur * cfg.sectorDeg + cfg.sectorDeg / 2
+        val h = headingAt(nowMs)
+        val inSector = h != null && angDist(h, center) <= cfg.sectorDeg / 2
+        if (inSector && dwellStart == null) dwellStart = nowMs
+        if (!inSector) dwellStart = null
+        val satisfied = samples[cur].size >= cfg.minSamplesPerBin
+        val dwellDone = dwellStart != null && nowMs - dwellStart!! >= cfg.dwellMs
+        val timeout = nowMs - sectorStart >= cfg.sectorTimeoutMs
+        if ((dwellDone && satisfied) || timeout) {
+            visited[cur] = true
+            // Недобор (0–minSamples−1): помечаем noData и идём дальше, не роняя скан.
+            if (samples[cur].size < cfg.minSamplesPerBin) sectorNoData += cur
+            val next = targets.indexOfFirst { !visited[it] }
+            if (next < 0) { finish(); return null }
+            ti = next; sectorStart = nowMs; dwellStart = null
         }
+        val left = if (dwellStart != null) (cfg.dwellMs - (nowMs - dwellStart!!)).coerceAtLeast(0) else cfg.dwellMs
+        return Prompt(cur, center, left, note)
+    }
+
+    fun finish(): Result? {
+        val med = DoubleArray(binCount) { Double.NaN }
+        for (i in 0 until binCount) if (samples[i].isNotEmpty()) med[i] = median(samples[i])
+        var peak = -1; var pv = Double.NEGATIVE_INFINITY
+        for (i in targets) if (!med[i].isNaN() && med[i] > pv) { pv = med[i]; peak = i }
         if (peak < 0) { phase = Phase.IDLE; return null }
 
-        // Контраст пика к соседям ±2 бина (±30°)
-        val peakContrast = peakVal - neighborMean(means, peak)
-        // При «body fade» минимум (цель за спиной) часто резче пика —
-        // используем минимум, если его провал заметно глубже контраста пика.
-        val troughContrast = neighborMean(means, trough) - troughVal
-        val useMinimum = trough >= 0 && troughContrast > peakContrast + MIN_TROUGH_MARGIN_DB
+        val anti = (peak + binCount / 2) % binCount
+        val sideA = (peak + binCount / 4) % binCount
+        val sideB = (peak + 3 * binCount / 4) % binCount
+        val antiV = med[anti].takeIf { !it.isNaN() }
+        val sides = listOfNotNull(med[sideA].takeIf { !it.isNaN() }, med[sideB].takeIf { !it.isNaN() })
+        val peakAnti = antiV?.let { pv - it }
+        val peakNeigh = sides.takeIf { it.isNotEmpty() }?.let { pv - it.average() }
 
-        val bearing = (if (useMinimum) (trough + 0.5 + 12.0) else (peak + 0.5)) * 360.0 / BIN_COUNT
-        val contrast = if (useMinimum) troughContrast else peakContrast
-        val confidence = (contrast / 8.0).coerceIn(0.0, 1.0)
-        result = Result(bearing % 360.0, confidence, totalSamples, coverageDeg(), useMinimum)
+        val okA = peakAnti != null && peakAnti >= cfg.gateAntipodeDb
+        val okN = peakNeigh != null && peakNeigh >= cfg.gateNeighborDb
+        val gate = when { okA && okN -> Gate.HIGH; okA || okN -> Gate.MEDIUM; else -> Gate.LOW }
+        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+
+        // суб-бинный пеленг: взвешенный круговой центроид пика и соседей
+        var se = 0.0; var sn = 0.0
+        for (d in -1..1) {
+            val i = (peak + d + binCount) % binCount
+            if (med[i].isNaN()) continue
+            val w = (med[i] - (pv - 6.0)).coerceAtLeast(0.0)
+            val a = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            se += w * sin(a); sn += w * cos(a)
+        }
+        val bearing = (Math.toDegrees(atan2(se, sn)) + 360.0) % 360.0
+        val sigma = (cfg.sectorDeg / sqrt(12.0)) / conf.coerceIn(0.3, 1.0)
+
+        result = Result(bearing, gate, conf, sigma, peakAnti, peakNeigh,
+                        filledBins(), sectorNoData.toList(), cfg.sectorDeg)
         phase = Phase.DONE
         return result
     }
 
-    /** Покрытые бины, ° — доля непустых бинов от круга. */
-    fun coverageDeg(): Double = filledBins() * 360.0 / BIN_COUNT
-
-    /** Сколько бинов уже заполнено (из MIN_FILLED_BINS). */
-    fun filledBins(): Int = binHits.count { it > 0 }
-
-    /** Сколько сэмплов ещё не сброшено в бин (текущая стоянка). */
-    fun pendingStandSamples(): Int = standCount
-
-    private fun neighborMean(means: DoubleArray, i: Int): Double {
-        var sum = 0.0; var cnt = 0
-        for (d in -4..4) {
-            if (d == 0) continue
-            val j = (i + d).mod(BIN_COUNT)
-            if (binHits[j] > 0) { sum += means[j]; cnt++ }
-        }
-        // Пустые соседи считаем на 6 дБ хуже — консервативная оценка контраста
-        val missing = 8 - cnt
-        if (missing > 0 && means[i].isFinite()) sum += missing * (means[i] - 6.0)
-        return if (cnt > 0) sum / 8.0 else (if (means[i].isFinite()) means[i] - 6.0 else 0.0)
+    private fun binOf(h: Double): Int = (h / cfg.sectorDeg).toInt().mod(binCount)
+    private fun median(v: List<Double>): Double {
+        val s = v.sorted(); val m = s.size / 2
+        return if (s.size % 2 == 1) s[m] else (s[m - 1] + s[m]) / 2
     }
-
-    /** Сбросить стояночный сектор в бин. */
-    private fun flushStand() {
-        if (standHeading.isNaN() || standCount == 0) return
-        val bin = ((standHeading / 360.0 * BIN_COUNT).toInt()).mod(BIN_COUNT)
-        bins[bin] += standSum
-        binHits[bin] += standCount
-        standSum = 0.0
-        standCount = 0
+    private fun headingAt(ts: Long): Double? {
+        if (ring.isEmpty()) return null
+        val a = ring.lastOrNull { it.first <= ts } ?: ring.first()
+        val b = ring.firstOrNull { it.first >= ts } ?: ring.last()
+        if (a.first == b.first) return a.second
+        val t = (ts - a.first).toDouble() / (b.first - a.first)
+        var d = b.second - a.second
+        if (d > 180) d -= 360; if (d < -180) d += 360
+        return (a.second + d * t + 360) % 360
+    }
+    private fun angDist(a: Double, b: Double): Double {
+        val d = abs(a - b) % 360; return if (d > 180) 360 - d else d
     }
 
     companion object {
-        private const val BIN_COUNT = 24 // 15° на бин
-
-        /** Замер считается «стояночным», пока heading не сдвинулся больше этого. */
-        const val STAND_STILL_DEG = 7.5
-
-        /** Порог finish: 18 бинов из 24 (270° покрытия). */
-        const val MIN_FILLED_BINS = 18
-
-        /** Насколько провал минимума должен превышать контраст пика, чтобы выбрать минимум. */
-        private const val MIN_TROUGH_MARGIN_DB = 2.0
-
         /**
-         * Темп вращения, выше которого пользователь «крутится слишком быстро»
-         * (°/с): пакеты идут раз в ~12 с, бин не успевает накопить уровни.
+         * REFINE-прогон: узкие сектора подмножеством ±halfWidth вокруг coarse-пика.
+         * minSamples=3 (у refine дwell короче относительно темпа пинга — нужен
+         * третий пакет для медианы).
          */
-        const val FAST_RATE_DPS = 40.0
-
-        /**
-         * Темп вращения, выше которого это ещё не «стоянка» (°/с). Ниже —
-         * считаем, что пользователь замер в секторе и копим уровни.
-         */
-        const val STAND_RATE_DPS = 15.0
-
-        /**
-         * Сколько мс без заметного движения считать пользователя «замершим»
-         * (подсказка «ЗАМИРАЙТЕ — копим уровень»).corresponds к ~2 пакетам.
-         */
-        const val STAND_DWELL_MS = 20_000L
+        fun refineConfig(coarse: Result, sectorDeg: Double = 10.0, halfWidthDeg: Double = 45.0,
+                         base: Config = Config()): Config {
+            val n = (360.0 / sectorDeg).roundToInt()
+            val subset = (0 until n).filter {
+                val c = it * sectorDeg + sectorDeg / 2
+                val d = abs(c - coarse.bearingDeg) % 360
+                (if (d > 180) 360 - d else d) <= halfWidthDeg
+            }
+            return base.copy(sectorDeg = sectorDeg, subset = subset, minSamplesPerBin = 3)
+        }
     }
 }

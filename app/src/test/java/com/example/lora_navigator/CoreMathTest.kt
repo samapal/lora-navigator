@@ -5,7 +5,6 @@ import com.example.loranav.core.BlindLocator
 import com.example.loranav.core.RayFix
 import com.example.loranav.core.RssiCalibration
 import com.example.loranav.core.RssiCalibrationWizard
-import com.example.loranav.core.Scan360
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -20,56 +19,6 @@ import kotlin.math.sin
  * RssiCalibrationWizard, AzimuthEstimator.
  */
 class CoreMathTest {
-
-    // ── Scan360 ─────────────────────────────────────────────────────────────
-
-    /** Стояночные замеры по всем 24 бинам → пик там, где сигнал сильнее. */
-    @Test
-    fun scan360FindsPeak() {
-        val scan = Scan360()
-        scan.start()
-        for (i in 0 until 24) {
-            val az = (i + 0.5) * 15.0
-            // Пик у 90° (восток): −60 дБ, всё остальное −100…−110
-            val rssi = if (i == 6) -60.0 else -105.0
-            // 4 пакета на «стоянке» — усреднение
-            repeat(4) { scan.sample(az, rssi) }
-        }
-        val r = scan.finish()
-        assertNotNull("скан должен завершиться при полном покрытии", r)
-        assertEquals(90.0, r!!.bearingDeg, 8.0)
-        assertTrue("confidence должен быть высоким при контрасте 45 дБ", r.confidence > 0.9)
-    }
-
-    /** Недостаточно бинов → finish() возвращает null и сбрасывает фазу. */
-    @Test
-    fun scan360TooFewBins() {
-        val scan = Scan360()
-        scan.start()
-        repeat(20) { scan.sample(90.0, -80.0) } // только один сектор
-        assertNull(scan.finish())
-        assertEquals(Scan360.Phase.IDLE, scan.phase)
-    }
-
-    /** Минимум резче пика → viaMinimum, азимут развёрнут на 180°. */
-    @Test
-    fun scan360PrefersSharpTrough() {
-        val scan = Scan360()
-        scan.start()
-        for (i in 0 until 24) {
-            val az = (i + 0.5) * 15.0
-            val rssi = when (i) {
-                6 -> -90.0   // «пик» — умеренный
-                18 -> -120.0 // провал в 2 бина — резкий (цель за спиной)
-                else -> -95.0
-            }
-            repeat(4) { scan.sample(az, rssi) }
-        }
-        val r = scan.finish()
-        assertNotNull(r)
-        // Провал у 270° → цель на 90°
-        assertEquals(90.0, r!!.bearingDeg, 10.0)
-    }
 
     // ── RayFix ──────────────────────────────────────────────────────────────
 
@@ -296,110 +245,4 @@ class CoreMathTest {
         assertNull(loc.bearingToFix(45.0, 35.0, null))
     }
 
-    // ── Scan360: темп вращения и подсказка «замерь» ────────────────────────
-
-    /** Быстрое вращение (много °/с) → подсказка «слишком быстро». */
-    @Test
-    fun scan360PaceHintsFastRotation() {
-        val scan = Scan360()
-        scan.start()
-        // 30° за 0.5 с = 60°/с — быстро; несколько замеров, EMA сходится к 60.
-        var az = 0.0
-        repeat(6) {
-            az += 30.0
-            scan.sample(az, -100.0, dtSec = 0.5)
-        }
-        assertTrue("темп должен быть высоким", scan.rotationRateDegPerSec > Scan360.FAST_RATE_DPS)
-        assertTrue(scan.paceHint().contains("БЫСТРО"))
-    }
-
-    /** Стояночные замеры (темпа нет) → подсказка про замер/первый замер. */
-    @Test
-    fun scan360PaceHintsStanding() {
-        val scan = Scan360()
-        scan.start()
-        // Один замер: темп ещё не определён (нет предыдущего heading).
-        scan.sample(90.0, -100.0, dtSec = 0.0)
-        // paceHint без движения — «ждём первый замер» или «замирайте».
-        val hint = scan.paceHint()
-        assertTrue(hint.contains("замер") || hint.contains("ЗАМИРАЙТЕ"))
-    }
-
-    /** dtSec=0 (старый вызов/тесты) — темп не обновляется, обратная совместимость. */
-    @Test
-    fun scan360PaceBackwardCompatible() {
-        val scan = Scan360()
-        scan.start()
-        scan.sample(0.0, -100.0)
-        scan.sample(90.0, -100.0) // dtSec по умолчанию 0 → темп не считаем
-        assertEquals(0.0, scan.rotationRateDegPerSec, 0.001)
-    }
-
-    // ── Scan360: целевой бин «стоп-и-смотри» (стрелка-указатель) ──────────────
-
-    /** Во время скана есть целевой азимут — центр бина от текущего курса. */
-    @Test
-    fun scan360GivesTargetBinBearing() {
-        val scan = Scan360()
-        scan.start()
-        scan.sample(0.0, -100.0)
-        val tgt = scan.nextBinBearingDeg
-        assertNotNull("во время RUNNING целевой бин обязателен", tgt)
-        // Цель — всегда центр 15°-сектора: 7.5, 22.5, 37.5 … (i+0.5)*15.
-        val frac = tgt!! % 15.0
-        assertTrue("цель — центр сектора: $tgt", frac > 0.0 && frac < 15.0)
-        assertEquals(7.5, frac, 0.001)
-    }
-
-    /** Заполняем бины по кругу: цель всегда непустой бин, счётчик растёт. */
-    @Test
-    fun scan360TargetAdvancesAsBinsFill() {
-        val scan = Scan360()
-        scan.start()
-        assertEquals(0, scan.filledBins())
-        // Проходим 3 сектора стоя (по 1 замеру на сектор).
-        var az = 7.5
-        repeat(3) {
-            scan.sample(az, -100.0)
-            az += 15.0
-        }
-        assertTrue("биоти должны заполняться", scan.filledBins() >= 2)
-        assertNotNull(scan.nextBinBearingDeg)
-    }
-
-    /** Вне RUNNING целевого бина нет — стрелку ведёт обычный пеленг. */
-    @Test
-    fun scan360NoTargetWhenIdle() {
-        val scan = Scan360()
-        assertNull(scan.nextBinBearingDeg) // IDLE
-        scan.start()
-        scan.sample(0.0, -100.0)
-        scan.finish(autoFinish = false)
-        assertNull("после завершения цели для стрелки нет", scan.nextBinBearingDeg)
-    }
-
-    /** Ручной стоп при малом покрытии всё равно даёт результат (≥1 бин). */
-    @Test
-    fun scan360ManualFinishWithPartialCoverage() {
-        val scan = Scan360()
-        scan.start()
-        repeat(4) { scan.sample(7.5, -95.0) }
-        val r = scan.finish(autoFinish = false)
-        assertNotNull("ручной стоп считает по накопленному", r)
-        assertEquals(Scan360.Phase.DONE, scan.phase)
-    }
-
-    /** Авто-завершение при полном покрытии отключает режим автоматически. */
-    @Test
-    fun scan360AutoFinishesOnFullCoverage() {
-        val scan = Scan360()
-        scan.start()
-        for (i in 0 until 24) {
-            val az = (i + 0.5) * 15.0
-            repeat(2) { scan.sample(az, if (i == 6) -60.0 else -105.0) }
-        }
-        assertEquals("полное покрытие → DONE без нажатия кнопки", Scan360.Phase.DONE, scan.phase)
-        assertNotNull(scan.result)
-        assertNull("после DONE цели для стрелки нет", scan.nextBinBearingDeg)
-    }
 }

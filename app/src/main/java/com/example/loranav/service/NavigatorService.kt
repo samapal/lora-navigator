@@ -291,9 +291,11 @@ class NavigatorService : Service() {
         engine.selectedNode?.let { link.startPingLoop(it) }
     }
 
-    fun startScan360() = engine.scan.start()
+    /** Запустить COARSE-прогон скана (полный круг 45°; refine — автоматически). */
+    fun startScan360() = engine.startScan360()
 
-    fun stopScan360() = engine.scan.finish()
+    /** Остановить скан вручную: результат по накопленному (gate может быть LOW). */
+    fun stopScan360() = engine.stopScan360()
 
     /** Освежить список активным опросом онлайн-узлов (не всей node-db). */
     fun pingAllNodes() {
@@ -303,6 +305,9 @@ class NavigatorService : Service() {
 
     fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
         engine.setHeading(deg, fusionIsGame)
+        // Кольцо азимута для скана: пакет атрибутируется по heading в момент
+        // приёма (интерполяция), поэтому компас должен литься в scan непрерывно.
+        engine.scanOnHeading(System.currentTimeMillis(), deg)
         // Лёгкий поток азимута: 10–20 Гц напрямую в WebView без полного onState
         _heading.tryEmit(deg)
     }
@@ -407,28 +412,15 @@ class NavigatorService : Service() {
         tickerJob = scope.launch {
             while (true) {
                 engine.tick()
-                /* Скан 360°: авто-пинг маяка учащает опрос (12 с → 4 с), чтобы
-                   «стоп-и-смотри» не растягивался на часы: бин заполняется
-                   каждым принятым пакетом, а их было слишком мало. Duty cycle
-                   EU_868 (10%): 1 запрос / 4 с ≈ 13% при ToA 0.5 с — на грани,
-                   поэтому 4 с, а не 2. После DONE — прежний ритм. */
-                val scanning = engine.scan.phase == com.example.loranav.core.Scan360.Phase.RUNNING
-                if (scanning != scanPacingActive) {
-                    scanPacingActive = scanning
-                    val node = engine.selectedNode
-                    if (node != null) {
-                        if (scanning) link.startPingLoop(node, periodSec = SCAN_PING_PERIOD_S)
-                        else link.startPingLoop(node)
-                    }
-                }
+                /* Скан 360°: темп пинга НЕ учащаем — естественный PING_PERIOD_S (12 с)
+                   уже даёт ~3–4% duty cycle; 4 с ≈ 13% — за пределами разумного для
+                   EU_868. Скан сделан робастным под 12 с: dwell 42–50 с, minSamples
+                   2–3, abort при провале пакетов (см. Scan360). */
                 pushUiState()
                 delay(1000)
             }
         }
     }
-
-    /** Идёт ли сейчас ускоренный пинг под Скан-360° (чтобы не дёргать link каждый тик). */
-    private var scanPacingActive = false
 
     private fun pushUiState(
         connection: String? = null,
@@ -532,8 +524,5 @@ class NavigatorService : Service() {
 
         /** Окно скана в поиске рекламы спаренной станции. */
         private const val BONDED_SCAN_WINDOW_MS = 12_000L
-
-        /** Период авто-пинга маяка во время Скан-360°, с (duty cycle EU_868 ≈ 13%). */
-        const val SCAN_PING_PERIOD_S = 4L
     }
 }
