@@ -115,6 +115,9 @@ class NavigatorEngine {
     /** Момент последнего замеров RSSI (мс) — для темпа вращения в Scan360. */
     private var lastSampleMs = 0L
 
+    /** Момент добавления последнего градиент-луча в rayFix — рейт-лимит. */
+    private var lastGradientRayMs = 0L
+
     fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
         headingDeg = deg
         headingFusionUnreliable = fusionIsGame
@@ -179,7 +182,9 @@ class NavigatorEngine {
         if (on) {
             // Пассивный сбор «живой модели круга»: бины копятся с каждого
             // пакета маяка (с привязкой к GNSS-фиксу телефона) без СКАН 360.
-            scan.startCollecting()
+            // Координаты окна — точка привязки для позиционного старения.
+            val o = own
+            scan.startCollecting(lat = o?.lat ?: Double.NaN, lon = o?.lon ?: Double.NaN)
         } else {
             scan.stopCollecting()
             blindPhase = null
@@ -315,6 +320,25 @@ class NavigatorEngine {
                 gradient.detectShadowDrop()?.let { dropBrg ->
                     wedgeBearing = dropBrg
                 }
+                // Reliable-градиент → луч в RayFix (координаты цели появляются
+                // из самой ходьбы, без ручного СКАН). Малый вес 0.3: градиент
+                // шумнее скана; рейт-лимит 30 с — один луч на отрезок пути,
+                // иначе лучи из одной точки вырождают пересечение.
+                val g = gradient.estimate(calibration.sigmaR)
+                if (g != null && g.reliable && nowMs - lastGradientRayMs > GRADIENT_RAY_INTERVAL_MS) {
+                    lastGradientRayMs = nowMs
+                    rayFix.add(
+                        RayFix.Ray(
+                            lat = o.lat,
+                            lon = o.lon,
+                            bearingDeg = g.bearingDeg,
+                            confidence = 0.3,
+                            timeSec = nowMs / 1000L,
+                        ),
+                    )
+                    originLat?.let { oLat -> originLon?.let { oLon -> raySolution = rayFix.estimate(oLat, oLon) } }
+                    Log.w(TAG, "gradient-ray: φ=${"%.0f".format(g.bearingDeg)}° база=${g.baseM.toInt()} м Δ=${"%.1f".format(g.deltaDb)} дБ — лучей=${rayFix.size()}")
+                }
             }
         }
         recompute(nowMs)
@@ -397,7 +421,15 @@ class NavigatorEngine {
                keepResult=true: результат DONE и бины НЕ сбрасываются,
                стрелка не гаснет после финиша скана; новые пакеты лишь
                уточняют φ живой модели. */
-            if (blindMode) scan.startCollecting(nowMs, keepResult = true)
+            if (blindMode) {
+                val o2 = own
+                scan.startCollecting(
+                    nowMs,
+                    keepResult = true,
+                    lat = o2?.lat ?: Double.NaN,
+                    lon = o2?.lon ?: Double.NaN,
+                )
+            }
         }
     }
 
@@ -505,13 +537,20 @@ class NavigatorEngine {
         blindPhase = rec.phase
         blindEstDistanceM = rec.estDistanceM
         blindNote = rec.note
-        // Приоритет слепых направлений: оценка пересечения лучей (координатная)
-        // > пик скана > градиент. FOUND (цель рядом) — стрелку не ведём.
+        // Приоритет слепых направлений: живой пик/модель скана > оценка
+        // пересечения лучей > градиент. FOUND (цель рядом) — стрелку не ведём.
         /* Идёт Скан-360°: стрелку держит computeBearing (целевой бин) —
            слепой поиск её сейчас не подменяет, иначе пользователь получал бы
            две конкурирующие команды одновременно. */
-        if (mode != NavMode.FOUND && o != null && scan.phase != Scan360.Phase.RUNNING) {
-            val fixBrg = blindLocator.bearingToFix(o.lat, o.lon, raySolution)
+        if (mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING) {
+            /* evaluate=true — стрелку ведёт только живая модель круга
+               (scan.result; rec.bearingDeg внутри recommend берёт именно её).
+               raySolution намеренно ниже: старый пересчёт лучей при базе <20°
+               вырожденный, и раньше он ПЕРЕБИВАЛ φ скана — стрелка прыгала
+               после DONE. Теперь: скан-направление > лучи > градиент. */
+            val fixBrg = o?.let {
+                blindLocator.bearingToFix(it.lat, it.lon, raySolution, evaluate = false)
+            }
             bearing = fixBrg ?: rec.bearingDeg
         }
     }
@@ -535,23 +574,16 @@ class NavigatorEngine {
             mode == NavMode.FOUND -> return null
             mode == NavMode.GO_TO && fix != null ->
                 return Geo.bearing(o.lat, o.lon, fix.lat, fix.lon)
-            // Скан 360° дал φ — показываем bearing при gate ≥ MEDIUM
-            // (контраст 2·depth ≥ порог либо подтверждённые бока/тыл):
-            // грубый сектор ±15–30°, чтобы начать идти; точность даёт
-            // движение. При LOW — не выдавать направление по шуму.
-            // С недостоверным компасом пеленг по скану запрещён.
-            scan.result != null &&
-                scan.result!!.gate != Scan360.Gate.LOW && !headingFusionUnreliable ->
-                return scan.result!!.bearingDeg
+            // 2. RayFix дал координаты цели (из сканов ИЛИ градиент-лучей) —
+            //    идём к точке пересечения.
+            raySolution != null ->
+                return Geo.bearing(o.lat, o.lon, raySolution!!.lat, raySolution!!.lon)
+            // 3. Градиент — основной пеленг при движении: стрелка РЕАГИРУЕТ
+            //    на ходьбу (полевой провал: застывший scan.result перекрывал
+            //    живой градиент). Теневой клин по-прежнему вето.
             grad != null && grad.reliable -> {
-                // Конус градиента на всенаправленных: ~250 м
                 val range = estM ?: dist ?: Double.MAX_VALUE
                 if (range <= GRADIENT_CONE_M) {
-                    // Теневой клин: цель точно НЕ в полуплоскости направления
-                    // движения (wedgeBearing). Если градиент смотрит туда — он
-                    // противоречит теневому наблюдению: НЕ разворачиваем его,
-                    // а否决аем (старый код разворачивал на 180°, получая пеленг
-                    // на сам клин). Ложный градиент без клина оставляем.
                     val w = wedgeBearing
                     if (w != null && Geo.angularDistance(grad.bearingDeg, w) < 90.0) {
                         return null
@@ -559,6 +591,14 @@ class NavigatorEngine {
                     return grad.bearingDeg
                 }
             }
+            // 4. Scan.result — ТОЛЬКО fallback, когда ничего другого нет
+            //    (gate ≥ MEDIUM, компас достоверен). Пассивный результат
+            //    устаревает: ушли от точки привязки окна на > 20 м — φ
+            //    больше не отражает текущую позицию, не ведём стрелку.
+            scan.result != null &&
+                scan.result!!.gate != Scan360.Gate.LOW && !headingFusionUnreliable &&
+                !(scan.result!!.passive && scan.windowStale(o.lat, o.lon)) ->
+                return scan.result!!.bearingDeg
         }
         return null
     }
@@ -674,8 +714,14 @@ class NavigatorEngine {
            всегда (и при NEEDS_SCAN, и при FOLLOW_BEARING) — пользователь
            понимает, что сбор идёт сам, без СКАН 360. */
         val passiveHint = if (scan.collecting && scan.phase != Scan360.Phase.RUNNING) {
-            " [ЖИВАЯ МОДЕЛЬ КРУГА: бины ${scan.filledBins()}/${scan.binCount} — " +
-                "направление уточняется по мере прохода; СКАН 360° не обязателен]"
+            if (own == null) {
+                " [ПАССИВНЫЙ СБОР ОСТАНОВЛЕН: нет GNSS-фикса телефона — " +
+                    "выйдите на открытое место и дождитесь спутников; " +
+                    "без координат бины не копятся]"
+            } else {
+                " [ЖИВАЯ МОДЕЛЬ КРУГА: бины ${scan.filledBins()}/${scan.binCount} — " +
+                    "направление уточняется по мере прохода; СКАН 360° не обязателен]"
+            }
         } else ""
         return base + scanHint + passiveHint + ownNote
     }
@@ -779,6 +825,9 @@ class NavigatorEngine {
 
         /** Гистерезис порога CLOSE, дБ (защита от дёргания режимов на шумящем RSSI). */
         const val CLOSE_HYSTERESIS_DB = 4.0
+
+        /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
+        const val GRADIENT_RAY_INTERVAL_MS = 30_000L
     }
 }
 

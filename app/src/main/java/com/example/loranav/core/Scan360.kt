@@ -133,12 +133,30 @@ class Scan360(val cfg: Config = Config()) {
     private var collectStartMs = 0L
 
     /**
+     * Координаты OWN-фикса в момент начала пассивного окна. Позиционное
+     * старение: сместился на > [collectMaxDriftM] — окна больше нет
+     * (модель круга привязана к точке замера). NaN — координата неизвестна,
+     * проверка отключена.
+     */
+    private var collectLat = Double.NaN
+    private var collectLon = Double.NaN
+
+    /** Порог позиционного старения пассивного окна, м. */
+    val collectMaxDriftM: Double = 20.0
+
+    /**
      * Включить пассивный сбор. По умолчанию окно чистое; [keepResult]=true —
      * «продолжение после ручного скана»: результат DONE и накопленные бины
      * СОХРАНЯЮТСЯ (стрелка не гаснет после финиша скана), новые пакеты
-     * уточняют медианы существующих бинов.
+     * уточняют медианы существующих бинов. [lat]/[lon] — точка привязки
+     * окна (позиционное старение, см. [collectLat]).
      */
-    fun startCollecting(nowMs: Long = System.currentTimeMillis(), keepResult: Boolean = false) {
+    fun startCollecting(
+        nowMs: Long = System.currentTimeMillis(),
+        keepResult: Boolean = false,
+        lat: Double = Double.NaN,
+        lon: Double = Double.NaN,
+    ) {
         collecting = true
         if (!keepResult) {
             result = null
@@ -147,6 +165,7 @@ class Scan360(val cfg: Config = Config()) {
             samples.forEach { it.clear() }
         }
         collectStartMs = nowMs
+        collectLat = lat; collectLon = lon
     }
 
     /** Выключить пассивный сбор и очистить окно. */
@@ -156,6 +175,19 @@ class Scan360(val cfg: Config = Config()) {
         saturatedCount = 0; rejectedCount = 0
         samples.forEach { it.clear() }
         collectStartMs = nowMs
+        collectLat = Double.NaN; collectLon = Double.NaN
+    }
+
+    /**
+     * Позиционное старение пассивного окна: пользователь ушёл от точки
+     * привязки окна дальше [collectMaxDriftM] — φ устарел, не отдаём.
+     * Без координат окна (NaN) или точки привязки — false (не стареем).
+     */
+    fun windowStale(lat: Double?, lon: Double?): Boolean {
+        if (collectLat.isNaN() || collectLon.isNaN()) return false
+        if (lat == null || lon == null) return false
+        val d = Geo.distance(collectLat, collectLon, lat, lon)
+        return d > collectMaxDriftM
     }
 
     private val samples = Array(binCount) { mutableListOf<Double>() }
@@ -176,6 +208,7 @@ class Scan360(val cfg: Config = Config()) {
         ring.clear(); lastPacketId = null
         // Ручной прогон имеет приоритет: окно пассивного сбора чистое.
         collectStartMs = nowMs
+        collectLat = Double.NaN; collectLon = Double.NaN
     }
 
     fun cancel() {
@@ -183,6 +216,7 @@ class Scan360(val cfg: Config = Config()) {
         // Пассивное окно тоже чистое: cancel — полный сброс сканера.
         saturatedCount = 0; rejectedCount = 0
         samples.forEach { it.clear() }
+        collectLat = Double.NaN; collectLon = Double.NaN
     }
 
     fun filledBins(): Int = samples.count { it.isNotEmpty() }
@@ -339,16 +373,14 @@ class Scan360(val cfg: Config = Config()) {
             collectStartMs = nowMs
             return
         }
-        val fit = quickFit()
-        // Публикация живого фита: достаточно 3 бинов с покрытием ≥180°
-        // (fit != null уже гарантирует разрешимость МНК). Тонкое покрытие
-        // — result НЕ трогаем (не гасим результат ручного скана), копим.
-        val f = fit ?: return
-        if (f.coverageDeg < cfg.bootstrapMinCoverageDeg) return
-        // Публикация: живой фит публикуется, если его ещё нет ИЛИ φ/depth
-        // заметно изменились (пассивное окно уточняет модель; бины после
-        // keepResult — те же, что и у ручного скана, поэтому DONE-результат
-        // эволюционирует в живую модель без разрыва стрелки).
+        val f = quickFit() ?: return
+        // Публикация живого фита. Раньше тонкое покрытие (бинов <5 или
+        // покрытие <180°) «молчало» — result не публиковался вовсе и стрелка
+        // после ручного скана гасла. Теперь публикация есть ВСЕГДА, когда фит
+        // разрешим: gate сам честен (gateOf даёт LOW при тонком покрытии), а
+        // движок при LOW стрелку не ведёт — но подсказка/диагностика видят
+        // φ и просят добрать бока/тыл. Повторная публикация только при
+        // заметном изменении φ/depth (стрелка не дёргается от шума).
         val cur = result
         if (cur != null &&
             angDist(cur.bearingDeg, f.phiDeg) <= 0.5 &&

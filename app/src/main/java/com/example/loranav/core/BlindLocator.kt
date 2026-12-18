@@ -105,8 +105,13 @@ class BlindLocator {
      *
      * @return азимут градусы (0 = север) или null, если оценка вырождена.
      */
-    fun bearingToFix(ownLat: Double, ownLon: Double, sol: RayFix.Solution?): Double? {
-        if (sol == null) return null
+    fun bearingToFix(
+        ownLat: Double,
+        ownLon: Double,
+        sol: RayFix.Solution?,
+        evaluate: Boolean = true,
+    ): Double? {
+        if (sol == null || !evaluate) return null
         return Geo.bearing(ownLat, ownLon, sol.lat, sol.lon)
     }
 

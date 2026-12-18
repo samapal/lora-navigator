@@ -442,10 +442,40 @@ class NavigatorService : Service() {
         )
     }
 
+    /** GPS-листENER уже зарегистрирован — повторные попытки не нужны. */
+    private var gpsStarted = false
+
+    /** Повторная попытка GPS, пока разрешение не выдано (см. startGps). */
+    private var gpsRetryJob: Job? = null
+
+    /**
+     * Подписка на GPS. Если разрешения ещё нет — НЕ выходим молча: стартуем
+     * retry-цикл, т.к. разрешение обычно выдаётся уже после старта сервиса
+     * (диалог в MainActivity). Без этого GPS не запрашивался вообще весь
+     * сеанс, пока сервис жив («GPS не запрашивается при поиске без координат»).
+     */
     private fun startGps() {
+        if (gpsStarted) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED
-        ) return
+        ) {
+            gpsRetryJob?.cancel()
+            gpsRetryJob = scope.launch {
+                while (!gpsStarted) {
+                    delay(GPS_RETRY_MS)
+                    if (ContextCompat.checkSelfPermission(
+                            this@NavigatorService, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        startGps()
+                        return@launch
+                    }
+                }
+            }
+            Log.w(TAG, "gps: нет разрешения ACCESS_FINE_LOCATION — повтор через ${GPS_RETRY_MS / 1000} с")
+            return
+        }
+        gpsStarted = true
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         locationManager = lm
         val listener = LocationListener { loc ->
@@ -471,6 +501,9 @@ class NavigatorService : Service() {
     }
 
     private fun stopGps() {
+        gpsStarted = false
+        gpsRetryJob?.cancel()
+        gpsRetryJob = null
         gpsListener?.let { runCatching { locationManager?.removeUpdates(it) } }
         gpsListener = null
         locationManager = null
@@ -524,5 +557,8 @@ class NavigatorService : Service() {
 
         /** Окно скана в поиске рекламы спаренной станции. */
         private const val BONDED_SCAN_WINDOW_MS = 12_000L
+
+        /** Пауза повторной попытки GPS до выдачи разрешения. */
+        private const val GPS_RETRY_MS = 5_000L
     }
 }
