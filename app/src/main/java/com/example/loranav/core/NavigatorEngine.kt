@@ -19,15 +19,15 @@ class NavigatorEngine {
 
     val odometer = Odometer()
     /**
-     * Скан «тело-экран»: два прогона одного Scan360 — COARSE (45°, полный круг,
-     * антипод замерен → gate работает) затем REFINE (10° на ±45° вокруг пика).
-     * Прогоняется сервисом: engine.tick() вызывает scan.tick() и двигает фазы.
+     * Скан «тело-экран»: СВОБОДНЫЙ оборот (opportunistic binning) + пеленг
+     * из взвешенного МНК-фита косинусоиды по всему кругу (см. [Scan360]).
+     * Прогоняется сервисом: engine.tick() вызывает scan.tick(); после DONE
+     * стрелка ведёт на φ результата — REFINE больше нет (точность даёт
+     * движение: градиент/RayFix).
      */
     private var scan = Scan360(
         Scan360.Config(
             sectorDeg = 45.0,
-            dwellMs = 42_000,
-            sectorTimeoutMs = 50_000,
             minSamplesPerBin = 2,
             saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
         ),
@@ -149,7 +149,6 @@ class NavigatorEngine {
         beacon.reset()
         scan.cancel()
         scanPrompt = null
-        coarseResult = null
         rayFix.clear()
         raySolution = null
         smoothedRssi = null
@@ -240,8 +239,9 @@ class NavigatorEngine {
         // интерполяция по кольцу азимута). Завершённый прогон становится лучом.
         if (scan.phase == Scan360.Phase.RUNNING) {
             scan.onPacket(nowMs, sTrue, s.packetId)
-            // Приоритет 0: насыщение продолжается — скан в зоне насыщения не
-            // работает, прерываем с честной причиной (молоть мусор бессмысленно).
+            // Насыщение: сэмпл «прокалывается» (не в бин) — сам по себе не
+            // abort. Непрерывно ≥ satAbortN подряд → цель в зоне насыщения,
+            // прерываем с честной причиной (молоть мусор бессмысленно).
             if (scan.inSaturationZone) {
                 scan.abort(
                     "насыщение приёмника (S≥${"%.0f".format(RssiCalibration.SATURATION_DBM - 5.0)} дБм) — " +
@@ -254,7 +254,7 @@ class NavigatorEngine {
                     TAG,
                     "scan360: пакет node=${s.nodeNum} port=${s.portNum} id=${s.packetId} " +
                         "hops=${s.hops} rssi=${s.rssiDb} snr=${s.snr} S=${"%.1f".format(sTrue)} " +
-                        "бины=${scan.filledBins()} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
+                        "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
                 )
             }
         }
@@ -305,7 +305,7 @@ class NavigatorEngine {
         recompute(nowMs)
     }
 
-    /** Запустить скан: COARSE 45° полный круг (см. поле [scan]). */
+    /** Запустить скан: свободный оборот, МНК-фит по всему кругу (см. [scan]). */
     fun startScan360(nowMs: Long = System.currentTimeMillis()) {
         /* Приоритет 0: в зоне насыщения (цель в десятках метров) скан физически
            не работает — диаграмма плоская, RSSI/SNR прыгают на ±10 дБ. Отказ
@@ -321,35 +321,34 @@ class NavigatorEngine {
         scan = Scan360(
             Scan360.Config(
                 sectorDeg = 45.0,
-                dwellMs = 42_000,
-                sectorTimeoutMs = 50_000,
                 minSamplesPerBin = 2,
                 saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
             ),
         )
-        coarseResult = null
         scanAbortReason = null
         scan.start(nowMs)
-        Log.w(TAG, "scan360: старт COARSE (45°/сектор, dwell 42 с, saturate=${"%.0f".format(RssiCalibration.SATURATION_DBM + 2.0)} дБм)")
+        // Синхронизация blindPhase: во время RUNNING advice НЕ печатает
+        // «направление ещё не определено» (чинит мерцание ПОИСК ПО СИГНАЛУ).
+        if (blindMode || blindActive()) blindPhase = BlindLocator.Phase.NEEDS_SCAN
+        Log.w(TAG, "scan360: старт свободного оборота (45°/бин, МНК-фит, saturate=${"%.0f".format(RssiCalibration.SATURATION_DBM + 2.0)} дБм)")
     }
 
     /** Остановить скан вручную: считает по накопленному (gate может быть LOW). */
     fun stopScan360(): Scan360.Result? = scan.finish()
-
-    /** Результат coarse-прогона (подтверждение антипода для refine-пеленга). */
-    private var coarseResult: Scan360.Result? = null
 
     /** Текущий Prompt скана для UI (null — скан не идёт). */
     var scanPrompt: Scan360.Prompt? = null
         private set
 
     /**
-     * Прогон скана: тик + авто-переход COARSE→REFINE (gate coarse ≥ MEDIUM)
-     * и завершение REFINE в луч RayFix. Вызывается из сервис-тикера 1 Гц.
+     * Прогон скана: тик + завершение в луч RayFix. DONE → сразу
+     * onScanFinished(): стрелка ведёт на φ результата немедленно,
+     * REFINE-прогона больше нет. Вызывается из сервис-тикера 1 Гц.
      */
     private fun tickScan(nowMs: Long) {
         if (scan.phase != Scan360.Phase.RUNNING) {
-            // Scan360 мог сам сделать abort (пропали пакеты) — ловим причину.
+            // Scan360 мог сам сделать abort (пропали пакеты/пустой фит) —
+            // ловим причину и пробрасываем в UI (scanAbortReason).
             scan.abortReason?.let { r ->
                 scanAbortReason = r
                 Log.w(TAG, "scan360: abort — $r")
@@ -359,29 +358,18 @@ class NavigatorEngine {
         val prompt = scan.tick(nowMs)
         scanPrompt = prompt
         if (scan.phase == Scan360.Phase.IDLE && scan.abortReason != null) {
-            // abort внутри tick (таймаут без пакетов) — фиксируем и гасим промпт.
+            // abort внутри tick (таймаут без пакетов / вырожденный фит) —
+            // фиксируем и гасим промпт; UI показывает причину.
             scanAbortReason = scan.abortReason
             scanPrompt = null
             return
         }
         if (scan.phase == Scan360.Phase.DONE) {
-            val r = scan.result
-            if (r != null && coarseResult == null && (r.gate != Scan360.Gate.LOW)) {
-                // COARSE завершён: фиксируем подтверждение и уходим в REFINE
-                coarseResult = r
-                onScanFinished()
-                scan = Scan360(
-                    Scan360.refineConfig(r, sectorDeg = 10.0).copy(
-                        dwellMs = 50_000,
-                        sectorTimeoutMs = 58_000,
-                        saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
-                    ),
-                )
-                scan.start(nowMs)
-                Log.w(TAG, "scan360: COARSE готов (gate=${r.gate}, ${"%.0f".format(r.bearingDeg)}°) → REFINE 10°")
-            } else {
-                onScanFinished()
+            scan.result?.let { r ->
+                Log.w(TAG, "scan360: DONE (gate=${r.gate}, φ=${"%.0f".format(r.bearingDeg)}°, σ≈${"%.0f".format(r.sigmaDeg)}°, depth=${"%.1f".format(r.depthDb)} дБ)")
             }
+            // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
+            onScanFinished()
         }
     }
 
@@ -519,16 +507,14 @@ class NavigatorEngine {
             mode == NavMode.FOUND -> return null
             mode == NavMode.GO_TO && fix != null ->
                 return Geo.bearing(o.lat, o.lon, fix.lat, fix.lon)
-            // Скан 360° дал пик — показываем bearing только при HIGH-вороте
-            // (пик−антипод ≥8 дБ И пик−БОКА ±90° ≥3 дБ): не выдавать направление
-            // по одному пику. Приоритет: refine-пеленг, иначе coarse-подтверждение.
+            // Скан 360° дал φ — показываем bearing при gate ≥ MEDIUM
+            // (контраст 2·depth ≥ порог либо подтверждённые бока/тыл):
+            // грубый сектор ±15–30°, чтобы начать идти; точность даёт
+            // движение. При LOW — не выдавать направление по шуму.
             // С недостоверным компасом пеленг по скану запрещён.
             scan.result != null &&
-                scan.result!!.gate == Scan360.Gate.HIGH && !headingFusionUnreliable ->
+                scan.result!!.gate != Scan360.Gate.LOW && !headingFusionUnreliable ->
                 return scan.result!!.bearingDeg
-            coarseResult != null &&
-                coarseResult!!.gate == Scan360.Gate.HIGH && !headingFusionUnreliable ->
-                return coarseResult!!.bearingDeg
             grad != null && grad.reliable -> {
                 // Конус градиента на всенаправленных: ~250 м
                 val range = estM ?: dist ?: Double.MAX_VALUE
@@ -576,12 +562,12 @@ class NavigatorEngine {
         if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$ownNote"
         if (mode == NavMode.CLOSE) {
             val sb = when (scan.phase) {
-                // Честная инструкция «стоп-и-смотри»: RSSI идёт только с пакетом
-                // (раз в 12 с), «360° за 20–30 с» физически невозможно.
+                // Честная инструкция добора: RSSI идёт только с пакетом
+                // (раз в 12 с), свободный оборот — нормальный темп набора.
                 Scan360.Phase.RUNNING ->
-                    " СКАН 360°: сектор ${scanPrompt?.targetDeg?.let { "%.0f".format(it) } ?: "—"}°, " +
-                        "бины ${scan.filledBins()}. ЗАМИРАЙТЕ по стрелке — копим уровни стоя." +
-                        (scanPrompt?.note?.let { " $it" } ?: "")
+                    " СКАН 360°: бины ${scan.filledBins()}/${scan.binCount}, " +
+                        "целевой угол ${scanPrompt?.targetDeg?.let { "%.0f".format(it) } ?: "—"}°. " +
+                        (scanPrompt?.note ?: "Сделайте свободный оборот.")
                 else -> ""
             }
             return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$ownNote"
@@ -625,11 +611,17 @@ class NavigatorEngine {
      * момент (скан → змейка → ближняя зона), с прогрессом скана и темпом.
      */
     private fun blindAdviceText(ownNote: String): String {
-        val base = when (blindPhase) {
+        /* Идёт скан: базовая фраза «направление ещё не определено» НЕ
+           печатается — она мерцала во время RUNNING (blindPhase lagged за
+           scan.start). Подсказка скана — единый источник команд. */
+        val base = if (scan.phase == Scan360.Phase.RUNNING) {
+            "СКАН 360° ИДЁТ — выполните подсказку под компасом. " +
+                "Телефон горизонтально в вытянутой руке."
+        } else when (blindPhase) {
             BlindLocator.Phase.NEEDS_SCAN ->
                 "ПОИСК ПО СИГНАЛУ: направление ещё не определено. " +
-                    "Нажмите СКАН 360° и поворачивайтесь по секторам, ЗАМИРАЙТЕ на 30–40 с " +
-                    "в каждом — коpite уровни стоя. Телефон горизонтально в вытянутой руке."
+                    "Нажмите СКАН 360° и свободно сделайте 1–2 оборота — " +
+                    "бины копятся по принятым пакетам. Телефон горизонтально в вытянутой руке."
             BlindLocator.Phase.FOLLOW_BEARING ->
                 "ПОИСК ПО СИГНАЛУ: " + blindNote +
                     " Идите змейкой ±2 м по стрелке, сравнивая уровень после каждого шага. " +
@@ -644,7 +636,8 @@ class NavigatorEngine {
         }
         val scanHint = when (scan.phase) {
             Scan360.Phase.RUNNING ->
-                " [СКАН 360°: бины ${scan.filledBins()}, цель ${scanPrompt?.targetDeg?.let { "%.0f".format(it) } ?: "—"}°" +
+                " [СКАН 360°: бины ${scan.filledBins()}/${scan.binCount}, " +
+                    "целевой угол ${scanPrompt?.targetDeg?.let { "%.0f".format(it) } ?: "—"}°" +
                     (scanPrompt?.note?.let { " — $it" } ?: "")
             Scan360.Phase.DONE -> scan.result?.let { r -> gateHint(r) } ?: ""
             else -> ""
@@ -652,11 +645,11 @@ class NavigatorEngine {
         return base + scanHint + ownNote
     }
 
-    /** Пояснение ворота уверенности для advice (пеленг показываем только при HIGH). */
+    /** Пояснение ворота уверенности для advice (стрелка при gate ≥ MEDIUM). */
     private fun gateHint(r: Scan360.Result): String = when (r.gate) {
-        Scan360.Gate.HIGH -> " [ПЕЛЕНГ УВЕРЕННЫЙ: антипод ${r.peakAntipodeDb?.let { "%.0f".format(it) } ?: "—"} дБ, σ≈${"%.0f".format(r.sigmaDeg)}°]"
-        Scan360.Gate.MEDIUM -> " [ПЕЛЕНГ СЛАБЫЙ: контраст не доказан — повторите скан с другой точки]"
-        Scan360.Gate.LOW -> " [УВЕРЕННОСТЬ НИЗКАЯ: доберите пакеты в секторах или смените точку]"
+        Scan360.Gate.HIGH -> " [ПЕЛЕНГ УВЕРЕННЫЙ: φ=${"%.0f".format(r.bearingDeg)}°, контраст ${"%.0f".format(2 * r.depthDb)} дБ, σ≈${"%.0f".format(r.sigmaDeg)}°]"
+        Scan360.Gate.MEDIUM -> " [ПЕЛЕНГ СЛАБЫЙ: φ=${"%.0f".format(r.bearingDeg)}° — доберите бока/тыл или повторите с другой точки]"
+        Scan360.Gate.LOW -> " [УВЕРЕННОСТЬ НИЗКАЯ: доберите бока/тыл или повторите скан с другой точки]"
     }
 
     fun state(): NavState {
@@ -699,7 +692,7 @@ class NavigatorEngine {
             wedgeBearing = wedgeBearing,
             scanPhase = scan.phase.name,
             scanProgressDeg = 0.0,
-            scanBearing = scan.result?.bearingDeg ?: coarseResult?.bearingDeg,
+            scanBearing = scan.result?.bearingDeg,
             scanFilledBins = scan.filledBins(),
             rayFixLat = raySolution?.lat,
             rayFixLon = raySolution?.lon,
@@ -712,20 +705,20 @@ class NavigatorEngine {
             /* «Стоп-и-смотри»: целевой азимут текущего сектора — WebView ведёт
                на него стрелку компаса вместо пеленга на маяк. */
             scanTargetBearingDeg = scanPrompt?.targetDeg,
-            /* Диагностика в UI: сектор, dwell, бины, gate coarse/refine. */
+            /* Диагностика в UI: бины, сектор добора, gate/σ/depth результата. */
             scanDiag = if (scan.phase == Scan360.Phase.RUNNING) {
-                "сектор=${scanPrompt?.sector} бины=${scan.filledBins()} " +
-                    "дwell=${scanPrompt?.dwellLeftMs ?: 0}с " +
-                    "(коarse→refine, ${"%.0f".format(scan.cfg.sectorDeg)}°/сектор)"
+                val p = scanPrompt
+                "бины=${p?.filled ?: scan.filledBins()}/${p?.total ?: scan.binCount} " +
+                    (p?.targetDeg?.let { "добор=${"%.0f".format(it)}° ($p.sectorSamples/$p.sectorTarget)" }
+                        ?: "bootstrap: свободный оборот") +
+                    " (${"%.0f".format(scan.cfg.sectorDeg)}°/бин, МНК-фит)"
             } else scan.result?.let { r ->
-                "gate=${r.gate} σ≈${"%.0f".format(r.sigmaDeg)}° бины=${r.filledBins}" +
-                    (coarseResult?.let { c -> " (коarse: ${c.gate}, ${"%.0f".format(c.bearingDeg)}°)" } ?: "")
+                "gate=${r.gate} φ=${"%.0f".format(r.bearingDeg)}° σ≈${"%.0f".format(r.sigmaDeg)}° " +
+                    "depth=${"%.1f".format(r.depthDb)} дБ бины=${r.coveredSectors}/${r.totalSectors}"
             },
             scanAbortReason = scanAbortReason,
             scanBinsTotal = scan.binCount,
-            scanRunPhase = if (scan.phase == Scan360.Phase.RUNNING) {
-                if (scan.cfg.subset == null) "COARSE" else "REFINE"
-            } else null,
+            scanRunPhase = if (scan.phase == Scan360.Phase.RUNNING) "FREE" else null,
         )
     }
 

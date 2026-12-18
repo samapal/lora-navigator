@@ -454,22 +454,22 @@
     }
     var scanTxt = '';
     if (scanning) {
-      /* «Стоп-и-смотри»: стрелка ведёт на целевой бин (nav.scanTargetBearing).
-         Пошаговая команда: пока курс не совпал со стрелкой — «ПОВЕРНИТЕСЬ на X°»,
-         как совпал — «ЗАМИРАЙТЕ, копим N пакетов». Пользователь не должен
+      /* Добор «стоп-и-смотри»: стрелка ведёт на целевой сектор
+         (nav.scanTargetBearing). Bootstrap (target=null): свободногойте
+         1–2 оборота — бины копятся по пакетам. Пользователь не должен
          угадывать, когда остановиться. */
       var tgtBrg = nav.scanTargetBearing != null ? Math.round(nav.scanTargetBearing) : null;
       var course = lastHeadingDeg;
       var aligned = tgtBrg != null && course != null &&
         Math.abs(((tgtBrg - course + 540) % 360) - 180) <= SCAN_ALIGN_DEG;
       var bins = nav.scanFilledBins || 0;
-      /* Всего бинов — из native (coarse=8, refine=24); fallback 24 до первого onState. */
-      var binsTotal = nav.scanBinsTotal || 24;
-      var runPhase = nav.scanRunPhase || '';
+      /* Всего бинов — из native (8 при 45°/бин); знаменатель ФИКСИРОВАН
+         на прогон, добор — отдельной строкой (не сменой знаменателя). */
+      var binsTotal = nav.scanBinsTotal || 0;
       var hint;
       if (tgtBrg == null) {
-        hint = 'СКАН 360° ' + (runPhase ? '(' + runPhase + ') ' : '') + '· ' + bins + '/' + binsTotal + ' бинов — ждём азимут компаса…';
-        scanTxt = '\nСКАН 360° ' + bins + '/' + binsTotal + ' бинов';
+        hint = 'СВОБОДНО СДЕЛАЙТЕ 1–2 ОБОРОТА — бины копятся по пакетам · ' + bins + '/' + binsTotal;
+        scanTxt = '\nСКАН 360° ' + bins + '/' + binsTotal + ' бинов — свободный оборот';
       } else if (!aligned) {
         hint = '▶ ПОВЕРНИТЕСЬ НА ' + pad3(tgtBrg) + '° — совместите стрелку с треугольником сверху\n' +
           'Сбор: ' + bins + '/' + binsTotal + ' бинов · курс ' + (course != null ? pad3(Math.round(course)) + '°' : '—');

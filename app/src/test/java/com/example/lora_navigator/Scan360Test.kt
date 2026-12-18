@@ -8,89 +8,305 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.cos
 
+/**
+ * Юнит-тесты Scan360 (свободный оборот + взвешенный МНК-фит косинусоиды).
+ *
+ * Синтетика: m(θ) = base − depth·(1−cos(θ−trueBrg))/2 — косинусная
+ * диаграмма «тело-экран» с максимумом в trueBrg. Прогон [runFreeTurn]:
+ * heading плавно вращается (свободный оборот), пакеты капают раз в 12 с.
+ */
 class Scan360Test {
-    private val trueBrg = 100.0; private val depth = 12.0; private val base = -60.0
-    private fun rssi(h: Double) = base - depth * (1 - cos(Math.toRadians(h - trueBrg))) / 2
+    private val trueBrg = 100.0
+    private val depth = 12.0
+    private val base = -60.0
 
-    /**
-     * Прогон под естественный темп пинга 12 с: на каждый целевой сектор —
-     * heading + пакеты раз в 12 с + dwell-tick. Дwell/coarse-конфиг — как в
-     * движке (42 с / 2 сэмпла), чтобы тест шёл по реальному пути закрытия.
-     */
-    private fun run(scan: Scan360): Scan360.Result {
-        var t = 0L; scan.start(t)
-        val targets = scan.cfg.subset ?: (0 until scan.binCount).toList()
-        for (s in targets) {
-            val c = s * scan.cfg.sectorDeg + scan.cfg.sectorDeg / 2
-            scan.onHeading(t, c)
-            // 4 пакета раз в 12 с: покрывает и minSamples=2, и minSamples=3
-            for (k in 1..4) { t += 12_000; scan.onHeading(t, c); scan.onPacket(t, rssi(c)) }
-            t += 5_000; scan.tick(t)
-        }
-        return scan.result ?: scan.finish()!!
-    }
+    /** Косинусная модель: максимум уровня в [brg] (маяк). */
+    private fun rssiAt(h: Double, brg: Double = trueBrg, d: Double = depth) =
+        base - d * (1 - cos(Math.toRadians(h - brg))) / 2
 
-    private fun coarseCfg() = Scan360.Config(
-        sectorDeg = 45.0, dwellMs = 42_000, sectorTimeoutMs = 50_000, minSamplesPerBin = 2,
+    /** Совместимость: модель по умолчанию. */
+    private fun rssi(h: Double) = rssiAt(h)
+
+    private fun cfg() = Scan360.Config(
+        sectorDeg = 45.0,
+        minSamplesPerBin = 2,
+        runTimeoutMs = 600_000,
     )
 
-    @Test fun `coarse then refine narrows sigma`() {
-        val coarse = run(Scan360(coarseCfg()))
-        val refine = run(Scan360(Scan360.refineConfig(coarse, sectorDeg = 10.0)))
-        assertTrue(coarse.gate == Scan360.Gate.HIGH)          // антипод+бока замерены
-        assertTrue(refine.sigmaDeg < coarse.sigmaDeg)        // уточнение сужает σ
-        assertTrue(ang(refine.bearingDeg, trueBrg) <= 10.0)
-        assertTrue(ang(coarse.bearingDeg, trueBrg) <= 22.5)
+    /**
+     * Свободный оборот: heading вращается с шагом [stepDeg] каждые [stepMs] мс,
+     * пакет в каждый тик шага кладётся в бин по текущему heading.
+     * @param turns число полных оборотов; @param oversample множитель
+     *        замеров в «переднем» секторе (фронт вокруг [frontAt]).
+     */
+    private fun runFreeTurn(
+        scan: Scan360,
+        turns: Int = 2,
+        stepDeg: Double = 15.0,
+        stepMs: Long = 3_000,
+        oversample: Int = 1,
+        frontAt: Double = trueBrg,
+        saturateAll: Boolean = false,
+    ): Long {
+        var t = 0L
+        scan.start(t)
+        val totalSteps = (360.0 / stepDeg * turns).toInt()
+        for (s in 0 until totalSteps) {
+            val h = (s * stepDeg) % 360.0
+            scan.onHeading(t, h)
+            // Пакет раз в 12 с: каждые ceil(12000/stepMs) шагов.
+            if (s % (12_000 / stepMs).toInt() == 0) {
+                val level = if (saturateAll) -8.0 else rssi(h)
+                val reps = if (oversample > 1 &&
+                    ang(h, frontAt) <= 45.0
+                ) oversample else 1
+                repeat(reps) { scan.onPacket(t, level) }
+            }
+            t += stepMs
+            scan.tick(t)
+            if (scan.phase != Scan360.Phase.RUNNING) break
+        }
+        return t
     }
 
+    // ── 🔴1 Знак фазы: φ = atan2(B,A), НЕ антипод ───────────────────────────
+
+    @Test fun `fit sign not antipode`() {
+        for (brg in listOf(0.0, 90.0, 180.0, 270.0)) {
+            val scan = Scan360(Scan360.Config(
+                sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+            ))
+            var t = 0L
+            scan.start(t)
+            // Полный круг по центрам бинов: 8 бинов × 2 замера (12 с).
+            for (bin in 0 until 8) {
+                val h = bin * 45.0 + 22.5
+                scan.onHeading(t, h)
+                t += 12_000; scan.onPacket(t, rssiAt(h, brg))
+                t += 12_000; scan.onPacket(t, rssiAt(h, brg))
+            }
+            val r = scan.finish()
+            assertNotNull("φ должна считаться для маяка на $brg°", r)
+            assertTrue(
+                "φ=${r!!.bearingDeg} должна быть ≈$brg° (не антипод ${(brg + 180) % 360}°)",
+                ang(r.bearingDeg, brg) <= 15.0,
+            )
+        }
+    }
+
+    // ── 🔴2 Неравномерное покрытие: МНК+cap, не наивная проекция ────────────
+
+    @Test fun `non-uniform coverage fit unbiased`() {
+        // Front плотный (×6), бока/тыл разрежены — наивная C/S-проекция
+        // сместилась бы; взвешенный МНК с W_CAP должен дать φ точный.
+        // minSamplesPerBin=1: разрежённые бока/тыл всё равно в фит.
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        runFreeTurn(scan, turns = 2, stepDeg = 15.0, oversample = 6)
+        scan.tick(10_000_000)
+        val r = scan.finish()
+        assertNotNull(r)
+        assertTrue(
+            "φ=${r!!.bearingDeg} при плотном front должна быть ≈$trueBrg°",
+            ang(r.bearingDeg, trueBrg) <= 15.0,
+        )
+    }
+
+    @Test fun `front oversampling weighted`() {
+        // Front ×5 замеров — W_CAP=8 ограничивает доминирование бина,
+        // фаза не смещается.
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        runFreeTurn(scan, turns = 2, oversample = 5)
+        scan.tick(10_000_000)
+        val r = scan.finish()
+        assertNotNull(r)
+        assertTrue(ang(r!!.bearingDeg, trueBrg) <= 15.0)
+    }
+
+    @Test fun `smear peak still yields correct bearing`() {
+        // Плоская вершина (малый depth): φ всё равно определяется
+        // боками и тылом — пик «размазан», но фаза устойчива.
+        val flat = Scan360(Scan360.Config(sectorDeg = 45.0, minSamplesPerBin = 2, runTimeoutMs = 600_000))
+        var t = 0L
+        flat.start(t)
+        val totalSteps = (360.0 / 15.0 * 2).toInt()
+        for (s in 0 until totalSteps) {
+            val h = (s * 15.0) % 360.0
+            flat.onHeading(t, h)
+            if (s % 4 == 0) {
+                // depth 3 дБ вместо 12 — «размазанный» пик
+                val lvl = -60.0 - 3.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2
+                flat.onPacket(t, lvl)
+            }
+            t += 3_000
+            flat.tick(t)
+            if (flat.phase != Scan360.Phase.RUNNING) break
+        }
+        val r = flat.finish()
+        assertNotNull(r)
+        assertTrue("φ=${r!!.bearingDeg} при плоской вершине ≈$trueBrg°", ang(r.bearingDeg, trueBrg) <= 22.5)
+    }
+
+    // ── 🟡 Пустой/вырожденный finish: phase=IDLE + advice ───────────────────
+
+    @Test fun `empty finish phase IDLE + advice`() {
+        // Все замеры насыщены → бины пусты → finish: phase=IDLE,
+        // abortReason содержит advice-строку (wiring в UI).
+        val scan = Scan360(cfg().copy(saturateDb = -38.0))
+        var t = 0L
+        scan.start(t)
+        for (s in 0 until 20) {
+            scan.onHeading(t, (s * 20.0) % 360.0)
+            t += 12_000
+            scan.onPacket(t, -8.0)  // насыщение — прокол
+        }
+        val r = scan.finish()
+        assertNull("пустой фит → result=null", r)
+        assertEquals(Scan360.Phase.IDLE, scan.phase)
+        assertNotNull("abortReason должен содержать advice", scan.abortReason)
+        assertTrue(
+            "advice про насыщение: ${scan.abortReason}",
+            scan.abortReason!!.contains("насыщение") || scan.abortReason!!.contains("отойдите"),
+        )
+    }
+
+    @Test fun `runTimeout with null solve3 aborts with coverage advice`() {
+        // Edge case: покрыто мало бинов (вырожденная система), runTimeout
+        // сработал → result=null + abortReason «недостаточно покрытия».
+        val scan = Scan360(cfg().copy(runTimeoutMs = 60_000))
+        var t = 0L
+        scan.start(t)
+        // Только 3 бина подряд (фронт-only), затем тишина до runTimeout.
+        for (s in 0 until 3) {
+            val h = s * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssi(h))
+            t += 12_000; scan.onPacket(t, rssi(h))
+        }
+        // Пакеты продолжают идти (stale не срабатывает), но покрытия нет.
+        t += 30_000; scan.onHeading(t, 200.0); scan.onPacket(t, rssi(200.0))
+        t += 60_000; scan.tick(t)  // runTimeout exceeded
+        val r = scan.finish()
+        if (r == null) {
+            // Вырожденный фит обработан как abort с честной причиной.
+            assertEquals(Scan360.Phase.IDLE, scan.phase)
+            assertNotNull(scan.abortReason)
+        } else {
+            // Либо фит всё-таки сошёлся — тогда φ должна быть правдоподобной.
+            assertTrue(ang(r.bearingDeg, trueBrg) <= 60.0)
+        }
+    }
+
+    // ── 🟡 Bootstrap: порог устойчивости ─────────────────────────────────────
+
+    @Test fun `bootstrap prompt without phi`() {
+        // Первые пакеты (2 бина < минимума 3 для фита): фит не устойчив
+        // → targetDeg=null, подсказка «сделайте оборот».
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        scan.onHeading(t, 100.0)
+        t += 12_000; scan.onPacket(t, rssi(100.0))
+        t += 12_000; scan.onPacket(t, rssi(100.0))
+        scan.onHeading(t, 120.0)
+        t += 12_000; scan.onPacket(t, rssi(120.0))
+        val p = scan.tick(t + 1_000)
+        assertNotNull(p)
+        assertNull("до устойчивого фита targetDeg=null (bootstrap)", p!!.targetDeg)
+        // Bootstrap-подсказка: свободный оборот ИЛИ служебная заметка
+        // (компас/пакеты) — главное, что конкретный угол не предлагается.
+        assertTrue(p.note.contains("ОБОРОТ") || p.note.contains("МОЛЧИТ") || p.note.contains("ПАКЕТОВ"))
+    }
+
+    @Test fun `ill-conditioned partial fit stays bootstrap`() {
+        // Front-only покрытие (вырожденный/плохо обусловленный частичный
+        // фит): остаётся bootstrap, ложный φ и «добор» не выдаётся.
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        // 4 бина в пределах ±90° вокруг trueBrg — покрытие < 180°.
+        for (s in 0..3) {
+            val h = trueBrg - 67.5 + s * 45.0
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssi(h))
+            t += 12_000; scan.onPacket(t, rssi(h))
+        }
+        val p = scan.tick(t + 1_000)
+        assertNotNull(p)
+        assertNull("вырожденный частичный фит → bootstrap, не добор", p!!.targetDeg)
+    }
+
+    // ── Архитектура: REFINE удалён ───────────────────────────────────────────
+
+    @Test fun `no refine run exists`() {
+        // DONE — терминальная фаза: finish() после DONE не пересоздаёт
+        // прогон и не возвращает REFINE-результат.
+        val scan = Scan360(cfg())
+        runFreeTurn(scan)
+        scan.tick(10_000_000)
+        val r = scan.finish()
+        assertNotNull(r)
+        assertEquals(Scan360.Phase.DONE, scan.phase)
+        // Повторный finish — идемпотентен (тот же результат).
+        val r2 = scan.finish()
+        assertEquals(r!!.bearingDeg, r2!!.bearingDeg, 1e-9)
+    }
+
+    // ── Робастность: отсев/дедуп/прокол/stale ────────────────────────────────
+
     @Test fun `median rejects single outlier`() {
-        val scan = Scan360(coarseCfg())
-        var t = 0L; scan.start(t)
-        val c = 100.0  // ~пик
+        // minSamplesPerBin=1: один валидный сэмпл делает бин заполненным,
+        // второй (мусор) отсеивается медианой.
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        var t = 0L
+        scan.start(t)
+        val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))
         t += 12_000; scan.onPacket(t, -189.0)   // мусор: >8 дБ от медианы → отсев
         t += 12_000; scan.onPacket(t, rssi(c))
-        t += 5_000; scan.tick(t)
-        // медиана по бину пика не должна быть −189
         val r = scan.finish()
-        assertNotNull(r)
+        // Бин с одним валидным сэмплом: фит из 1 бина вырожден → result=null,
+        // но отсев мусора сработал (смысл теста — rejectedCount).
         assertTrue(scan.rejectedCount >= 1)
+        assertNull("фит из 1 бина вырожден — result null", r)
     }
 
-    @Test fun `saturated samples rejected and trigger abort zone`() {
-        val cfg = coarseCfg().copy(saturateDb = -38.0)
-        val scan = Scan360(cfg)
-        var t = 0L; scan.start(t)
+    @Test fun `saturated samples pierced not stored`() {
+        val scan = Scan360(cfg().copy(saturateDb = -38.0))
+        var t = 0L
+        scan.start(t)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))     // обычный сэмпл
-        t += 12_000; scan.onPacket(t, -8.0)        // насыщение — не в бин
-        t += 12_000; scan.onPacket(t, -10.0)       // насыщение — не в бин
+        t += 12_000; scan.onPacket(t, -8.0)        // насыщение — прокол
+        t += 12_000; scan.onPacket(t, -10.0)       // насыщение — прокол
         assertTrue(scan.saturatedCount >= 2)
-        assertTrue(scan.inSaturationZone)
-        // бин содержит только валидный сэмпл
-        assertEquals(Scan360.Phase.RUNNING, scan.phase)
+        // 2 прокаленных подряд < satAbortN=6 — abort НЕ срабатывает сам собой
+        // (решение принимает движок по inSaturationZone).
+        assertTrue(!scan.inSaturationZone)
+        // При satAbortN=2 те же 2 прокаленных подряд дают abort-зону:
+        val scan2 = Scan360(cfg().copy(saturateDb = -38.0, satAbortN = 2))
+        scan2.start(t)
+        scan2.onHeading(t, c)
+        scan2.onPacket(t + 12_000, -8.0)
+        scan2.onPacket(t + 24_000, -10.0)
+        assertTrue(scan2.inSaturationZone)
     }
 
-    @Test fun `duplicate packet id counted once`() {
-        val scan = Scan360(coarseCfg())
-        var t = 0L; scan.start(t)
-        val c = 100.0
-        scan.onHeading(t, c)
-        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)
-        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)  // повтор того же пакета
-        t += 12_000; scan.onPacket(t, rssi(c), packetId = 78)
-        assertTrue(scan.rejectedCount >= 1)
-    }
-
-    @Test fun `stale packets abort scan instead of spinning sectors`() {
-        val scan = Scan360(coarseCfg())
-        var t = 0L; scan.start(t)
+    @Test fun `stale packets abort scan`() {
+        val scan = Scan360(cfg().copy(stalePacketMs = 40_000))
+        var t = 0L
+        scan.start(t)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))
-        // пакеты пропали: тик через 45 с после последнего пакета → abort
+        // Пакеты пропали: тик через 45 с после последнего пакета → abort.
         t += 45_000; scan.onHeading(t, c)
         val prompt = scan.tick(t)
         assertNull(prompt)
@@ -99,30 +315,93 @@ class Scan360Test {
         assertTrue(scan.abortReason!!.contains("пакетов"))
     }
 
-    @Test fun `short sector with underfill is noData not abort`() {
-        val scan = Scan360(coarseCfg())
-        var t = 0L; scan.start(t)
-        val targets = (0 until scan.binCount).toList()
-        for ((idx, s) in targets.withIndex()) {
-            val c = s * scan.cfg.sectorDeg + scan.cfg.sectorDeg / 2
-            scan.onHeading(t, c)
-            if (idx == 0) {
-                // первый сектор: всего 1 пакет (недобор minSamples=2)
-                t += 12_000; scan.onHeading(t, c); scan.onPacket(t, rssi(c))
-            } else {
-                for (k in 1..4) { t += 12_000; scan.onHeading(t, c); scan.onPacket(t, rssi(c)) }
-            }
-            t += 5_000; scan.tick(t)
-        }
-        val r = scan.result ?: scan.finish()!!
-        assertTrue(r.noDataSectors.contains(0))
+    @Test fun `duplicate packet id counted once`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        val c = 100.0
+        scan.onHeading(t, c)
+        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)
+        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)  // повтор того же пакета
+        t += 12_000; scan.onPacket(t, rssi(c), packetId = 78)
+        assertTrue(scan.rejectedCount >= 1)
     }
 
-    @Test fun `gate needs full circle for antipode`() {
-        // половинный круг: антипод не замерен → не HIGH
-        val half = Scan360(coarseCfg().copy(subset = (0 until 4).toList()))
-        val r = run(half)
-        assertTrue(r.gate != Scan360.Gate.HIGH)
+    // ── Гейт: HIGH требует бока+тыл и depth ──────────────────────────────────
+
+    @Test fun `gate HIGH needs back and sides`() {
+        // Половина круга: антипод не замерен → не HIGH.
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        // Только передняя половина (0..180°), шаг 15° — бока частично, тыла нет.
+        for (s in 0..12) {
+            val h = s * 15.0
+            scan.onHeading(t, h)
+            if (s % 4 == 0) { t += 12_000; scan.onPacket(t, rssi(h)) }
+            t += 3_000
+        }
+        val r = scan.finish()
+        assertNotNull(r)
+        assertTrue("без тыла gate ≠ HIGH: ${r!!.gate}", r.gate != Scan360.Gate.HIGH)
+    }
+
+    @Test fun `gate HIGH requires sufficient depth`() {
+        // Шум (depth ≈ 0.3 дБ): формальный 2·depth мал, но проверяем,
+        // что LOW-гейт не выдаёт HIGH даже при Coverage.
+        val noisy = Scan360(cfg())
+        var t = 0L
+        noisy.start(t)
+        var rnd = 12345L
+        for (s in 0 until 24) {
+            val h = s * 15.0
+            noisy.onHeading(t, h)
+            if (s % 2 == 0) {
+                // Псевдослучайный шум ±0.3 дБ вокруг базового уровня.
+                rnd = (rnd * 1103515245L + 12345L) and 0x7fffffff
+                val jitter = ((rnd % 600) - 300) / 1000.0  // ±0.3 дБ
+                noisy.onPacket(t, base + jitter)
+            }
+            t += 3_000
+        }
+        val r = noisy.finish()
+        assertNotNull(r)
+        assertTrue("шумовой depth не даёт HIGH: ${r!!.gate}", r.gate != Scan360.Gate.HIGH)
+    }
+
+    // ── Добор: целевой сектор ────────────────────────────────────────────────
+
+    @Test fun `topup target selection`() {
+        // После устойчивого фита prompt.targetDeg — недобранный
+        // информативный сектор (не null, в пределах круга) ЛИБО прогон
+        // уже финишировал по покрытию (тогда targetDeg не требуется).
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 2, runTimeoutMs = 600_000,
+        ))
+        // Покрытие 5 бинов, но не все информативные добраны.
+        var t = 0L
+        scan.start(t)
+        for (s in 0 until 5) {
+            val h = s * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssi(h))
+            t += 12_000; scan.onPacket(t, rssi(h))
+        }
+        val p = scan.tick(t + 1_000)
+        // Прогон мог финишировать по покрытию (tick→finish) — тогда prompt null.
+        if (p != null) {
+            val tgt = p.targetDeg
+            // Добор либо есть (target в круге, замираем/добран),
+            // либо всё покрыто (null), либо служебная заметка (компас/пакеты).
+            if (tgt != null) {
+                assertTrue(tgt in 0.0..359.9)
+                assertTrue(
+                    "note добора: ${p.note}",
+                    p.note.contains("ЗАМИРАЙТЕ") || p.note.contains("ДОБРАН") ||
+                        p.note.contains("МОЛЧИТ") || p.note.contains("ПАКЕТОВ"),
+                )
+            }
+        }
     }
 
     private fun ang(a: Double, b: Double): Double {

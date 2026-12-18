@@ -3,52 +3,70 @@ package com.example.loranav.core
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Секторный скан «тело-экран», управляемый ВРЕМЕНЕМ (dwell), не пакетами.
- * Пакет только кладёт замер в бин (атрибуция по heading в момент приёма);
- * переход сектора — по dwell+наполнению либо таймауту (не виснет).
+ * Скан «тело-экран» со СВОБОДНЫМ оборотом (opportunistic binning) и
+ * пеленгом из полной косинусоиды, подогнанной ВЗВЕШЕННЫМ МНК 3×3.
  *
- * Два прогона без переписывания автомата:
- *   COARSE = Config(sectorDeg=45, subset=null, minSamplesPerBin=2)  // полный круг
- *   REFINE = refineConfig(coarseResult, sectorDeg=10, minSamplesPerBin=3)
+ * Модель: m(θ) = a + A·cosθ + B·sinθ  (максимум в φ = atan2(B, A) — маяк).
+ * Пик «размазан» и не используется: фазу ограничивают бока и тыл, поэтому
+ * φ устойчив даже при плоской вершине (полевой провал «мерить почти лицом»).
+ *
+ * Механика:
+ *  - Пользователь свободно делает 1–2 медленных оборота; каждый пакет
+ *    кладётся в бин по heading в момент приёма (интерполяция кольца азимута).
+ *    Никакого принудительного «сектор за сектором по dwell-таймауту».
+ *  - Подсказки ([Prompt]) — только на ДОБОР недостающих информативных
+ *    секторов (фронт/бока/тыл вокруг текущего BEST φ) либо bootstrap
+ *    «свободно сделайте оборот», пока частичный фит не устойчив.
+ *  - Авто-финиш в [tick] при покрытии информативных секторов вокруг BEST φ
+ *    (каждый ≥ [Config.minSamplesPerBin] замерами) либо по hard-cap
+ *    [Config.runTimeoutMs]. Ручной стоп — [finish] по накопленному.
  *
  * Робастность (из разбора полевого провала):
- *  - [Config.saturateDb]: сэмпл выше порога насыщения НЕ кладётся в бин и
- *    считается насыщением — [saturatedCount]. Скан в зоне насыщения физически
- *    не работает (плоская диаграмма): движок по saturatedCount>=2 делает abort.
- *  - Робастный отсев: сэмпл, отклоняющийся от бегущей медианы бина более чем
- *    на [Config.outlierDb], игнорируется (fading/burst-мусор).
- *  - Дедуп по packetId: burst «position+routing-ack+nodeinfo» в одну секунду
- *    даёт один сэмпл в бин, а не три.
- *  - Таймаут без пакетов (lastPacketMs старше [Config.stalePacketMs]) — abort
- *    скана, а не молоть пустые сектора; таймаут с недобором — noData-сектор.
+ *  - [Config.saturateDb]: сэмпл выше порога насыщения НЕ кладётся в бин
+ *    («прокол»), но и не.abort-ит прогон: непрерывное насыщение
+ *    ≥ [Config.satAbortN] замеров подряд → abort «отойдите 50–100 м».
+ *  - Робастный отсев: сэмпл, отклоняющийся от медианы бина более чем на
+ *    [Config.outlierDb], игнорируется (fading/burst-мусор).
+ *  - Дедуп по packetId: burst «position+routing-ack+nodeinfo» в одну
+ *    секунду даёт один сэмпл в бин, а не три.
+ *  - Таймаут БЕЗ пакетов (lastPacketMs старше [Config.stalePacketMs]) —
+ *    abort «пакеты маяка пропали», а не молоть пустые бины.
  *
- * Gate: HIGH = (пик−антипод ≥ 8) И (пик−БОКА ±90° ≥ 3).
- * Бока именно ±90°, НЕ ±15°: тело-экран — широкая косинусная диаграмма,
- * контраст пик−сосед(±15°) ≈ 0.2 дБ и порог 3 дБ там недостижим.
+ * Gate из фита: peak−антипод = 2·depth, peak−бока = depth (depth = hypot(A,B)).
+ * HIGH: 2·depth ≥ [Config.gateAntipodeDb] И покрыты бока+тыл И depth ≥
+ * [Config.minDepthDb] (sanity: малый depth = шум, σ огромна — ложной
+ * уверенности не даём).
  */
 class Scan360(val cfg: Config = Config()) {
 
     data class Config(
-        val sectorDeg: Double = 15.0,
-        val subset: List<Int>? = null,          // null = полный круг
-        val minSamplesPerBin: Int = 3,
-        /** Дwell под естественный темп пинга 12 с: ≥3 пакета с запасом на пропуск. */
-        val dwellMs: Long = 42_000,
-        /** Не закрывать сектор раньше, чем можно набрать minSamples при пинге 12 с. */
-        val sectorTimeoutMs: Long = 50_000,
-        /** Сэмпл старше этой давности = «пакеты маяка пропали» → abort, не таймаут. */
+        val sectorDeg: Double = 45.0,
+        val minSamplesPerBin: Int = 2,
+        /** Сэмпл старше этой давности = «пакеты маяка пропали» → abort. */
         val stalePacketMs: Long = 40_000,
-        /** Насыщение приёмника: выше порога сэмпл недостоверен (плоская диаграмма). */
+        /** Hard-cap прогона: после — finish по накопленному (не abort). */
+        val runTimeoutMs: Long = 240_000,
+        /** Насыщение приёмника: выше порога сэмпл «прокалывается» (не в бин). */
         val saturateDb: Double = Double.NaN,
-        /** Отклонение от бегущей медианы бина, дБ — за это считаем выбросом. */
+        /** Непрерывных прокаленных замеров подряд → abort (цель в насыщении). */
+        val satAbortN: Int = 6,
+        /** Отклонение от медианы бина, дБ — за это считаем выбросом. */
         val outlierDb: Double = 8.0,
         val gateAntipodeDb: Double = 8.0,
-        val gateNeighborDb: Double = 3.0,
+        /** Sanity depth для HIGH: ниже — шум, не «уверенный пеленг». */
+        val minDepthDb: Double = 2.0,
+        /** Потолок веса бина в МНК: защита от доминирования одного бина. */
+        val weightCap: Int = 8,
+        /** Пороги bootstrap-устойчивости (переключение на добор-подсказки). */
+        val bootstrapMinBins: Int = 5,
+        val bootstrapMinCoverageDeg: Double = 180.0,
+        val bootstrapMinDepthDb: Double = 2.0,
     ) {
         /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
         val saturationEnabled: Boolean get() = !saturateDb.isNaN()
@@ -56,34 +74,53 @@ class Scan360(val cfg: Config = Config()) {
 
     enum class Phase { IDLE, RUNNING, DONE }
     enum class Gate { HIGH, MEDIUM, LOW }
-    data class Prompt(val sector: Int, val targetDeg: Double, val dwellLeftMs: Long, val note: String)
+
+    /**
+     * Промпт для UI. [targetDeg] = null, пока фит не устойчив (bootstrap:
+     * «свободно сделайте оборот»); иначе — целевой угол добора (стрелку
+     * ведёт на него пользователь, «совместите стрелку с целевым углом»).
+     * Счётчики сектора вместо dwell: [sectorSamples]/[sectorTarget].
+     */
+    data class Prompt(
+        val targetDeg: Double?,
+        val sectorSamples: Int,
+        val sectorTarget: Int,
+        val filled: Int,
+        val total: Int,
+        val note: String,
+    )
+
     data class Result(
         val bearingDeg: Double, val gate: Gate, val confidence: Double, val sigmaDeg: Double,
-        val peakAntipodeDb: Double?, val peakNeighborDb: Double?,
-        val filledBins: Int, val noDataSectors: List<Int>, val sectorDeg: Double,
+        val depthDb: Double, val residualDb: Double,
+        val coveredSectors: Int, val totalSectors: Int,
+    )
+
+    /** Частичный фит: результат solve3 + метрики качества для bootstrap/gate. */
+    private data class Fit(
+        val phiDeg: Double, val depthDb: Double, val residualDb: Double,
+        val coveredBins: Int, val coverageDeg: Double, val antipodeCovered: Boolean,
     )
 
     val binCount = (360.0 / cfg.sectorDeg).roundToInt()
-    private val targets = cfg.subset ?: (0 until binCount).toList()
 
     var phase = Phase.IDLE; private set
     var result: Result? = null; private set
 
-    /** Причина abort (насыщение / пропали пакеты) — читает движок для advice. */
+    /** Причина abort (насыщение/пропали пакеты/недостаточно покрытия) — advice UI. */
     var abortReason: String? = null; private set
 
-    /** Сколько сэмплов отсеяно как насыщение (для гейта abort в движке). */
+    /** Сколько сэмплов отсеяно как насыщение (за весь прогон) — диагностика. */
     var saturatedCount = 0; private set
 
     /** Сколько сэмплов отсеяно как выбросы/дубли — диагностика в UI. */
     var rejectedCount = 0; private set
 
     private val samples = Array(binCount) { mutableListOf<Double>() }
-    private val visited = BooleanArray(binCount)
-    private val sectorNoData = mutableListOf<Int>()
-    private var ti = 0                                   // индекс в targets
-    private var sectorStart = 0L; private var dwellStart: Long? = null
+    private var startMs = 0L
     private var lastHeadingMs = 0L; private var lastPacketMs = 0L
+    /** Непрерывные прокаленные (насыщение) замеры подряд — для satAbortN. */
+    private var consecutiveSat = 0
     private val ring = ArrayDeque<Pair<Long, Double>>()
     /** packetId последнего принятого пакета — дедуп burst-повторов. */
     private var lastPacketId: Int? = null
@@ -91,19 +128,21 @@ class Scan360(val cfg: Config = Config()) {
     fun start(nowMs: Long) {
         phase = Phase.RUNNING; result = null
         abortReason = null; saturatedCount = 0; rejectedCount = 0
-        samples.forEach { it.clear() }; visited.fill(false)
-        sectorNoData.clear()
-        ti = 0; sectorStart = nowMs; dwellStart = null
-        ring.clear(); lastHeadingMs = nowMs; lastPacketMs = nowMs
-        lastPacketId = null
+        samples.forEach { it.clear() }
+        startMs = nowMs; lastHeadingMs = nowMs; lastPacketMs = nowMs
+        consecutiveSat = 0
+        ring.clear(); lastPacketId = null
     }
+
     fun cancel() { phase = Phase.IDLE; result = null; abortReason = null }
+
     fun filledBins(): Int = samples.count { it.isNotEmpty() }
 
-    /** Насыщение в зоне текущего прогона: гейт abort для движка. */
-    val inSaturationZone: Boolean get() = cfg.saturationEnabled && saturatedCount >= 2
+    /** Насыщение продолжается непрерывно ≥ satAbortN — abort-гейт для движка. */
+    val inSaturationZone: Boolean
+        get() = cfg.saturationEnabled && consecutiveSat >= cfg.satAbortN
 
-    /** Завершить скан abort-ом (насыщение/пропали пакеты): результат не считается. */
+    /** Завершить скан abort-ом (результат не считается). */
     fun abort(reason: String) {
         if (phase != Phase.RUNNING) return
         phase = Phase.IDLE; result = null; abortReason = reason
@@ -115,8 +154,8 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     /**
-     * @param packetId id меш-пакета (дедуп burst-повторов: один пакет = один сэмпл);
-     *        null — дедуп отключён (тесты/legacy).
+     * @param packetId id меш-пакета (дедуп burst-повторов: один пакет = один
+     *        сэмпл); null — дедуп отключён (тесты/legacy).
      */
     fun onPacket(rxTimeMs: Long, sDb: Double, packetId: Int? = null) {
         if (phase != Phase.RUNNING) return
@@ -126,12 +165,16 @@ class Scan360(val cfg: Config = Config()) {
         lastPacketId = packetId
         lastPacketMs = rxTimeMs
         // Насыщение: замер недостоверен (плоская диаграмма, прыжки ±10 дБ).
-        // Не кладём в бин; движок по saturatedCount>=2 отказывается от скана.
-        if (cfg.saturationEnabled && sDb >= cfg.saturateDb) { saturatedCount++; return }
+        // Прокалываем (не в бин); непрерывно ≥ satAbortN → движок делает abort.
+        if (cfg.saturationEnabled && sDb >= cfg.saturateDb) {
+            saturatedCount++; consecutiveSat++
+            return
+        }
+        consecutiveSat = 0
         val h = headingAt(rxTimeMs) ?: return
         val bin = binOf(h)
-        // Робастный отсев: внутри сектора (dwell) истинный уровень ~постоянен,
-        // поэтому отклонение от бегущей медианы > outlierDb — fading/мусор.
+        // Робастный отсев: внутри сектора истинный уровень ~постоянен,
+        // поэтому отклонение от медианы > outlierDb — fading/мусор.
         val cur = samples[bin]
         if (cur.isNotEmpty()) {
             val med = median(cur)
@@ -140,10 +183,14 @@ class Scan360(val cfg: Config = Config()) {
         cur.add(sDb)
     }
 
+    /**
+     * Тик 1 Гц из движка: stale-abort, авто-финиш по покрытию/runTimeout.
+     * @return [Prompt] для UI или null (abort/финиш/не-Running).
+     */
     fun tick(nowMs: Long): Prompt? {
         if (phase != Phase.RUNNING) return null
-        // Таймаут БЕЗ пакетов: маяк молчит дольше stalePacketMs — скан без пакетов
-        // бессмыслен, abort с честной причиной (не крутим пустые сектора).
+        // Таймаут БЕЗ пакетов: маяк молчит дольше stalePacketMs — скан без
+        // пакетов бессмыслен, abort с честной причиной.
         if (lastPacketMs != 0L && nowMs - lastPacketMs > cfg.stalePacketMs) {
             abort("нет пакетов маяка ${nowMs - lastPacketMs} мс — проверьте выбор узла/пинг")
             return null
@@ -153,70 +200,188 @@ class Scan360(val cfg: Config = Config()) {
             nowMs - lastPacketMs > 24_000 -> "НЕТ ПАКЕТОВ МАЯКА — проверьте выбор/пинг"
             else -> ""
         }
-        val cur = targets[ti]
-        val center = cur * cfg.sectorDeg + cfg.sectorDeg / 2
-        val h = headingAt(nowMs)
-        val inSector = h != null && angDist(h, center) <= cfg.sectorDeg / 2
-        if (inSector && dwellStart == null) dwellStart = nowMs
-        if (!inSector) dwellStart = null
-        val satisfied = samples[cur].size >= cfg.minSamplesPerBin
-        val dwellDone = dwellStart != null && nowMs - dwellStart!! >= cfg.dwellMs
-        val timeout = nowMs - sectorStart >= cfg.sectorTimeoutMs
-        if ((dwellDone && satisfied) || timeout) {
-            visited[cur] = true
-            // Недобор (0–minSamples−1): помечаем noData и идём дальше, не роняя скан.
-            if (samples[cur].size < cfg.minSamplesPerBin) sectorNoData += cur
-            val next = targets.indexOfFirst { !visited[it] }
-            if (next < 0) { finish(); return null }
-            ti = next; sectorStart = nowMs; dwellStart = null
+        // Авто-финиш: покрытие информативных секторов вокруг BEST φ либо hard-cap.
+        val fit = quickFit()
+        if (fit != null && isReadyAround(fit.phiDeg)) {
+            // Покрытие достигнуто: финиш и возврат результата (prompt не нужен).
+            finish()
+            return null
         }
-        val left = if (dwellStart != null) (cfg.dwellMs - (nowMs - dwellStart!!)).coerceAtLeast(0) else cfg.dwellMs
-        return Prompt(cur, center, left, note)
+        if (nowMs - startMs >= cfg.runTimeoutMs) {
+            // Финиш по капу: result считается по накопленному (gate может быть
+            // LOW/MEDIUM при недоборе) — это честная норма, не abort.
+            finish()
+            return null
+        }
+        return buildPrompt(fit, note)
     }
 
+    /**
+     * Завершить скан: МНК-фит по медианам бинов. Пустые/вырожденные бины →
+     * result=null + abortReason (phase=IDLE), φ из пустой модели не считаем.
+     */
     fun finish(): Result? {
-        val med = DoubleArray(binCount) { Double.NaN }
-        for (i in 0 until binCount) if (samples[i].isNotEmpty()) med[i] = median(samples[i])
-        var peak = -1; var pv = Double.NEGATIVE_INFINITY
-        for (i in targets) if (!med[i].isNaN() && med[i] > pv) { pv = med[i]; peak = i }
-        if (peak < 0) { phase = Phase.IDLE; return null }
-
-        val anti = (peak + binCount / 2) % binCount
-        val sideA = (peak + binCount / 4) % binCount
-        val sideB = (peak + 3 * binCount / 4) % binCount
-        val antiV = med[anti].takeIf { !it.isNaN() }
-        val sides = listOfNotNull(med[sideA].takeIf { !it.isNaN() }, med[sideB].takeIf { !it.isNaN() })
-        val peakAnti = antiV?.let { pv - it }
-        val peakNeigh = sides.takeIf { it.isNotEmpty() }?.let { pv - it.average() }
-
-        val okA = peakAnti != null && peakAnti >= cfg.gateAntipodeDb
-        val okN = peakNeigh != null && peakNeigh >= cfg.gateNeighborDb
-        val gate = when { okA && okN -> Gate.HIGH; okA || okN -> Gate.MEDIUM; else -> Gate.LOW }
-        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
-
-        // суб-бинный пеленг: взвешенный круговой центроид пика и соседей
-        var se = 0.0; var sn = 0.0
-        for (d in -1..1) {
-            val i = (peak + d + binCount) % binCount
-            if (med[i].isNaN()) continue
-            val w = (med[i] - (pv - 6.0)).coerceAtLeast(0.0)
-            val a = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
-            se += w * sin(a); sn += w * cos(a)
+        if (phase != Phase.RUNNING) return result
+        val fit = quickFit()
+        if (fit == null) {
+            // Все бины пусты (сатурация) ИЛИ система вырождена (мало покрытия).
+            phase = Phase.IDLE
+            abortReason = if (filledBins() == 0)
+                "насыщение — все замеры прокалывались: отойдите 50–100 м от цели"
+            else
+                "недостаточно покрытия для фита: доберите бока/тыл или повторите с другой точки"
+            return null
         }
-        val bearing = (Math.toDegrees(atan2(se, sn)) + 360.0) % 360.0
-        val sigma = (cfg.sectorDeg / sqrt(12.0)) / conf.coerceIn(0.3, 1.0)
-
-        result = Result(bearing, gate, conf, sigma, peakAnti, peakNeigh,
-                        filledBins(), sectorNoData.toList(), cfg.sectorDeg)
+        val gate = gateOf(fit)
+        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+        result = Result(
+            bearingDeg = fit.phiDeg, gate = gate, confidence = conf,
+            sigmaDeg = fit.sigmaDeg(), depthDb = fit.depthDb, residualDb = fit.residualDb,
+            coveredSectors = fit.coveredBins, totalSectors = binCount,
+        )
         phase = Phase.DONE
         return result
     }
 
+    // ── Внутреннее: фит, gate, промпт ────────────────────────────────────────
+
+    /**
+     * Взвешенный МНК 3 параметра по медианам заполненных бинов:
+     * m(θ) = a + A·cosθ + B·sinθ, w_i = min(n_i, weightCap).
+     * @return [Fit] либо null — система вырождена (det≈0) или бинов < 3.
+     */
+    private fun quickFit(): Fit? {
+        val bins = (0 until binCount).filter { samples[it].isNotEmpty() }
+        if (bins.size < 3) return null
+        var sw = 0.0; var sx = 0.0; var sy = 0.0
+        var sxx = 0.0; var sxy = 0.0; var syy = 0.0
+        var sm = 0.0; var sxm = 0.0; var sym = 0.0
+        for (i in bins) {
+            val m = median(samples[i])
+            val w = minOf(samples[i].size, cfg.weightCap).toDouble()
+            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            val c = cos(th); val s = sin(th)
+            sw += w; sx += w * c; sy += w * s
+            sxx += w * c * c; sxy += w * c * s; syy += w * s * s
+            sm += w * m; sxm += w * c * m; sym += w * s * m
+        }
+        val M = doubleArrayOf(sw, sx, sy, sx, sxx, sxy, sy, sxy, syy)
+        val rhs = doubleArrayOf(sm, sxm, sym)
+        val sol = solve3(M, rhs) ?: return null
+        val (a, A, B) = sol
+        val depth = hypot(A, B)
+        val phi = (Math.toDegrees(atan2(B, A)) + 360.0) % 360.0
+        // Residual и угловое покрытие.
+        var rss = 0.0
+        var coverage = 0.0
+        for (i in bins) {
+            val m = median(samples[i])
+            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            val pred = a + A * cos(th) + B * sin(th)
+            val w = minOf(samples[i].size, cfg.weightCap).toDouble()
+            rss += w * (m - pred) * (m - pred)
+            coverage += cfg.sectorDeg
+        }
+        val resid = sqrt(rss / sw)
+        // Антипод BEST φ покрыт? (тыл — главный ограничитель фазы)
+        val anti = (phi + 180.0) % 360.0
+        val antiCovered = bins.any {
+            angDist(it * cfg.sectorDeg + cfg.sectorDeg / 2, anti) <= cfg.sectorDeg / 2 + 1.0
+        }
+        return Fit(phi, depth, resid, bins.size, coverage, antiCovered)
+    }
+
+    private fun Fit.sigmaDeg(): Double {
+        if (depthDb < 1e-6) return cfg.sectorDeg
+        val s = Math.toDegrees(residualDb / (depthDb * sqrt(coveredBins.toDouble())))
+        return minOf(s, cfg.sectorDeg)
+    }
+
+    private fun gateOf(f: Fit): Gate {
+        val antipodeDb = 2.0 * f.depthDb   // peak−антипод
+        val sideDb = f.depthDb             // peak−бока (±90°)
+        val okDepth = f.depthDb >= cfg.minDepthDb
+        val okAnti = antipodeDb >= cfg.gateAntipodeDb && f.antipodeCovered
+        val okSides = sideDb >= cfg.gateAntipodeDb / 2.0 && f.coveredBins >= cfg.bootstrapMinBins
+        return when {
+            okDepth && okAnti && okSides -> Gate.HIGH
+            okDepth && (okAnti || okSides) -> Gate.MEDIUM
+            else -> Gate.LOW
+        }
+    }
+
+    /** Устойчив ли частичный фит для перехода bootstrap→добор (явный порог). */
+    private fun fitStable(f: Fit?): Boolean =
+        f != null && f.coveredBins >= cfg.bootstrapMinBins &&
+            f.coverageDeg >= cfg.bootstrapMinCoverageDeg &&
+            f.depthDb >= cfg.bootstrapMinDepthDb
+
+    /** Покрыты ли информативные сектора вокруг φ: фронт ±45°, бока ±90°±22°, тыл ±45°. */
+    private fun isReadyAround(phiDeg: Double): Boolean {
+        val groups = listOf(
+            Pair(phiDeg, 45.0),                       // фронт
+            Pair((phiDeg + 90.0) % 360.0, 22.0),      // бока
+            Pair((phiDeg + 270.0) % 360.0, 22.0),
+            Pair((phiDeg + 180.0) % 360.0, 45.0),     // тыл
+        )
+        return groups.all { group ->
+            val center = group.first; val half = group.second
+            val covered = (0 until binCount).any { bin ->
+                val c = bin * cfg.sectorDeg + cfg.sectorDeg / 2
+                angDist(c, center) <= half && samples[bin].size >= cfg.minSamplesPerBin
+            }
+            covered
+        }
+    }
+
+    /** Промпт: bootstrap («свободный оборот») либо добор ближайшего информативного сектора. */
+    private fun buildPrompt(fit: Fit?, note: String): Prompt {
+        val filled = filledBins()
+        val target = if (fitStable(fit)) topupTarget(fit!!.phiDeg) else null
+        val secSamples = target?.let { t ->
+            val bin = binOf(t)
+            samples[bin].size
+        } ?: 0
+        val secTarget = target?.let {
+            minOf(samples[binOf(it)].size + 1, cfg.minSamplesPerBin)
+        } ?: cfg.minSamplesPerBin
+        val promptNote = when {
+            note.isNotEmpty() -> note
+            target == null -> "СВОБОДНО СДЕЛАЙТЕ 1–2 ОБОРОТА — бины копятся по пакетам"
+            secSamples < cfg.minSamplesPerBin ->
+                "ЗАМИРАЙТЕ — копим $secSamples/$secTarget в секторе ${"%.0f".format(target)}°"
+            else -> "СЕКТОР ДОБРАН — продолжайте оборот или доберите бока/тыл"
+        }
+        return Prompt(target, secSamples, secTarget, filled, binCount, promptNote)
+    }
+
+    /** Ближайший недобранный информативный сектор вокруг φ (для стрелки добора). */
+    private fun topupTarget(phiDeg: Double): Double? {
+        val informative = (0 until binCount).filter { bin ->
+            val c = bin * cfg.sectorDeg + cfg.sectorDeg / 2
+            val front = angDist(c, phiDeg) <= 45.0
+            val sideA = angDist(c, (phiDeg + 90.0) % 360.0) <= 22.0
+            val sideB = angDist(c, (phiDeg + 270.0) % 360.0) <= 22.0
+            val back = angDist(c, (phiDeg + 180.0) % 360.0) <= 45.0
+            (front || sideA || sideB || back) && samples[bin].size < cfg.minSamplesPerBin
+        }
+        if (informative.isEmpty()) return null
+        // Ближайший к курсу пользователя (если компас молчит — первый).
+        val h = headingAt(System.currentTimeMillis())
+        val ref = h ?: 0.0
+        return informative.minByOrNull { angDist(it * cfg.sectorDeg + cfg.sectorDeg / 2, ref) }
+            ?.let { it * cfg.sectorDeg + cfg.sectorDeg / 2 }
+    }
+
+    // ── Вспомогательное ──────────────────────────────────────────────────────
+
     private fun binOf(h: Double): Int = (h / cfg.sectorDeg).toInt().mod(binCount)
+
     private fun median(v: List<Double>): Double {
         val s = v.sorted(); val m = s.size / 2
         return if (s.size % 2 == 1) s[m] else (s[m - 1] + s[m]) / 2
     }
+
     private fun headingAt(ts: Long): Double? {
         if (ring.isEmpty()) return null
         val a = ring.lastOrNull { it.first <= ts } ?: ring.first()
@@ -227,25 +392,34 @@ class Scan360(val cfg: Config = Config()) {
         if (d > 180) d -= 360; if (d < -180) d += 360
         return (a.second + d * t + 360) % 360
     }
+
     private fun angDist(a: Double, b: Double): Double {
         val d = abs(a - b) % 360; return if (d > 180) 360 - d else d
     }
 
     companion object {
         /**
-         * REFINE-прогон: узкие сектора подмножеством ±halfWidth вокруг coarse-пика.
-         * minSamples=3 (у refine дwell короче относительно темпа пинга — нужен
-         * третий пакет для медианы).
+         * Решить 3×3 систему M·x = rhs методом Гаусса с partial pivoting.
+         * det≈0 (вырожденная — фронт-only покрытие и т.п.) → null: φ не
+         * считаем, вызывающий код обязан выдать abort/bootstrap, а не
+         * псевдорешение.
          */
-        fun refineConfig(coarse: Result, sectorDeg: Double = 10.0, halfWidthDeg: Double = 45.0,
-                         base: Config = Config()): Config {
-            val n = (360.0 / sectorDeg).roundToInt()
-            val subset = (0 until n).filter {
-                val c = it * sectorDeg + sectorDeg / 2
-                val d = abs(c - coarse.bearingDeg) % 360
-                (if (d > 180) 360 - d else d) <= halfWidthDeg
+        fun solve3(m: DoubleArray, rhs: DoubleArray): DoubleArray? {
+            // Рабочая копия [M|rhs]
+            val a = Array(3) { i -> DoubleArray(4) { j -> if (j < 3) m[i * 3 + j] else rhs[i] } }
+            for (col in 0 until 3) {
+                // Partial pivoting: максимальный по модулю Pivot в столбце col.
+                var piv = col
+                for (r in col + 1 until 3) if (abs(a[r][col]) > abs(a[piv][col])) piv = r
+                if (abs(a[piv][col]) < 1e-9) return null   // вырождена
+                val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
+                for (r in 0 until 3) {
+                    if (r == col) continue
+                    val f = a[r][col] / a[col][col]
+                    for (j in col until 4) a[r][j] -= f * a[col][j]
+                }
             }
-            return base.copy(sectorDeg = sectorDeg, subset = subset, minSamplesPerBin = 3)
+            return DoubleArray(3) { a[it][3] / a[it][it] }
         }
     }
 }
