@@ -50,6 +50,54 @@ class Scan360 {
     private var standSum = 0.0
     private var standCount = 0
 
+    /** Сглаженный темп вращения, °/с (0 — стоит/нет данных). Для подсказок UI. */
+    var rotationRateDegPerSec: Double = 0.0
+        private set
+
+    /** Момента последнего заметного движения (мс) — для подсказки «замерь». */
+    private var lastMoveMs: Long = 0L
+
+    /** Стоит ли пользователь сейчас (heading стабилен и движения не было). */
+    val isStanding: Boolean
+        get() = System.currentTimeMillis() - lastMoveMs >= STAND_DWELL_MS
+
+    /**
+     * Подсказка темпа для UI: «крутитесь медленно», «ЗАМИРИТЕ — копим уровень», …
+     * Опирается на сглаженный темп вращения и признак стоянки.
+     */
+    fun paceHint(): String = when {
+        rotationRateDegPerSec <= 0.0 -> "ждём первый замер…"
+        isStanding -> "ЗАМИРАЙТЕ — копим уровень в этом секторе"
+        rotationRateDegPerSec > FAST_RATE_DPS ->
+            "СЛИШКОМ БЫСТРО (${rotationRateDegPerSec.toInt()}°/с) — тормозите, уровни не успевают"
+        rotationRateDegPerSec > STAND_RATE_DPS ->
+            "Крутитесь (~${rotationRateDegPerSec.toInt()}°/с) — медленно, ~15°/с"
+        else -> "Хорошо — держите темп и замирайте в секторе"
+    }
+
+    /**
+     * Целевой азимут «стоп-и-смотри» протокола: центр ближайшего НЕзаполненного
+     * бина. Стрелка компаса ведёт пользователя на этот угол — он поворачивается
+     * вместе с телефоном/пеленгатором и замирает, пока бин не накопит пакеты.
+     * null — вне RUNNING (все бины заполнены или скан не запущен).
+     */
+    val nextBinBearingDeg: Double?
+        get() {
+            if (phase != Phase.RUNNING) return null
+            for (k in 0 until BIN_COUNT) {
+                val i = (firstEmptyBin() + k).mod(BIN_COUNT)
+                if (binHits[i] == 0) return (i + 0.5) * 360.0 / BIN_COUNT
+            }
+            return null
+        }
+
+    /** Индекс ближайшего пустого бина от текущего курса (стрелка-указатель). */
+    private fun firstEmptyBin(): Int {
+        val h = lastHeading ?: return 0
+        val cur = ((h / 360.0 * BIN_COUNT).toInt()).mod(BIN_COUNT)
+        return cur
+    }
+
     fun start() {
         phase = Phase.RUNNING
         progressDeg = 0.0
@@ -60,6 +108,8 @@ class Scan360 {
         standHeading = Double.NaN
         standSum = 0.0
         standCount = 0
+        rotationRateDegPerSec = 0.0
+        lastMoveMs = System.currentTimeMillis()
     }
 
     fun cancel() {
@@ -71,11 +121,23 @@ class Scan360 {
      * Добавить замер. headingDeg — истинный азимут телефона (компас),
      * rssiDb — сырой rx_rssi пакета.
      */
-    fun sample(headingDeg: Double, rssiDb: Double) {
+    fun sample(headingDeg: Double, rssiDb: Double, dtSec: Double = 0.0) {
         if (phase != Phase.RUNNING) return
         val prev = lastHeading
         if (prev != null) {
-            progressDeg += Geo.angularDistance(headingDeg, prev)
+            val d = Geo.angularDistance(headingDeg, prev)
+            progressDeg += d
+            // Темп вращения, °/с — для подсказки «крутите медленнее».
+            // dtSec == 0 (тесты/старый вызов) — темп не обновляем.
+            if (dtSec > 0.0) {
+                val inst = d / dtSec
+                //EMA сглаживание: одиночный рывок компаса не должен дёргать подсказку
+                rotationRateDegPerSec =
+                    if (rotationRateDegPerSec == 0.0) inst
+                    else rotationRateDegPerSec + 0.5 * (inst - rotationRateDegPerSec)
+                // Момент последнего движения — для подсказки «замерь».
+                if (inst > STAND_RATE_DPS) lastMoveMs = System.currentTimeMillis()
+            }
         }
         lastHeading = headingDeg
         totalSamples++
@@ -91,15 +153,43 @@ class Scan360 {
         standSum += rssiDb
         standCount++
 
+        /* Диагностика: сколько сэмплов уже в «не сброшенном» секторе и сколько
+           всего принято. Если samples растёт, а filledBins — 0, значит
+           flushStand() никогда не вызывался (heading скачет внутри 7.5°)
+           или финиш не наступает по другой причине. */
+        lastSamples = totalSamples
+        lastFilledBins = filledBins()
+        lastPending = standCount
+
         if (filledBins() >= MIN_FILLED_BINS) finish()
     }
 
-    /** Завершить вручную; возвращает результат или null (мало данных). */
-    fun finish(): Result? {
+    // ── Счётчики диагностики (adb logcat -s NavigatorEngine) ────────────────
+
+    /** Всего принято сэмплов в этом скане. */
+    var lastSamples: Int = 0
+        private set
+
+    /** Заполненных бинов на момент последнего замера. */
+    var lastFilledBins: Int = 0
+        private set
+
+    /** сэмплов в текущем (ещё не сброшенном в бин) секторе. */
+    var lastPending: Int = 0
+        private set
+
+    /** Завершить вручную; возвращает результат или null (мало данных).
+     *
+     *  autoFinish=true (путь из [sample]): при полном покрытии режим
+     *  автоматически отключается (DONE) — пользователь ничего не нажимает.
+     *  autoFinish=false (кнопка «стоп»): покрытых бинов может не хватать —
+     *  считаем результат по тому, что успели накопить (нужен ≥1 бин).
+     */
+    fun finish(autoFinish: Boolean = true): Result? {
         flushStand()
-        val cov = coverageDeg()
         val filled = filledBins()
-        if (filled < MIN_FILLED_BINS) {
+        val minBins = if (autoFinish) MIN_FILLED_BINS else 1
+        if (filled < minBins) {
             phase = Phase.IDLE
             return null
         }
@@ -127,7 +217,7 @@ class Scan360 {
         val bearing = (if (useMinimum) (trough + 0.5 + 12.0) else (peak + 0.5)) * 360.0 / BIN_COUNT
         val contrast = if (useMinimum) troughContrast else peakContrast
         val confidence = (contrast / 8.0).coerceIn(0.0, 1.0)
-        result = Result(bearing % 360.0, confidence, totalSamples, cov, useMinimum)
+        result = Result(bearing % 360.0, confidence, totalSamples, coverageDeg(), useMinimum)
         phase = Phase.DONE
         return result
     }
@@ -175,5 +265,23 @@ class Scan360 {
 
         /** Насколько провал минимума должен превышать контраст пика, чтобы выбрать минимум. */
         private const val MIN_TROUGH_MARGIN_DB = 2.0
+
+        /**
+         * Темп вращения, выше которого пользователь «крутится слишком быстро»
+         * (°/с): пакеты идут раз в ~12 с, бин не успевает накопить уровни.
+         */
+        const val FAST_RATE_DPS = 40.0
+
+        /**
+         * Темп вращения, выше которого это ещё не «стоянка» (°/с). Ниже —
+         * считаем, что пользователь замер в секторе и копим уровни.
+         */
+        const val STAND_RATE_DPS = 15.0
+
+        /**
+         * Сколько мс без заметного движения считать пользователя «замершим»
+         * (подсказка «ЗАМИРАЙТЕ — копим уровень»).corresponds к ~2 пакетам.
+         */
+        const val STAND_DWELL_MS = 20_000L
     }
 }

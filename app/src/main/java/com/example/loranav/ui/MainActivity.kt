@@ -306,6 +306,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("scanPhase", nav.scanPhase)
         put("scanProgress", nav.scanProgressDeg)
         put("scanBearing", nav.scanBearing ?: JSONObject.NULL)
+        // Слепой поиск по сигналу («ПОИСК БЕЗ КООРДИНАТ»): фаза/режим/дистанция
+        // и подсказка темпа Скан-360° — для UI и пошаговых инструкций.
+        put("blindPhase", nav.blindPhase ?: JSONObject.NULL)
+        put("blindMode", nav.blindMode)
+        put("blindEst", nav.blindEstDistanceM ?: JSONObject.NULL)
+        put("scanPaceHint", nav.scanPaceHint ?: JSONObject.NULL)
+        /* Целевой бин «стоп-и-смотри»: БЕЗ этого поля bridge.js всегда получал
+           undefined и не показывал «СТРЕЛКА → X°» (проверено на устройстве: 0/24). */
+        put("scanTargetBearing", nav.scanTargetBearingDeg ?: JSONObject.NULL)
+        put("scanBinsFilled", nav.scanFilledBins)
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {
@@ -419,6 +429,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "pingAll" -> service?.pingAllNodes()
                     "scan360Start" -> service?.startScan360()
                     "scan360Stop" -> service?.stopScan360()
+                    // «ПОИСК БЕЗ КООРДИНАТ»: arg = "1"/"0"/"" (toggle). Включает
+                    // слепой режим — азимут по сигналу/сканам, GPS маяка игнорируется.
+                    "blindToggle" -> {
+                        val svc = service ?: return@runOnUiThread
+                        val on = if (arg.isBlank()) !svc.engine.blindMode else arg == "1" || arg == "true"
+                        svc.engine.setBlindMode(on)
+                        Log.d(TAG, "🧭 blindToggle -> $on")
+                        toast(if (on) "Поиск без координат: ВКЛ" else "Поиск без координат: ВЫКЛ")
+                    }
                     "calibrate" -> {
                         // arg = "rssi1m,n"
                         val parts = arg.split(",")

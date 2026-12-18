@@ -174,6 +174,12 @@ $('zi').onclick=function(){camOff();zoom=Math.min(4,zoom*1.3)};$('zo').onclick=f
 $('cam').onclick=function(){camOn=!camOn;this.classList.toggle('on',camOn)};
 /* ---------- signal ---------- */
 function tick(){
+  /* 🔴 В WebView легаси-конвейер ВЫКЛЮЧЕН: компасом владеет нативный
+     NavigatorEngine (bridge.js → NavState). Иначе tick()/agent() пишут
+     #dist/#dbm/#est/#scd/#sct своим EMA по сырому rssiHW и своей log-модели
+     10^((16−31.2−rssi)/27) БЕЗ клампа — мусорные −188 дБм давали ~2.5 млн м
+     и чередование с честными −96/164 м от bridge.js («прыжки» уровня). */
+  if(window.LN&&LN.nativeNav)return;
   if(!A)return;var known=tgt&&tgt.x!=null,d=null,model=null;
   if(known){var dx=tgt.x-me.x,dy=tgt.y-me.y,z0=hAt(me.x,me.y)+2,z1=hAt(tgt.x,tgt.y)+2,ob=0;d=Math.max(1,Math.hypot(dx,dy));
     for(var i=1;i<20;i++){var t=i/20,e=hAt(me.x+dx*t,me.y+dy*t)-(z0+(z1-z0)*t);if(e>ob)ob=e}
@@ -203,6 +209,11 @@ function plan(g){
   if(F[e]<0&&s!==e){route=null;return}
   var p=[],c=e;while(c!==-1&&c!==s){p.push([-R+(c%N+.5)*C,-R+(((c/N)|0)+.5)*C]);c=F[c]}p.push([me.x,me.y]);p.reverse();p.push([g[0],g[1]]);route=p}
 function agent(r){
+  /* Единственный писатель #ag в WebView — нативный движок (bridge.js:
+     «НАВИГАТОР · …»). Легаси-строка «ИИ-АГЕНТ · … маршрут N м» в рантайме
+     не нужна: она считалась по нефильтрованному rssi. Оставлена для
+     браузера (демо без Android-моста). */
+  if(window.LN&&LN.nativeNav)return;
   if(!ai||!A)return;var g=null,i;
   if(blind){
     if(!PS){PS=new Float32Array(NP*2);PW=new Float32Array(NP).fill(1/NP);for(i=0;i<NP;i++){PS[2*i]=(Math.random()*2-1)*R;PS[2*i+1]=(Math.random()*2-1)*R}lu=null}
@@ -238,17 +249,26 @@ var CR=/(-?\d{1,3}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/;
 function nodeUI(){if(window.LN&&LN.simNodes)return;var d=$('nd'),ids=Object.keys(nodes);if(!ids.length)return;d.innerHTML='';ids.sort(function(a,b){return(nodes[b].r||-999)-(nodes[a].r||-999)}).forEach(function(id){var n=nodes[id],b=document.createElement('button');b.textContent=id+(n.r!=null?' · '+n.r+' дБм':'')+(n.lat!=null?' · 📍':'')+(Date.now()-n.t>30000?' · давно':'');if(id===sel)b.className='on';b.onclick=function(){pick(id)};d.appendChild(b)})}
 function pick(id){
   console.log('🎯 pick:', id, 'nodes:', Object.keys(nodes));
-  sel=id;var n=nodes[id]||(nodes[id]={id:id,t:Date.now()});rssiHW=n.r!=null?n.r:null;rssiT=Date.now();nodeUI();
+  sel=id;var n=nodes[id]||(nodes[id]={id:id,t:Date.now()});
+  /* В WebView сырой rssi в легаси-модель НЕ кладём: компасом владеет нативный
+     движок (LN.nativeNav), а rssiHW питал только tick()/agent(). Координаты
+     цели тоже не ставим: stale/manual фикс из node-db рисует фантомную дальнюю
+     ЦЕЛЬ («ДО ЦЕЛИ 2582723 м») — достоверный фикс приходит как nav.targetLat. */
+  if(!(window.LN&&LN.nativeNav)){rssiHW=n.r!=null?n.r:null;rssiT=Date.now()}
+  nodeUI();
   // Обновляем поле ввода и синхронизируем с нативным движком
   $('nid').value=id;
   console.log('📤 Sending selectNode to Android:', id);
   if(window.Android&&Android.cmd){Android.cmd('selectNode',id)}
-  if(n.lat!=null){setTarget(n.lat,n.lon);return}
+  if(n.lat!=null&&!(window.LN&&LN.nativeNav)){setTarget(n.lat,n.lon);return}
   tgt=null;blind=true;ai=true;PS=null;route=null;planTo=null;est2=null;
+  if(window.LN&&LN.nativeNav){st('МАЯК ВЫБРАН: '+id+' — пеленг ведёт нативный движок');return}
   if(A)st('ИИ ИЩЕТ '+id+' ПО СИГНАЛУ — ИДИТЕ ПО СТРЕЛКЕ');else if(me.lat!=null)loadArea(me.lat,me.lon);else st('ВЫБРАН '+id+': введите координаты района или включите «МОЯ ПОЗИЦИЯ»')}
 function nodeUpd(id,la,lo,r){if(!nodes[id]&&Object.keys(nodes).length>=40)return;if(la!=null&&(Math.abs(la)>90||Math.abs(lo)>180))la=lo=null;var n=nodes[id]||(nodes[id]={id:id});n.t=Date.now();if(r!=null)n.r=r;if(la!=null){n.lat=la;n.lon=lo}
   // НЕ выбираем автоматически — пользователь сам нажимает «ИСКАТЬ»
-  if(id===sel){if(r!=null){rssiHW=r;rssiT=Date.now()}if(la!=null&&(!tgt||Math.abs(tgt.lat-la)>2e-5||Math.abs(tgt.lon-lo)>2e-5))setTarget(la,lo)}
+  /* В WebView сырой rssi/координаты узла в легаси не льём (см. pick()):
+     только нативный NavState даёт компасу и ЦЕЛЬ. */
+  if(id===sel&&!(window.LN&&LN.nativeNav)){if(r!=null){rssiHW=r;rssiT=Date.now()}if(la!=null&&(!tgt||Math.abs(tgt.lat-la)>2e-5||Math.abs(tgt.lon-lo)>2e-5))setTarget(la,lo)}
   nodeUI()}
 $('nset').onclick=function(){
   /* ИСКАТЬ всегда показывает/скрывает список онлайн-модулей. Раньше непустое поле
@@ -355,8 +375,9 @@ window.LN={
   setOwn:function(la,lo){me.lat=la;me.lon=lo;geoMode=true;
     if(A){var q=toXY(la,lo);me.x=q[0];me.y=q[1];
       var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}},
-  /* Азимут с нативного компаса (rotation vector) */
-  setNativeHeading:function(h){sh=h;compassOn=true},
+  /* Азимут с нативного компаса (rotation vector). Пишем в LN.heading —
+     bridge.js сравнивает его с целевым бином Скан-360° («повернитесь/замерь»). */
+  setNativeHeading:function(h){sh=h;compassOn=true;LN.heading=h},
   /* Пеленг от нативного движка; null — вернуть управление aim() */
   setBearing:function(b){nativeBrg=b},
   /* Цель-маяк по координатам из node-db: метка на карте, стрелку ведёт нативный пеленг */
@@ -380,5 +401,7 @@ window.LN={
     /* Список онлайн-модулей ведёт bridge.js (LN.onState переопределяется там) */
   }
 };
+/* Браузерные кнопки прячет bridge.js: здесь флаг LN.nativeNav ещё не выставлен
+   (bridge.js подключается ПОСЛЕ этого скрипта), поэтому проверка всегда давала false. */
 })();
 </script><script src="bridge.js"></script></body></html>

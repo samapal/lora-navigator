@@ -27,8 +27,59 @@
   /* Последняя строка статуса линка: печатаем только при изменении, чтобы
      статус «МАЯК: … — иду по пеленгу» не затирался каждую секунду. */
   var lastConn = null;
+  /* Диагностика компаса (adb logcat -s chromium / System.console): rssi/оценка
+     дистанции из NavState печатаются только при заметном изменении, ≤1 строки в ~5 с.
+     Если «прыжки» вернутся — по строкам видно, единственный ли писатель нативный
+     движок (LNBridge) или снова полез легаси tick()/agent() из lora-navigator.html. */
+  var lastDiagSig = '', diagN = 0;
+  function navDiag(nav) {
+    var sig = nav.mode + '|' + nav.rssi + '|est=' + (nav.rssiEst != null ? Math.round(nav.rssiEst) : '-') +
+      '|dist=' + (nav.dist != null ? Math.round(nav.dist) : '-') + '|q=' + Number(nav.quality).toFixed(2);
+    if (sig === lastDiagSig) return;
+    lastDiagSig = sig;
+    if (++diagN % 5 !== 1) return;
+    console.log('LNBridge nav: ' + sig);
+  }
+  /* Скан 360°: всего бинов для счётчика прогресса в UI (зеркало Scan360.BIN_COUNT). */
+  var SCAN_BINS_TOTAL = 24;
+  /* Допуск совпадения курса со стрелкой, ° — «пользователь встал на сектор». */
+  var SCAN_ALIGN_DEG = 8;
+  /* Последний азимут компаса: приходит лёгким потоком LN.setNativeHeading (15 Гц),
+     нужен для команды «повернитесь / замерьте» в Скан-360°. */
+  var lastHeadingDeg = null;
+  var origSetNativeHeading = LN.setNativeHeading;
+  LN.setNativeHeading = function (h) {
+    lastHeadingDeg = h;
+    if (origSetNativeHeading) origSetNativeHeading(h);
+  };
+  /** 57 → «057» — единый формат углов в подсказках. */
+  function pad3(d) { return String(Math.round(d) % 360).padStart(3, '0'); }
+  /* Выделенная строка подсказок режима 360°: отдельный colour, чтобы не терялась
+     среди «НАВИГАТОР · …». Создаётся лениво под панелью 04. */
+  function setScanHint(txt) {
+    var el = $('scanHint');
+    if (!el) return;
+    if (!txt) { el.style.display = 'none'; el.textContent = ''; return; }
+    el.style.display = 'block';
+    el.textContent = txt;
+  }
   /* Симуляторный список узлов отключён: панелью 02 владеет bridge.js. */
   LN.simNodes = true;
+  /* 🔴 Единый источник истины для блоков 03/04 — нативный NavigatorEngine
+     (NavState через LN.onState). Гасит легаси tick()/agent() в
+     lora-navigator.html: они писали #dist/#dbm/#est/#scd/#sct/#ag своим
+     EMA по сырому rssiHW без клампа и чередовались с нативными показаниями
+     («уровень прыгает», «ПО СИГНАЛУ» в миллионы метров). */
+  LN.nativeNav = true;
+
+  /* 🔴 В WebView прячем браузерные кнопки, которые в рантайме не работают:
+     «Датчик компаса» (азимут даёт нативный ROTATION_VECTOR), «Авто» и «ДЕМО»
+     (симулятор движения/цели в браузере). Делается ЗДЕСЬ, а не в HTML: флаг
+     LN.nativeNav ставится этим же файлом, который грузится после HTML-скрипта. */
+  ['cmp', 'auto', 'demo'].forEach(function (id) {
+    var b = $(id);
+    if (b) b.style.display = 'none';
+  });
 
   /* ── Форматы ───────────────────────────────────────────────────────────── */
 
@@ -177,12 +228,45 @@
     row.appendChild(refresh);
 
     var s360 = document.createElement('button');
+    s360.id = 'scan360Btn';
     s360.textContent = 'Скан 360°';
     s360.onclick = function () {
+      /* Toggle: во время скана кнопка становится «СТОП 360°» и гасит режим.
+         Стрелку ведёт нативный Scan360 (nav.scanTargetBearing); подсказка
+         темпа приходит динамически в #scanHint (см. onState). */
+      if (s360.classList.contains('on')) {
+        cmd('scan360Stop');
+        s360.classList.remove('on');
+        s360.textContent = 'Скан 360°';
+        setScanHint('');
+        LN.status('СКАН 360° ОСТАНОВЛЕН');
+        return;
+      }
       cmd('scan360Start');
-      LN.status('СКАН 360°: прижмите пеленгатор к груди и медленно повернитесь на 360° за 20–30 с');
+      s360.classList.add('on');
+      s360.textContent = 'СТОП 360°';
+      LN.status('СКАН 360°: повернитесь по стрелке и ЗАМИРАЙТЕ — бин копится по принятым пакетам');
     };
     row.appendChild(s360);
+
+    /* Подсказки режима 360° — отдельной выделенной строкой под панелью 03,
+       чтобы не сливались с «НАВИГАТОР · …» в блоке компаса. */
+    var scanHint = document.createElement('div');
+    scanHint.id = 'scanHint';
+    scanHint.style.cssText = 'width:100%;display:none;font-size:12px;text-align:center;' +
+      'letter-spacing:.04em;margin-top:4px;padding:6px 8px;color:#2de05f;' +
+      'border:1px solid #2a4a2a;background:#0a140a;white-space:pre-line';
+    row.parentNode.insertBefore(scanHint, row.nextSibling);
+
+    /* «ПОИСК БЕЗ КООРДИНАТ» → слепой режим нативного движка (азимут по сигналу/
+       сканам, GPS маяка игнорируется). Браузерный blind-симулятор отключён. */
+    var blindBtn = $('blind');
+    if (blindBtn) {
+      blindBtn.onclick = function () {
+        cmd('blindToggle');
+        LN.status('ПОИСК БЕЗ КООРДИНАТ: включите СКАН 360°, затем идите змейкой по стрелке — подсказки в блоке КОМПАС');
+      };
+    }
 
     /* Строка статуса BLE-линк под кнопками панели 03 «СВЯЗЬ И РЕЖИМЫ» */
     var bleInfo = document.createElement('div');
@@ -338,22 +422,68 @@
 
     var nav = s.nav;
     if (!nav) return;
+    navDiag(nav);
 
     /* Пеленг: нативный движок управляет стрелкой компаса */
     LN.setBearing(nav.bearing != null ? nav.bearing : null);
 
-    if (nav.rssi != null) $('dbm').textContent = Math.round(nav.rssi);
+    /* Все показания компаса — ТОЛЬКО из нативного NavState (единый писатель #dbm).
+       null → «—»: иначе старое значение зависало бы в DOM после потери сигнала. */
+    $('dbm').textContent = nav.rssi != null ? String(Math.round(nav.rssi)) : '—';
     var dist = nav.dist != null ? nav.dist : null;
     var est = nav.rssiEst != null ? nav.rssiEst : null;
     $('dist').textContent = dist != null ? (dist < 15 ? '0' : String(Math.round(dist))) : '—';
     $('est').textContent = est != null ? (est < 15 ? '0' : String(Math.round(est))) : '—';
     setScale(nav.quality, nav.trend);
 
+    /* Слепой поиск («ПОИСК БЕЗ КООРДИНАТ»): подсвечиваем кнопку и показываем
+       фазу.Advice (nav.advice) уже содержит пошаговую инструкцию движка. */
+    var blindBtn = $('blind');
+    if (blindBtn) blindBtn.classList.toggle('on', !!nav.blindMode);
+
+    /* Скан 360°: кнопка подсвечивается зелёным, пока скан идёт (раньше не
+       подсвечивалась вовсе — пользователь не понимал, что режим активен).
+       Подсказки режима — отдельным цветом (#scanHint), чтобы их было видно
+       среди прочих строк блока КОМПАС. */
+    var s360Btn = $('scan360Btn');
+    var scanning = nav.scanPhase === 'RUNNING';
+    if (s360Btn) {
+      s360Btn.classList.toggle('on', scanning);
+      s360Btn.textContent = scanning ? 'СТОП 360°' : 'Скан 360°';
+    }
     var scanTxt = '';
-    if (nav.scanPhase === 'RUNNING') scanTxt = '\nСКАН 360°: ' + Math.round(nav.scanProgress) + '°';
-    else if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
+    if (scanning) {
+      /* «Стоп-и-смотри»: стрелка ведёт на целевой бин (nav.scanTargetBearing).
+         Пошаговая команда: пока курс не совпал со стрелкой — «ПОВЕРНИТЕСЬ на X°»,
+         как совпал — «ЗАМИРАЙТЕ, копим N пакетов». Пользователь не должен
+         угадывать, когда остановиться. */
+      var tgtBrg = nav.scanTargetBearing != null ? Math.round(nav.scanTargetBearing) : null;
+      var course = lastHeadingDeg;
+      var aligned = tgtBrg != null && course != null &&
+        Math.abs(((tgtBrg - course + 540) % 360) - 180) <= SCAN_ALIGN_DEG;
+      var bins = nav.scanFilledBins || 0;
+      if (tgtBrg == null) {
+        setScanHint('СКАН 360° · ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов — ждём азимут компаса…');
+        scanTxt = '\nСКАН 360° ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов';
+      } else if (!aligned) {
+        setScanHint('▶ ПОВЕРНИТЕСЬ НА ' + pad3(tgtBrg) + '° — совместите стрелку с треугольником сверху\n' +
+          'Сбор: ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов · курс ' + (course != null ? pad3(Math.round(course)) + '°' : '—'));
+        scanTxt = '\nСКАН 360° ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов\nПОВЕРНИТЕСЬ НА ' +
+          pad3(tgtBrg) + '° (сейчас ' + (course != null ? pad3(Math.round(course)) + '°' : '—') + ')';
+      } else {
+        setScanHint('⏸ ЗАМИРАЙТЕ — копим уровень в секторе ' + pad3(tgtBrg) + '°\n' +
+          'Сбор: ' + bins + '/' + SCAN_BINS_TOTAL + ' бинов' +
+          (nav.scanPaceHint ? ' · ' + nav.scanPaceHint : ''));
+        scanTxt = '\nЗАМИРАЙТЕ на ' + pad3(tgtBrg) + '° — копим уровень (' +
+          bins + '/' + SCAN_BINS_TOTAL + ' бинов)';
+      }
+    } else {
+      if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
+      setScanHint('');
+    }
     var ag = $('ag');
     if (ag) ag.textContent = 'НАВИГАТОР · ' + nav.mode +
+      (nav.blindMode ? ' · ПОИСК БЕЗ КООРДИНАТ' : '') +
       (nav.sigma != null ? ' · σ=' + Math.round(nav.sigma) + 'м' : '') +
       (nav.rssi != null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') +
       '\n' + (nav.advice || '') + scanTxt;

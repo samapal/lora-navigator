@@ -1,5 +1,6 @@
 package com.example.loranav.core
 
+import android.util.Log
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -51,6 +52,28 @@ class NavigatorEngine {
     /** Трекер лучей сканов: оценка координат пересечением (RayFix). */
     val rayFix = RayFix.Tracker()
 
+    /** Слепой поиск по уровню сигнала (без GPS маяка): азимут + фаза для UI. */
+    private val blindLocator = BlindLocator()
+
+    /**
+     * true — принудительный слепой режим: азимут ведётся по сигналу/сканам,
+     * GPS-координаты маяка игнорируются (кнопка «ПОИСК БЕЗ КООРДИНАТ»).
+     */
+    var blindMode: Boolean = false
+        private set
+
+    /** Фаза слепого поиска для UI/подсказок (null — слепой режим не активен). */
+    var blindPhase: BlindLocator.Phase? = null
+        private set
+
+    /** Оценка дистанции слепым поиском, м (null — не оценивается). */
+    var blindEstDistanceM: Double? = null
+        private set
+
+    /** Пояснение слепого поиска («сделайте скан», «идите змейкой» …). */
+    var blindNote: String = ""
+        private set
+
     private val smoother = RssiSmoother()
     private val gradient = GradientTracker()
 
@@ -72,6 +95,9 @@ class NavigatorEngine {
     private var originLat: Double? = null
     private var originLon: Double? = null
     private var lastSamplePathM = Double.NaN
+
+    /** Момент последнего замеров RSSI (мс) — для темпа вращения в Scan360. */
+    private var lastSampleMs = 0L
 
     fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
         headingDeg = deg
@@ -111,7 +137,24 @@ class NavigatorEngine {
         deltaFailStreak = 0
         wedgeBearing = null
         lastSamplePathM = Double.NaN
+        lastSampleMs = 0L
         rssiHistory.clear()
+        blindPhase = null
+        blindEstDistanceM = null
+        blindNote = ""
+    }
+
+    /**
+     * Включить/выключить слепой режим («ПОИСК БЕЗ КООРДИНАТ»). В klючённом
+     * азимут ведётся по сигналу/сканам даже при наличии GPS-координат маяка.
+     */
+    fun setBlindMode(on: Boolean) {
+        blindMode = on
+        if (!on) {
+            blindPhase = null
+            blindEstDistanceM = null
+            blindNote = ""
+        }
     }
 
     /** Последний завершённый скан добавлен в трекер лучей; пересчитываем оценку. */
@@ -134,14 +177,29 @@ class NavigatorEngine {
     private var raySolution: RayFix.Solution? = null
 
     fun onSample(s: MeshSample, nowMs: Long = System.currentTimeMillis()) {
-        if (s.nodeNum.toLong() != selectedNode) return
-        // Не наш канал геометрии и не прямые замеры — в фильтр не берём
-        if (s.viaMqtt) return
-        if (s.hops > 0) {
-            lastHopCount++
+        if (s.nodeNum.toLong() != selectedNode) {
+            /* Диагностика: пакет пришёл, но не нашего маяка — в скан не идёт.
+               Печатаем редко (каждый 20-й), чтобы не тонуть в логе. */
+            if (++offNodePackets % 20 == 0) {
+                Log.d(TAG, "🔎 scan: пакет node=${s.nodeNum} ≠ выбранный ${selectedNode} — пропуск " +
+                    "(всего таких: $offNodePackets)")
+            }
             return
         }
-        val rssi = s.rssiDb ?: return
+        // Не наш канал геометрии и не прямые замеры — в фильтр не берём
+        if (s.viaMqtt) {
+            Log.d(TAG, "🔎 scan: пакет MQTT — в скан не идёт")
+            return
+        }
+        if (s.hops > 0) {
+            lastHopCount++
+            Log.d(TAG, "🔎 scan: hops=${s.hops} — ретрансляция, в скан не идёт")
+            return
+        }
+        val rssi = s.rssiDb ?: run {
+            Log.d(TAG, "🔎 scan: rx_rssi отсутствует (сентинел/мусор) — в скан не идёт")
+            return
+        }
         // Медиана-3 перед EMA: уровень около насыщения (устройства рядом) шумит
         // на ±10–15 дБ, одиночный всплеск не должен дёргать шкалу и режимы.
         rawWindow.addLast(rssi.toDouble())
@@ -150,10 +208,27 @@ class NavigatorEngine {
         smoothedRssi = smoother.step(median)
         s.snr?.let { lastSnr = it }
 
-        // Пеленг телом-экраном: косим каждый замер; завершённый скан становится лучом
+        // Пеленг телом-экраном: косим каждый замер; завершённый скан становится лучом.
+        // dtSec — время с прошлого замеров (для темпа вращения в подсказках Скан-360°).
+        if (headingDeg == null) {
+            Log.w(TAG, "🔎 scan: нет азимута компаса (headingDeg=null) — сэмпл НЕ попадёт в скан")
+        }
         headingDeg?.let { h ->
             val wasDone = scan.phase == Scan360.Phase.DONE
-            scan.sample(h, rssi.toDouble())
+            val dtSec = if (lastSampleMs > 0L) (nowMs - lastSampleMs) / 1000.0 else 0.0
+            lastSampleMs = nowMs
+            scan.sample(h, rssi.toDouble(), dtSec)
+            /* Диагностика Скан-360°: почему бины не копятся. Пишем каждый сэмпл —
+               их немного (раз в 4 с), лог не заспамим. */
+            if (scan.phase == Scan360.Phase.RUNNING) {
+                Log.d(
+                    TAG,
+                    "🧭 scan360: h=${"%.0f".format(h)}° rssi=$rssi dt=${"%.1f".format(dtSec)}с → " +
+                        "бины ${scan.lastFilledBins}/${Scan360.MIN_FILLED_BINS}, " +
+                        "в секторе ${scan.lastPending}, темп ${"%.0f".format(scan.rotationRateDegPerSec)}°/с, " +
+                        "цель=${scan.nextBinBearingDeg?.let { "%.0f".format(it) } ?: "—"}°",
+                )
+            }
             if (!wasDone && scan.phase == Scan360.Phase.DONE) onScanFinished()
         }
 
@@ -266,8 +341,53 @@ class NavigatorEngine {
         // Пеленг
         val grad = gradient.estimate(calibration.sigmaR)
         bearing = computeBearing(mode, fix, dist, grad, estM)
+        // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
+        // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
+        updateBlind(mode, fix, grad, estM)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad, deltaDb, deltaFailStreak)
+    }
+
+    /**
+     * Пересчитать слепую фазу/азимут/пояснение. Вызывается каждый recompute.
+     * В klючённом blindMode GPS-фикс маяка намеренно игнорируется.
+     */
+    private fun updateBlind(
+        mode: NavMode,
+        fix: BeaconTracker.BeaconFix?,
+        grad: GradientTracker.Gradient?,
+        estM: Double?,
+    ) {
+        val blindActive = blindMode || (fix == null || fix.sigmaM > 400.0)
+        if (!blindActive) {
+            blindPhase = null
+            blindEstDistanceM = null
+            blindNote = ""
+            return
+        }
+        val o = own
+        val scanR = scan.result
+        val rec = blindLocator.recommend(
+            scanBearing = scanR?.bearingDeg,
+            scanConfidence = scanR?.confidence ?: 0.0,
+            gradientBearing = grad?.bearingDeg,
+            gradientReliable = grad?.reliable == true && !headingFusionUnreliable,
+            smoothedRssi = smoothedRssi,
+            rssiEstM = estM,
+            headingDeg = headingDeg,
+        )
+        blindPhase = rec.phase
+        blindEstDistanceM = rec.estDistanceM
+        blindNote = rec.note
+        // Приоритет слепых направлений: оценка пересечения лучей (координатная)
+        // > пик скана > градиент. FOUND (цель рядом) — стрелку не ведём.
+        /* Идёт Скан-360°: стрелку держит computeBearing (целевой бин) —
+           слепой поиск её сейчас не подменяет, иначе пользователь получал бы
+           две конкурирующие команды одновременно. */
+        if (mode != NavMode.FOUND && o != null && scan.phase != Scan360.Phase.RUNNING) {
+            val fixBrg = blindLocator.bearingToFix(o.lat, o.lon, raySolution)
+            bearing = fixBrg ?: rec.bearingDeg
+        }
     }
 
     private fun computeBearing(
@@ -277,6 +397,13 @@ class NavigatorEngine {
         grad: GradientTracker.Gradient?,
         estM: Double?,
     ): Double? {
+        /* «Стоп-и-смотри» Скан-360°: пока скан идёт, стрелка ведёт НЕ на маяк,
+           а на центр ближайшего незаполненного бина — пользователь поворачивается
+           вместе с телефоном/пеленгатором и замирает, когда стрелка встанет.
+           Авто-отключение режима — при полном покрытии (Scan360.finish). */
+        if (scan.phase == Scan360.Phase.RUNNING) {
+            return scan.nextBinBearingDeg
+        }
         val o = own ?: return null
         when {
             mode == NavMode.FOUND -> return null
@@ -339,6 +466,11 @@ class NavigatorEngine {
             }
             return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$ownNote"
         }
+        // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
+        // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
+        if (blindActive() && mode != NavMode.FOUND) {
+            return blindAdviceText(ownNote)
+        }
         when (mode) {
             NavMode.GO_TO -> {
                 if (fails >= 2) return "GPS маяка противоречит сигналу (Δ=" +
@@ -362,6 +494,41 @@ class NavigatorEngine {
                 return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей."
             }
         }
+    }
+
+    /** Активен ли слепой поиск (кнопка или отсутствие GPS-фикса маяка). */
+    private fun blindActive(): Boolean =
+        blindMode || (beacon.currentFix()?.sigmaM ?: Double.POSITIVE_INFINITY) > 400.0
+
+    /**
+     * Пошаговая инструкция слепого поиска: одна конкретная команда на текущий
+     * момент (скан → змейка → ближняя зона), с прогрессом скана и темпом.
+     */
+    private fun blindAdviceText(ownNote: String): String {
+        val base = when (blindPhase) {
+            BlindLocator.Phase.NEEDS_SCAN ->
+                "ПОИСК ПО СИГНАЛУ: направление ещё не определено. " +
+                    "Нажмите СКАН 360° и поворачивайтесь по секторам, ЗАМИРАЙТЕ на 30–40 с " +
+                    "в каждом — коpite уровни стоя. Телефон горизонтально в вытянутой руке."
+            BlindLocator.Phase.FOLLOW_BEARING ->
+                "ПОИСК ПО СИГНАЛУ: " + blindNote +
+                    " Идите змейкой ±2 м по стрелке, сравнивая уровень после каждого шага. " +
+                    "Сигнал растёт — продолжайте; упал — вернитесь и ищите сбоку."
+            BlindLocator.Phase.GO_TO_FIX ->
+                "ПОИСК ПО СИГНАЛУ: оценка цели по пересечению лучей. " +
+                    "Идите к метке на карте;接近目标 — переключитесь на скан/змейку."
+            BlindLocator.Phase.CLOSE ->
+                "ЦЕЛЬ РЯДОМ — сигнал насыщает приёмник. Осматривайтесь визуально, " +
+                    "поворачивайтесь на месте и смотрите максимум уровня."
+            null -> "ПОИСК ПО СИГНАЛУ: выберите маяк и дождитесь пакетов."
+        }
+        val scanHint = when (scan.phase) {
+            Scan360.Phase.RUNNING ->
+                " [СКАН 360°: бины ${scan.filledBins()}/${Scan360.MIN_FILLED_BINS}, " +
+                    "пройдено ${scan.progressDeg.toInt()}° — ${scan.paceHint()}"
+            else -> ""
+        }
+        return base + scanHint + ownNote
     }
 
     fun state(): NavState {
@@ -410,10 +577,21 @@ class NavigatorEngine {
             rayFixLon = raySolution?.lon,
             rayFixSigmaM = raySolution?.sigmaMajorM,
             advice = adviceText,
+            blindPhase = blindPhase?.name,
+            blindMode = blindMode,
+            blindEstDistanceM = blindEstDistanceM,
+            scanPaceHint = if (scan.phase == Scan360.Phase.RUNNING) scan.paceHint() else null,
+            /* «Стоп-и-смотри»: целевой азимут ближайшего пустого бина — WebView
+               ведёт на него стрелку компаса вместо пеленга на маяк. */
+            scanTargetBearingDeg = scan.nextBinBearingDeg,
         )
     }
 
     companion object {
+        private const val TAG = "NavigatorEngine"
+
+        /** Пакеты не выбранного узла — для редкой диагностики. */
+        private var offNodePackets = 0
         /** Радиус, внутри которого градиент на всенаправленных ещё что-то знает. */
         const val GRADIENT_CONE_M = 250.0
 
