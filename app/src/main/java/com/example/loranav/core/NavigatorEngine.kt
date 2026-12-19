@@ -444,6 +444,8 @@ class NavigatorEngine {
         blindEstDistanceM = null
         blindNote = ""
         scanAbortReason = null
+        // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
+        encryptedFromTarget = 0
         // Смена маяка = другая картина круга: пассивное окно чистое.
         if (!blindMode) scan.stopCollecting()
     }
@@ -510,6 +512,15 @@ class NavigatorEngine {
            позиции — сразу после фильтров selectedNode/viaMqtt; RSSI для
            градиента/скана по-прежнему не используется при hops>0/нет rssi. */
         s.position?.let { acceptBeaconPosition(it, nowMs) }
+
+        /* G8: маяк слышен, но пакеты без decoded (другой канал/PSK) — координаты
+           не расшифровать. Считаем для advice; редкий лог на каждый 10-й пакет. */
+        if (s.portNum == 0 && s.position == null) {
+            encryptedFromTarget++
+            if (encryptedFromTarget % 10 == 0) {
+                Log.w(TAG, "go_to: пакеты маяка без decoded (канал/PSK?) — всего $encryptedFromTarget")
+            }
+        }
 
         if (s.hops > 0) {
             lastHopCount++
@@ -894,7 +905,7 @@ class NavigatorEngine {
         // Единый писатель стрелки: гистерезис источника + сглаживание.
         publishBearing(blindRaw ?: rawBearing, nowMs)
 
-        adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad, deltaDb, deltaFailStreak)
+        adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
     }
 
     // ── T5: единый писатель стрелки ─────────────────────────────────────────
@@ -1144,8 +1155,6 @@ class NavigatorEngine {
         estM: Double?,
         sm: Double?,
         grad: GradientTracker.Gradient?,
-        delta: Double?,
-        fails: Int,
     ): String {
         if (selectedNode == null) return "Выберите узел-маяк (панель 02)"
         /* G2: проверку sm == null ПЕРЕНЕСЛИ ниже GO_TO — «ОЖИДАНИЕ ПАКЕТОВ…»
@@ -1189,6 +1198,34 @@ class NavigatorEngine {
             else -> ""
         }
         if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$ownNote"
+        /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
+           GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
+           по RSSI и слепых советов. */
+        if (mode == NavMode.GO_TO) {
+            // Явная причина блокировки GO_TO (G4): Δ-серия + протухшая позиция.
+            goToBlockedReason()?.let { reason ->
+                return "GO_TO ЗАБЛОКИРОВАН: $reason — ориентируйтесь по градиенту; $abortNote"
+            }
+            // G8: маяк на другом канале/PSK — координаты не расшифровать.
+            if (encryptedFromTarget > 0 && fix == null) {
+                return "Маяк на другом канале/PSK: координаты не расшифровать " +
+                    "($encryptedFromTarget пакетов без decoded). $abortNote"
+            }
+            val sig = fix?.sigmaM?.let { " ±%.0f м".format(it) } ?: ""
+            val distNote = dist?.let { " Дистанция ~%.0f м.".format(it) } ?: ""
+            val ageNote = fix?.ageS?.let { " Позиция ${"%.0f".format(it)} с назад (LOCAL)." } ?: ""
+            /* G6: собственная позиция грубая — стрелка всё равно ведёт
+               (bearing по ownCoarse), но честно предупреждаем о точности. */
+            val coarseNote = ownCoarse?.takeIf { own == null }
+                ?.let { " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — точность ±${"%.0f".format(it.accuracyM)} м]" } ?: ""
+            /* G8: σ > GO_TO_SIGMA_M — маскировка приватности или мало спутников:
+               GO_TO выключен, явная причина. */
+            val sigmaNote = fix?.takeIf { it.sigmaM > GO_TO_SIGMA_M }?.let {
+                " [GO_TO выключен: σ≈${"%.0f".format(it.sigmaM)} м > ${"%.0f".format(GO_TO_SIGMA_M)} м — маскировка приватности/мало спутников]"
+            } ?: ""
+            return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig).$distNote$ageNote RSSI — валидатор." +
+                "$coarseNote$sigmaNote$abortNote"
+        }
         if (mode == NavMode.CLOSE) {
             val sb = when (scan.phase) {
                 // Честная инструкция добора: RSSI идёт только с пакетом
@@ -1210,16 +1247,6 @@ class NavigatorEngine {
            Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
         if (sm == null) return "ОЖИДАНИЕ ПАКЕТОВ ОТ МАЯКА…"
         when (mode) {
-            NavMode.GO_TO -> {
-                if (fails >= 2) return "GPS маяка противоречит сигналу (Δ=" +
-                    (delta?.let { "%.0f".format(it) } ?: "—") + " дБ) — перехожу на градиент"
-                val sig = fix?.sigmaM?.let { " ±%.0f м".format(it) } ?: ""
-                /* G6: собственная позиция грубая — стрелка всё равно ведёт
-                   (bearing по ownCoarse), но честно предупреждаем о точности. */
-                val coarseNote = ownCoarse?.takeIf { own == null }
-                    ?.let { " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — точность ±${"%.0f".format(it.accuracyM)} м]" } ?: ""
-                return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig). RSSI — валидатор.$coarseNote$abortNote"
-            }
             NavMode.GRADIENT -> {
                 // Физика: критерий |∇|·база ≥ 2σ требует пройти ≈ 0.92·d при σ=6 дБ
                 val needM = (estM ?: dist)?.let { d -> "%.0f".format(0.92 * d) }

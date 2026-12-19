@@ -537,6 +537,20 @@
         (nav.rssi != null ? ' · сглаж ' + Math.round(nav.rssi) + ' дБм' : '');
     }
 
+    /* G8: строка диагностики GPS маяка — σ, возраст, sats, источник, пинг.
+       Ответ на «почему GO_TO не включается» без logcat. */
+    var gpsTxt = '';
+    if (nav.posAge != null) {
+      gpsTxt = '\nGPS маяка: σ±' + Math.round(nav.sigma != null ? nav.sigma : 0) + ' м' +
+        ' · возраст ' + Math.round(nav.posAge) + ' с' +
+        (nav.posSats != null ? ' · sats ' + nav.posSats : '') +
+        (nav.posSource ? ' · source ' + nav.posSource : '') +
+        (nav.posRxMs ? ' · пинг ' + Math.max(0, Math.round((Date.now() - nav.posRxMs) / 1000)) + ' с назад' : '');
+    }
+    if (nav.goToBlocked) gpsTxt += '\n⚠ GO_TO: ' + nav.goToBlocked;
+    if (nav.beaconReject && nav.posAge == null) gpsTxt += '\n⚠ позиция маяка: ' + nav.beaconReject;
+    if (nav.ownCoarseUsed) gpsTxt += '\n⚠ своя позиция грубая — точность ограничена';
+
     var ag = $('ag');
     if (ag) ag.textContent = 'НАВИГАТОР · ' + nav.mode +
       (nav.blindMode ? ' · ПОИСК БЕЗ КООРДИНАТ' : '') +
@@ -546,6 +560,7 @@
       (nav.rssi != null && nav.rawS == null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') + sigTxt +
       (counters.length ? '\n' + counters.join(' · ') : '') +
       (nav.compassNote ? '\n⚠ ' + nav.compassNote : '') +
+      gpsTxt +
       relTxt +
       '\n' + (nav.advice || '') + scanTxt;
 

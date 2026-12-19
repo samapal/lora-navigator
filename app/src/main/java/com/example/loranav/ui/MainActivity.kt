@@ -419,6 +419,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("scanEtaMs", nav.scanEtaMs)
         put("scanMoving", nav.scanMoving)
         nav.scanAlignErrDeg?.let { put("scanAlignErr", it) }
+        // ── G8: диагностика GO_TO — строка «GPS маяка: σ±N м · возраст N с · …» ──
+        nav.positionSats?.let { put("posSats", it) }
+        nav.positionSource?.let { put("posSource", it) }
+        nav.beaconAgeS?.let { put("posAge", it) }
+        nav.lastPositionRxMs.let { if (it > 0) put("posRxMs", it) }
+        nav.goToBlockedReason?.let { put("goToBlocked", it) }
+        nav.beaconRejectReason?.let { put("beaconReject", it) }
+        if (nav.ownCoarseUsed) put("ownCoarseUsed", true)
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {
