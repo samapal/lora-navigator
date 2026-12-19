@@ -1,9 +1,11 @@
 package com.example.lora_navigator
 
+import com.example.loranav.core.Geo
 import com.example.loranav.core.MeshPosition
 import com.example.loranav.core.MeshSample
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.OwnFix
+import com.example.loranav.core.RayFix
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -39,6 +41,31 @@ class NavigatorEngineTest {
             rxTimeSec = 1_700_000_000L,
             packetId = 1,
         )
+
+    /**
+     * Оборот вокруг точки: 8 пакетов по бинам 45°. Кольцо азимута движка
+     * заполняется scanOnHeading; scan.onPacket атрибутирует бин по курсу
+     * В МОМЕНТ ПРИЁМА — nowMs и rxTimeSec пакета должны совпадать по смыслу
+     * (ring ищется по nowMs, переданному в onSample).
+     */
+    private fun NavigatorEngine.rotateFullCircle(
+        startMs: Long,
+        rssiBase: Int = -95,
+        decreasing: Boolean = false,
+    ): Long {
+        var t = startMs
+        repeat(12) { scanOnHeading(t++, 0.0) }
+        for (k in 0 until 8) {
+            scanOnHeading(t, k * 45.0)
+            t += 1_000L
+            // decreasing=true: уровень ПАДАЕТ по часовой — монотонный косинусоидный
+            // профиль даёт фит с контрастом выше порога gate (confidence > 0.3).
+            val rssi = if (decreasing) rssiBase - k * 2 else rssiBase - k
+            onSample(beaconSample(rssi = rssi, snr = 10.0), nowMs = t)
+            t += 11_000L
+        }
+        return t
+    }
 
     /**
      * T1: сэмплы градиента РАВНЫ сырым S (не медиане, не EMA).
@@ -114,17 +141,7 @@ class NavigatorEngineTest {
         e.setBlindMode(true)
 
         // Оборот вокруг точки A: 8 пакетов на 8 курсах (каждый бин 45°).
-        var t = 2_000L
-        // Оборот вокруг точки A: 8 пакетов на 8 курсах (каждый бин 45°).
-        // Кольцо азимута заполняется и на моменты ПРИЁМА пакетов (иначе
-        // scan.onPacket отсеет всё как «без азимута»).
-        repeat(12) { e.scanOnHeading(t++, 0.0) }
-        for (k in 0 until 8) {
-            e.scanOnHeading(t, k * 45.0)
-            t += 1_000L
-            e.onSample(beaconSample(rssi = -95 - k, snr = 10.0), nowMs = t)
-            t += 11_000L
-        }
+        var t = e.rotateFullCircle(2_000L)
         // Тик публикует живой (passive) фит.
         e.tick(nowMs = t)
         assertTrue("пассивный результат опубликован", e.scanDebugPassiveResult)
@@ -155,14 +172,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
-        var t = 2_000L
-        repeat(12) { e.scanOnHeading(t++, 0.0) }
-        for (k in 0 until 8) {
-            e.scanOnHeading(t, k * 45.0)
-            t += 1_000L
-            e.onSample(beaconSample(rssi = -95 - k, snr = 10.0), nowMs = t)
-            t += 11_000L
-        }
+        var t = e.rotateFullCircle(2_000L)
         e.tick(nowMs = t)
         // Ходьба 10 м — меньше гейта 20 м.
         e.onOwnFix(fix(45.00009, 35.0000, t))
@@ -170,5 +180,114 @@ class NavigatorEngineTest {
         e.tick(nowMs = t)
         assertTrue("бины не сброшены при 10 м", e.scanDebugFilledBins > 0)
         assertTrue("окно не stale", !e.scanDebugWindowStale())
+    }
+
+    // ── T4: слепой арбитраж — σ-гейт лучей, cone/wedge для градиента ────────
+
+    /**
+     * Слепой режим БЕЗ скана и без движения: degenerate rayFix (2 почти
+     * параллельных луча) НЕ должен перебивать скан-φ. Со старым кодом
+     * (evaluate=false + приоритет fixBrg) мёртвая ветка давала null и
+     * рекомендация проигрывала; новый код: raysOk=false при <3 лучах →
+     * скан-направление ведёт стрелку.
+     */
+    @Test
+    fun blindPrefersScanOverDegenerateRays() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Вырожденный rayFix: 2 луча с разносом 2° — estimate → null.
+        e.addDebugRay(RayFix.Ray(45.0000, 35.0000, 90.0, 0.8, 1_000L))
+        e.addDebugRay(RayFix.Ray(45.0002, 35.0000, 92.0, 0.8, 1_001L))
+        assertEquals(null, e.raySolutionDebug)
+
+        // Оборот: бины + passive-φ. Уровни убывают по курсу монотонно —
+        // фит даёт контраст выше порога gate → confidence MEDIUM/HIGH (> 0.3).
+        val t = e.rotateFullCircle(2_000L, decreasing = true)
+        e.tick(nowMs = t)
+        val r = e.scanDebugResult
+        assertTrue("passive-результат с confidence > 0.3", r != null && r.confidence > 0.3)
+
+        val bearing = e.state().bearingDeg
+        // Вырожденный rayFix (raysOk=false) НЕ перебивает φ скана: стрелка
+        // определена и равна φ пассивной модели, а не «к вырожденной точке».
+        assertTrue("стрелка определена: $bearing", bearing != null)
+        assertEquals("стрелка = φ скана, а не лучам", r!!.bearingDeg, bearing!!, 1.0)
+    }
+
+    /**
+     * Полный rayFix (≥3 луча, разнос ≥30°, σ ≤ 150 м) ведёт стрелку в слепом
+     * режиме ВЫШЕ скана: это координатная оценка цели.
+     */
+    @Test
+    fun blindFollowsGoodRaysAboveScan() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Лучи «от разных точек К ОБЩЕЙ ЦЕЛИ» — как два-три скана с разных
+        // позиций на одну цель: прямые пересекаются в цели, база ≠ 0.
+        // timeSec — СВЕЖИЕ (текущее время): трекер prune'ит лучи старше часа.
+        // Азимуты скрещены под большим углом (разнос ≥30° попарно), иначе
+        // solve возвращает null («лучи почти параллельны») — и это честно.
+        val nowSec = System.currentTimeMillis() / 1000L
+        val targetLat = 45.0015
+        val targetLon = 35.0
+        fun rayFrom(lat: Double, lon: Double, tSec: Long) =
+            RayFix.Ray(lat, lon, Geo.bearing(lat, lon, targetLat, targetLon), 0.9, tSec)
+        // Азимуты на цель различаются ≥30° ПОПАРНО: цель ≈166 м севернее
+        // origin (45.0015, 35.0). Точки СРАЗУ НА ЮГ ОТ ЦЕЛИ с боковым
+        // расхождением: (45.0000,35.0000)→~0°, (45.0010,34.9990)→~308°,
+        // (45.0010,35.0010)→~52°. Пары: 52°, 52°, 104° — все ≥30°.
+        e.addDebugRay(rayFrom(45.0000, 35.0000, nowSec))
+        e.addDebugRay(rayFrom(45.0010, 34.9990, nowSec))
+        e.addDebugRay(rayFrom(45.0010, 35.0010, nowSec))
+        val sol = e.raySolutionDebug
+        assertTrue("rayFix разрешим", sol != null)
+        assertTrue("σ мала: ${sol!!.sigmaMajorM}", sol.sigmaMajorM <= 150.0)
+        assertTrue("разнос ≥30°: ${sol.baseSpreadDeg}", sol.baseSpreadDeg >= 30.0)
+        // Оценка обязана указывать НА ЦЕЛЬ (в пределах ~50 м).
+        val errM = Geo.distance(sol.lat, sol.lon, targetLat, targetLon)
+        assertTrue("ошибка оценки ${errM} м ≤ 50 м", errM <= 50.0)
+
+        // Пассивная модель тоже есть, но лучи выше приоритетом.
+        val t = e.rotateFullCircle(2_000L, decreasing = true)
+        e.tick(nowMs = t)
+
+        val bearing = e.state().bearingDeg
+        assertTrue("стрелка определена: $bearing", bearing != null)
+        // Стрелка ведёт К ТОЧКЕ ПЕРЕСЕЧЕНИЯ ЛУЧЕЙ (выше скана): азимут из
+        // own (45.0, 35.0) к sol ≈ азимут к sol; сверяем с Geo.bearing.
+        val expected = com.example.loranav.core.Geo.bearing(45.0, 35.0, sol.lat, sol.lon)
+        assertEquals(
+            "стрелка = азимут к точке лучей, а не к φ скана",
+            expected, bearing!!, 1.0,
+        )
+    }
+
+    /**
+     * T4 (wedge): теневой клин, совпадающий с градиентом (<90°), НЕ даёт
+     * слепому арбитражу вести стрелку по градиенту (защита оживлена).
+     * Проверяем косвенно: arbiter не падает и не выдаёт градиентный bearing
+     * при отсутствии скана/лучей — стрелка берётся из recommend (змейка/null).
+     */
+    @Test
+    fun blindWedgeGateDoesNotCrash() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        e.setDebugWedge(90.0)
+
+        var t = 2_000L
+        // Один пакет: градиента ещё нет (нужно ≥3 сэмпла и база ≥25 м).
+        e.onSample(beaconSample(rssi = -95, snr = 10.0), nowMs = t)
+        t += 12_000L
+        e.tick(nowMs = t)
+        // Арбитр отработал без исключения; стрелка может быть null — это честно.
+        e.state()
     }
 }

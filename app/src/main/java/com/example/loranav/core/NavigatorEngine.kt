@@ -269,6 +269,28 @@ class NavigatorEngine {
     val scanDebugAnchorSet: Boolean
         get() = scan.collectAnchorLat.isFinite() && scan.collectAnchorLon.isFinite()
 
+    /** Полный результат скана/окна (gate, confidence, passive) — тесты T4. */
+    val scanDebugResult: Scan360.Result? get() = scan.result
+
+    // ── Диагностика слепого арбитража (тесты T4) ───────────────────────────
+
+    /** Оценка пересечения лучей (null — вырождена) — тесты приоритетов. */
+    val raySolutionDebug: RayFix.Solution? get() = raySolution
+
+    /** Число лучей в трекере — тесты σ-гейта. */
+    val rayCountDebug: Int get() = rayFix.size()
+
+    /** Добавить луч напрямую (тесты: вырожденный/полный rayFix). */
+    fun addDebugRay(ray: RayFix.Ray) {
+        rayFix.add(ray)
+        val oLat = originLat ?: return
+        val oLon = originLon ?: return
+        raySolution = rayFix.estimate(oLat, oLon)
+    }
+
+    /** Установить теневой клин (тест wedge-защиты). */
+    fun setDebugWedge(bearingDeg: Double) { wedgeBearing = bearingDeg }
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -781,15 +803,32 @@ class NavigatorEngine {
            слепой поиск её сейчас не подменяет, иначе пользователь получал бы
            две конкурирующие команды одновременно. */
         if (mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING) {
-            /* evaluate=true — стрелку ведёт только живая модель круга
-               (scan.result; rec.bearingDeg внутри recommend берёт именно её).
-               raySolution намеренно ниже: старый пересчёт лучей при базе <20°
-               вырожденный, и раньше он ПЕРЕБИВАЛ φ скана — стрелка прыгала
-               после DONE. Теперь: скан-направление > лучи > градиент. */
-            val fixBrg = o?.let {
-                blindLocator.bearingToFix(it.lat, it.lon, raySolution, evaluate = false)
-            }
-            bearing = fixBrg ?: rec.bearingDeg
+            /* Слепой арбитраж (T4). Приоритеты и их обоснование:
+               1. ЛУЧИ (RayFix) ведут стрелку ТОЛЬКО при ≥3 лучах, разносе базы
+                  ≥30° и σ ≤ 150 м: вырожденный rayFix (2 почти параллельных
+                  луча, тонкая база) раньше ПЕРЕБИВАЛ φ скана — стрелка прыгала
+                  на десятки градусов после DONE. С σ-гейтом лучи — это уже
+                  координатная оценка, и она надёжнее углового φ.
+               2. СКАН/пассивная модель (confidence > 0.3) — следующий
+                  приоритет; stale passive-результат отсеивается (windowStale, T3).
+               3. ГРАДИЕНТ — с cone/wedge-защитами (как в computeBearing):
+                  только внутри GRADIENT_CONE_M и не против теневого клина.
+                  Раньше в слепом режиме градиент шёл без cone/wedge — мёртвая
+                  защита: клин «цель позади движения» игнорировался. */
+            val raysOk = raySolution != null && rayFix.size() >= 3 &&
+                raySolution!!.sigmaMajorM <= 150.0 && raySolution!!.baseSpreadDeg >= 30.0
+            val fixBrg = if (raysOk) {
+                o?.let { blindLocator.bearingToFix(it.lat, it.lon, raySolution, true) }
+            } else null
+            val scanBrg = scanR?.takeIf {
+                it.confidence > 0.3 &&
+                    !(it.passive && o != null && scan.windowStale(o.lat, o.lon))
+            }?.bearingDeg
+            val gradOk = grad != null && grad.reliable && !headingFusionUnreliable && !compassUntrusted &&
+                (estM ?: Double.MAX_VALUE) <= GRADIENT_CONE_M &&
+                !(wedgeBearing != null && Geo.angularDistance(grad.bearingDeg, wedgeBearing!!) < 90.0)
+            val gradBrg = if (gradOk) grad.bearingDeg else null
+            bearing = fixBrg ?: scanBrg ?: gradBrg ?: rec.bearingDeg
         }
     }
 
