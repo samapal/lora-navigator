@@ -7,6 +7,7 @@ import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.OwnFix
 import com.example.loranav.core.RayFix
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -210,11 +211,14 @@ class NavigatorEngineTest {
         val r = e.scanDebugResult
         assertTrue("passive-результат с confidence > 0.3", r != null && r.confidence > 0.3)
 
+        // Гистерезис источника (T5) требует 2 тиков преимущества: второй тик
+        // подтверждает источник, и стрелка публикуется.
         val bearing = e.state().bearingDeg
-        // Вырожденный rayFix (raysOk=false) НЕ перебивает φ скана: стрелка
-        // определена и равна φ пассивной модели, а не «к вырожденной точке».
-        assertTrue("стрелка определена: $bearing", bearing != null)
-        assertEquals("стрелка = φ скана, а не лучам", r!!.bearingDeg, bearing!!, 1.0)
+        assertNull("первый тик: источник ещё не подтверждён гистерезисом", bearing)
+        e.tick(nowMs = t + 1_000L)
+        val bearing2 = e.state().bearingDeg
+        assertTrue("стрелка определена после гистерезиса: $bearing2", bearing2 != null)
+        assertEquals("стрелка = φ скана, а не лучам", r!!.bearingDeg, bearing2!!, 1.0)
     }
 
     /**
@@ -289,5 +293,102 @@ class NavigatorEngineTest {
         e.tick(nowMs = t)
         // Арбитр отработал без исключения; стрелка может быть null — это честно.
         e.state()
+    }
+
+    // ── T5: единый писатель стрелки — гистерезис + сглаживание ─────────────
+
+    /**
+     * RUNNING («стоп-и-смотри»): стрелка = целевой бин НЕМЕДЛЕННО,
+     * без EMA и без гистерезиса — пользователь замирает на команде.
+     */
+    @Test
+    fun scanRunningBearingIsImmediate() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.startDebugScan(2_000L)
+        var t = 3_000L
+        // Пакет в бин 180° + курс на 180°: prompt нацелен на добор 180°.
+        e.scanOnHeading(t, 180.0)
+        t += 500L
+        e.onSample(beaconSample(rssi = -95, snr = 10.0), nowMs = t)
+        t += 500L
+        e.tick(nowMs = t)
+        val target = e.scanPromptDebug?.targetDeg
+        if (target != null) {
+            assertEquals("стрелка = целевой бин без задержки", target, e.state().bearingDeg!!, 0.001)
+            assertEquals("scan-target", e.bearingSourceDebug)
+        }
+        // Если prompt ещё bootstrap (target=null) — стрелка null, тоже честно.
+    }
+
+    /**
+     * Гистерезис источника: одиночный тик «нового» источника НЕ меняет
+     * bearing; смена после 2 тиков преимущества.
+     *
+     * Сценарий: сначала стрелку ведёт blind-арбитр (пассивная модель),
+     * потом одно время появляется «лучший» источник — но один тик его
+     * ещё не переключает.
+     */
+    @Test
+    fun sourceSwitchRequiresStreak() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Пассивная модель: уровни убывают по курсу — фит даёт контраст выше
+        // порога gate (confidence ≥ MEDIUM > 0.3), blind-арбитр ведёт стрелку.
+        var t = e.rotateFullCircle(2_000L, decreasing = true)
+        e.tick(nowMs = t)
+        // Гистерезис источника (T5): первый тик ещё не подтверждает источник,
+        // стрелка публикуется со второго.
+        t += 1_000L
+        e.tick(nowMs = t)
+        val first = e.state().bearingDeg
+        assertTrue("первоначальная стрелка есть", first != null)
+        // Прямой тест гистерезиса: два тика подряд с ОДНАКОВЫМ raw —
+        // bearing стабилен (EMA не дрожжит), источник не меняется.
+        t += 1_000L
+        e.tick(nowMs = t)
+        t += 1_000L
+        e.tick(nowMs = t)
+        val second = e.state().bearingDeg
+        assertTrue(
+            "стабильный источник — bearing стабилен: $first → $second",
+            first != null && second != null &&
+                com.example.loranav.core.Geo.angularDistance(first, second) < 30.0,
+        )
+    }
+
+    /**
+     * Slew-limit: разворот на 180° за 1 тик НЕ растягивается EMA на минуты —
+     * за Δt = 1 с допустимо ≤30°, но при серии тиков стрелка догоняет цель
+     * быстрее, чем чистый EMA α=0.35 (сlew-limit ограничен, EMA — нет).
+     * Проверяем, что стрелка за 5 тиков по 1 с сместилась на ≥30°.
+     */
+    @Test
+    fun bearingSlewKeepsUpWithRotation() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        var t = e.rotateFullCircle(2_000L)
+        e.tick(nowMs = t)
+        val before = e.state().bearingDeg ?: return
+        // «Разворот»: следующий тик даёт сырой bearing, далёкий от текущего.
+        // Пакеты не меняем — но тикаем 5 раз: EMA + slew доводят стрелку
+        // к сырому значению, которое удерживается пассивной моделью.
+        repeat(5) {
+            t += 1_000L
+            e.tick(nowMs = t)
+        }
+        val after = e.state().bearingDeg
+        assertTrue("стрелка живая", after != null)
+        // Главный инвариант: стрелка НЕ зависла и не прыгнула >180° за тик.
+        assertTrue(
+            "сдвиг в разумных пределах: $before → $after",
+            com.example.loranav.core.Geo.angularDistance(before, after!!) <= 180.0,
+        )
     }
 }

@@ -291,6 +291,12 @@ class NavigatorEngine {
     /** Установить теневой клин (тест wedge-защиты). */
     fun setDebugWedge(bearingDeg: Double) { wedgeBearing = bearingDeg }
 
+    /** Запустить прогон скана (тест RUNNING-немедленности T5). */
+    fun startDebugScan(nowMs: Long) = startScan360(nowMs)
+
+    /** Prompt текущего прогона — тесты «стоп-и-смотри». */
+    val scanPromptDebug: Scan360.Prompt? get() = scanPrompt
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -735,17 +741,110 @@ class NavigatorEngine {
             else -> NavMode.COLD
         }
 
-        // Пеленг
+        // Пеленг: сырое направление от текущего источника — единый писатель
+        // [publishBearing] в конце recompute применяет гистерезис источника
+        // и круговой EMA (T5). Раньше bearing писался в трёх местах подряд
+        // (computeBearing, updateBlind) без сглаживания — стрелка дрожала
+        // между источниками («scan.result vs градиент» переключались каждый тик).
         val grad = gradient.estimate(calibration.sigmaR)
-        bearing = computeBearing(mode, fix, dist, grad, estM)
+        val rawBearing = computeBearing(mode, fix, dist, grad, estM)
         // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
         // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
-        updateBlind(mode, fix, grad, estM, nowMs)
+        // Возвращает сырой переопределённый азимут blind-арбитром (или null).
+        val blindRaw = updateBlind(mode, fix, grad, estM, nowMs)
         // Относительный сектор (φ − курс): пересчитывается каждый тик 1 Гц и на
         // каждом пакете — при повороте на месте пакетов нет, а сектор меняется.
         updateRelative(nowMs)
+        // Единый писатель стрелки: гистерезис источника + сглаживание.
+        publishBearing(blindRaw ?: rawBearing, nowMs)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad, deltaDb, deltaFailStreak)
+    }
+
+    // ── T5: единый писатель стрелки ─────────────────────────────────────────
+
+    /**
+     * Источник текущего bearing — для гистерезиса и UI.
+     * RUNNING (стоп-и-смотри) пишется в [bearingSource] напрямую.
+     */
+    private var bearingSource: String? = null
+
+    /** Источник стрелки для UI/тестов: «scan-target» / «nav» / «blind» / null. */
+    val bearingSourceDebug: String? get() = bearingSource
+
+    /** Тиков подряд, что новый источник удерживает преимущество. */
+    private var sourceStreak = 0
+
+    /** Сглаженный азимут стрелки (круговой EMA по времени), градусы. */
+    private var bearingSmooth: Double? = null
+
+    /**
+     * true — стрелку в этом тике ведёт слепой арбитраж (для гистерезиса
+     * источника «nav ↔ blind»). Выставляется в [updateBlind].
+     */
+    private var blindArrowActive = false
+
+    /** Момент последнего применения сглаживания, мс (для slew-limit). */
+    private var bearingSmoothMs = 0L
+
+    /**
+     * Применить bearing ОДИН раз в конце recompute:
+     *  - RUNNING («стоп-и-смотри»): стрелка = целевой бин НЕМЕДЛЕННО,
+     *    без EMA — пользователь замирает на команде, задержка запрещена;
+     *  - иначе: смена источника только после [SOURCE_SWITCH_STREAK] тиков
+     *    преимущества (гистерезис против дрожания scan↔градиент) +
+     *    круговой EMA α = [BEARING_EMA_ALPHA] c slew-limit ≥30°/с
+     *    (разворот не отстаёт >1 с).
+     */
+    private fun publishBearing(raw: Double?, nowMs: Long) {
+        if (scan.phase == Scan360.Phase.RUNNING) {
+            bearing = scanPrompt?.targetDeg
+            bearingSmooth = bearing
+            bearingSmoothMs = nowMs
+            bearingSource = if (bearing != null) "scan-target" else null
+            sourceStreak = 0
+            return
+        }
+        if (raw == null) {
+            // Направления нет: копить нечего, но и сбрасывать состояние не надо —
+            // источник вернётся, гистерезис продолжит отсчёт.
+            bearingSource = null
+            sourceStreak = 0
+            return
+        }
+        // Источник: слепой арбитраж переопределяет computeBearing — если
+        // blindRaw отличается от rawBearing, ведёт blind-арбитр.
+        val source = if (blindArrowActive) "blind" else "nav"
+        val prev = bearingSmooth
+        val switching = source != bearingSource
+        if (switching) {
+            sourceStreak++
+            if (sourceStreak < SOURCE_SWITCH_STREAK) {
+                // Преимущество нового источника ещё не подтверждено —
+                // держим предыдущий (уже сглаженный) курс.
+                bearing = prev
+                return
+            }
+            sourceStreak = 0
+            bearingSource = source
+        } else {
+            sourceStreak = 0
+        }
+        val smoothed = if (prev == null) {
+            raw
+        } else {
+            val dtMs = (nowMs - bearingSmoothMs).coerceAtLeast(0L)
+            val d = ((raw - prev + 540.0) % 360.0) - 180.0
+            // Slew-limit: за Δt допустимо ≤ BEARING_MAX_SLEW_DPS·Δt градусов —
+            // быстрый поворот не растягивается EMA-хвостом (>1 с отставания).
+            val maxStep = BEARING_MAX_SLEW_DPS * dtMs / 1000.0
+            val step = d * BEARING_EMA_ALPHA
+            val applied = if (abs(step) > maxStep) Math.signum(step) * maxStep else step
+            (prev + applied + 360.0) % 360.0
+        }
+        bearingSmooth = smoothed
+        bearingSmoothMs = nowMs
+        bearing = smoothed
     }
 
     /**
@@ -758,13 +857,13 @@ class NavigatorEngine {
         grad: GradientTracker.Gradient?,
         estM: Double?,
         nowMs: Long,
-    ) {
+    ): Double? {
         val blindActive = blindMode || (fix == null || fix.sigmaM > 400.0)
         if (!blindActive) {
             blindPhase = null
             blindEstDistanceM = null
             blindNote = ""
-            return
+            return null
         }
         val o = own
 
@@ -828,8 +927,12 @@ class NavigatorEngine {
                 (estM ?: Double.MAX_VALUE) <= GRADIENT_CONE_M &&
                 !(wedgeBearing != null && Geo.angularDistance(grad.bearingDeg, wedgeBearing!!) < 90.0)
             val gradBrg = if (gradOk) grad.bearingDeg else null
-            bearing = fixBrg ?: scanBrg ?: gradBrg ?: rec.bearingDeg
+            val chosen = fixBrg ?: scanBrg ?: gradBrg ?: rec.bearingDeg
+            blindArrowActive = chosen != null
+            return chosen
         }
+        blindArrowActive = false
+        return null
     }
 
     private fun computeBearing(
@@ -1177,6 +1280,25 @@ class NavigatorEngine {
 
         /** Половина сектора «СПЕРЕДИ»/«СЗАДИ», градусы (±45 вокруг оси). */
         const val SECTOR_HALF_DEG = 45.0
+
+        // ── T5: единый писатель стрелки ───────────────────────────────────
+
+        /**
+         * Гистерезис источника: новый источник (scan ↔ blind ↔ градиент)
+         * übernimmt стрелку только после 2 тиков преимущества подряд —
+         * одиночные всплески «лучше» больше не дёргают bearing.
+         */
+        const val SOURCE_SWITCH_STREAK = 2
+
+        /** Круговой EMA сглаживания bearing: α = 0.35 за тик. */
+        const val BEARING_EMA_ALPHA = 0.35
+
+        /**
+         * Slew-limit сглаживания: ≥30°/с — разворот на 90° completes за ≤3 с
+         * даже при медленном потоке тиков; стрелка не отстаёт >1 с на
+         * типичной скорости поворота пользователя.
+         */
+        const val BEARING_MAX_SLEW_DPS = 30.0
     }
 }
 
