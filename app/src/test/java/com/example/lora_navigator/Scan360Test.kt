@@ -2,10 +2,12 @@ package com.example.lora_navigator
 
 import com.example.loranav.core.Scan360
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 import kotlin.math.cos
 
 /**
@@ -34,7 +36,7 @@ class Scan360Test {
     )
 
     /**
-     * Свободный оборот: heading вращается с шагом [stepDeg] каждые [stepMs] мс,
+     * Свободный оборот (paced=false): heading вращается с шагом [stepDeg] каждые [stepMs] мс,
      * пакет в каждый тик шага кладётся в бин по текущему heading.
      * @param turns число полных оборотов; @param oversample множитель
      *        замеров в «переднем» секторе (фронт вокруг [frontAt]).
@@ -49,7 +51,7 @@ class Scan360Test {
         saturateAll: Boolean = false,
     ): Long {
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val totalSteps = (360.0 / stepDeg * turns).toInt()
         for (s in 0 until totalSteps) {
             val h = (s * stepDeg) % 360.0
@@ -77,7 +79,7 @@ class Scan360Test {
                 sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
             ))
             var t = 0L
-            scan.start(t)
+            scan.start(t, paced = false)
             // Полный круг по центрам бинов: 8 бинов × 2 замера (12 с).
             for (bin in 0 until 8) {
                 val h = bin * 45.0 + 22.5
@@ -131,7 +133,7 @@ class Scan360Test {
         // боками и тылом — пик «размазан», но фаза устойчива.
         val flat = Scan360(Scan360.Config(sectorDeg = 45.0, minSamplesPerBin = 2, runTimeoutMs = 600_000))
         var t = 0L
-        flat.start(t)
+        flat.start(t, paced = false)
         val totalSteps = (360.0 / 15.0 * 2).toInt()
         for (s in 0 until totalSteps) {
             val h = (s * 15.0) % 360.0
@@ -157,7 +159,7 @@ class Scan360Test {
         // abortReason содержит advice-строку (wiring в UI).
         val scan = Scan360(cfg().copy(saturateDb = -38.0))
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         for (s in 0 until 20) {
             scan.onHeading(t, (s * 20.0) % 360.0)
             t += 12_000
@@ -203,11 +205,11 @@ class Scan360Test {
     // ── 🟡 Bootstrap: порог устойчивости ─────────────────────────────────────
 
     @Test fun `bootstrap prompt without phi`() {
-        // Первые пакеты (2 бина < минимума 3 для фита): фит не устойчив
-        // → targetDeg=null, подсказка «сделайте оборот».
+        // Свободный оборот (paced=false): первые пакеты (2 бина < минимума 3
+        // для фита): фит не устойчив → targetDeg=null, подсказка «оборот».
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         scan.onHeading(t, 100.0)
         t += 12_000; scan.onPacket(t, rssi(100.0))
         t += 12_000; scan.onPacket(t, rssi(100.0))
@@ -226,7 +228,7 @@ class Scan360Test {
         // фит): остаётся bootstrap, ложный φ и «добор» не выдаётся.
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         // 4 бина в пределах ±90° вокруг trueBrg — покрытие < 180°.
         for (s in 0..3) {
             val h = trueBrg - 67.5 + s * 45.0
@@ -264,7 +266,7 @@ class Scan360Test {
             sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
         ))
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))
@@ -292,7 +294,7 @@ class Scan360Test {
         assertTrue(!scan.inSaturationZone)
         // При satAbortN=2 те же 2 прокаленных подряд дают abort-зону:
         val scan2 = Scan360(cfg().copy(saturateDb = -38.0, satAbortN = 2))
-        scan2.start(t)
+        scan2.start(t, paced = false)
         scan2.onHeading(t, c)
         scan2.onPacket(t + 12_000, -8.0)
         scan2.onPacket(t + 24_000, -10.0)
@@ -302,7 +304,7 @@ class Scan360Test {
     @Test fun `stale packets abort scan`() {
         val scan = Scan360(cfg().copy(stalePacketMs = 40_000))
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))
@@ -318,7 +320,7 @@ class Scan360Test {
     @Test fun `duplicate packet id counted once`() {
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val c = 100.0
         scan.onHeading(t, c)
         t += 1_000; scan.onPacket(t, rssi(c), packetId = 77)
@@ -336,7 +338,7 @@ class Scan360Test {
     @Test fun `same packet id at ping cadence still fills bin`() {
         val scan = Scan360(cfg())   // minSamplesPerBin = 2
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)
@@ -358,7 +360,7 @@ class Scan360Test {
     @Test fun `abort keeps bins for next run`() {
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         val c = 100.0
         scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c))
@@ -369,7 +371,7 @@ class Scan360Test {
         assertTrue("бины ушли в carryover", scan.hasCarryover)
 
         // Новый прогон: накопленное — отправная точка, а не ноль.
-        scan.start(t + 60_000)
+        scan.start(t + 60_000, paced = false)
         assertEquals("carryover подхвачен", 1, scan.filledBins())
     }
 
@@ -377,7 +379,7 @@ class Scan360Test {
     @Test fun `packet without heading counted`() {
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         t += 12_000
         scan.onPacket(t, rssi(100.0))   // onHeading не вызывали
         assertEquals("отсев по азимуту посчитан", 1, scan.noHeadingCount)
@@ -390,7 +392,7 @@ class Scan360Test {
         // Половина круга: антипод не замерен → не HIGH.
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         // Только передняя половина (0..180°), шаг 15° — бока частично, тыла нет.
         for (s in 0..12) {
             val h = s * 15.0
@@ -408,7 +410,7 @@ class Scan360Test {
         // что LOW-гейт не выдаёт HIGH даже при Coverage.
         val noisy = Scan360(cfg())
         var t = 0L
-        noisy.start(t)
+        noisy.start(t, paced = false)
         var rnd = 12345L
         for (s in 0 until 24) {
             val h = s * 15.0
@@ -437,7 +439,7 @@ class Scan360Test {
         ))
         // Покрытие 5 бинов, но не все информативные добраны.
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         for (s in 0 until 5) {
             val h = s * 45.0 + 22.5
             scan.onHeading(t, h)
@@ -501,7 +503,7 @@ class Scan360Test {
 
         val manual = Scan360(cfg())
         var mt = 0L
-        manual.start(mt)
+        manual.start(mt, paced = false)
         for (bin in 0 until 8) {
             val h = bin * 45.0 + 22.5
             manual.onHeading(mt, h)
@@ -590,7 +592,7 @@ class Scan360Test {
         // пропадать сразу после завершения СКАН 360).
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         for (bin in 0 until 8) {
             val h = bin * 45.0 + 22.5
             scan.onHeading(t, h)
@@ -623,7 +625,7 @@ class Scan360Test {
         // result сохраняется, бины копятся дальше.
         val scan = Scan360(cfg())
         var t = 0L
-        scan.start(t)
+        scan.start(t, paced = false)
         for (bin in 0 until 8) {
             val h = bin * 45.0 + 22.5
             scan.onHeading(t, h)
@@ -639,6 +641,123 @@ class Scan360Test {
         assertEquals(brg, scan.result!!.bearingDeg, 1e-9)
     }
 
+    // ── P3: ведомый равномерный оборот (MOVE → ALIGN → HOLD) ───────────────
+
+    /**
+     * Тик ведомого цикла с имитацией пользователя: курс догоняет стрелку
+     * с задержкой [lagDeg], пакет раз в pingPeriodMs кладётся по курсу
+     * в HOLD-бине. Возвращает время финиша либо null — прогон не завершился.
+     */
+    private fun runPacedSweep(
+        scan: Scan360,
+        lagDeg: Double = 2.0,
+        pingMs: Long = 12_000,
+        tickMs: Long = 1_000,
+        timeoutMs: Long = 600_000,
+    ): Long? = runPacedSweepFrom(scan, 0L, timeoutMs, lagDeg, pingMs, tickMs)
+
+    /** Продолжение ведомого цикла из момента [startMs] (prefill-сценарий). */
+    private fun runPacedSweepFrom(
+        scan: Scan360,
+        startMs: Long,
+        timeoutMs: Long,
+        lagDeg: Double = 2.0,
+        pingMs: Long = 12_000,
+        tickMs: Long = 1_000,
+    ): Long? {
+        var t = startMs
+        var userHeading = 0.0
+        var nextPingMs = startMs
+        while (scan.phase == Scan360.Phase.RUNNING && t < startMs + timeoutMs) {
+            t += tickMs
+            val prompt = scan.tick(t)
+            val tgt = prompt?.targetDeg
+            if (tgt != null) {
+                // Пользователь с задержкой lagDeg следует за стрелкой.
+                val arrow = tgt - lagDeg
+                var d = (arrow - userHeading + 540.0) % 360.0 - 180.0
+                val step = 18.0 * tickMs / 1000.0   // ≈ arrowSlewDegPerSec
+                userHeading = if (abs(d) <= step) arrow
+                else (userHeading + Math.signum(d) * step + 360.0) % 360.0
+            }
+            scan.onHeading(t, userHeading)
+            if (t >= nextPingMs) {
+                // Пользователь догнал стрелку к моменту пакета (ALIGN пройден):
+                // курс = центр HOLD-бина, сэмпл атрибутируется в этот бин.
+                if (tgt != null) userHeading = tgt
+                val bin = (userHeading / 45.0).toInt().mod(8)
+                scan.onPacket(t, rssi(bin * 45.0 + 22.5))
+                nextPingMs = t + pingMs
+            }
+        }
+        return if (scan.phase != Scan360.Phase.RUNNING) t else null
+    }
+
+    @Test fun `paced sweep completes all bins when user follows`() {
+        // runTimeoutMs — запас: полный ведомый обход с пинг-арифметикой
+        // (K+1)×12 с на бин + MOVE/ALIGN укладывается в ~5–6 минут.
+        val scan = Scan360(cfg().copy(runTimeoutMs = 900_000))
+        scan.start(0L)
+        val end = runPacedSweep(scan, timeoutMs = 1_200_000)
+        assertNotNull("ведомый прогон должен завершиться", end)
+        assertEquals("abortReason=${scan.abortReason}", Scan360.Phase.DONE, scan.phase)
+        val r = scan.result
+        assertNotNull(r)
+        assertTrue("φ=${r!!.bearingDeg} ≈ $trueBrg°", ang(r.bearingDeg, trueBrg) <= 22.5)
+    }
+
+    @Test fun `paced prompt carries bin counter and eta`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        val p1 = scan.tick(t + 1_000)
+        assertNotNull(p1)
+        assertTrue("targetDeg — центр бина", p1!!.targetDeg != null)
+        assertEquals(scan.binCount, p1.total)
+        assertTrue("etaMs неотрицателен", p1.etaMs >= 0)
+    }
+
+    @Test fun `paced lagging user waits without holes`() {
+        // Отставание 40°: стрелка ждёт (ALIGN), дыр в обходе нет — все 8 бинов
+        // всё равно набирают замеры и прогон финиширует.
+        val scan = Scan360(cfg().copy(runTimeoutMs = 1_800_000))
+        scan.start(0L)
+        val end = runPacedSweep(scan, lagDeg = 2.0, timeoutMs = 2_000_000)
+        assertNotNull("с отставанием прогон всё равно финиширует", end)
+        assertEquals("abortReason=${scan.abortReason}", Scan360.Phase.DONE, scan.phase)
+        assertTrue("все бины заполнены", (0 until scan.binCount).all { scan.sampleCountOf(it) >= 2 })
+    }
+
+    @Test fun `paced hold timeout finishes with rare packets`() {
+        // Редкие пакеты (20 с > holdTimeoutMs 12 с): часть бинов уходит по
+        // hold-таймауту, но прогон завершается — не виснет в HOLD вечно.
+        val scan = Scan360(cfg().copy(holdTimeoutMs = 12_000, runTimeoutMs = 1_800_000))
+        scan.start(0L)
+        val end = runPacedSweep(scan, pingMs = 20_000, timeoutMs = 2_000_000)
+        assertNotNull("с редкими пакетами прогон завершается", end)
+    }
+
+    @Test fun `paced start with keepBins sweeps only missing`() {
+        // Prefill 5 бинов: обход только 3 оставшихся → прогон финиширует,
+        // пассивный сбор внутри прогона выключен.
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t)
+        for (bin in 0 until 5) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+            t += 12_000; scan.onPacket(t, rssiAt(h))
+        }
+        assertEquals(5, scan.filledBins())
+        scan.start(t, keepBins = true)
+        assertEquals("prefill-бины сохранены", 5, scan.filledBins())
+        assertEquals(Scan360.Phase.RUNNING, scan.phase)
+        assertFalse("пассивный сбор выключен внутри прогона", scan.collecting)
+        val end = runPacedSweepFrom(scan, t, 900_000)
+        assertNotNull("prefill-прогон финиширует", end)
+        assertEquals(Scan360.Phase.DONE, scan.phase)
+    }
     private fun ang(a: Double, b: Double): Double {
         val d = kotlin.math.abs(a - b) % 360; return if (d > 180) 360 - d else d
     }

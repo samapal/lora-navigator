@@ -16,15 +16,15 @@ import kotlin.math.sqrt
  * Пик «размазан» и не используется: фазу ограничивают бока и тыл, поэтому
  * φ устойчив даже при плоской вершине (полевой провал «мерить почти лицом»).
  *
- * Механика:
- *  - Пользователь свободно делает 1–2 медленных оборота; каждый пакет
- *    кладётся в бин по heading в момент приёма (интерполяция кольца азимута).
- *    Никакого принудительного «сектор за сектором по dwell-таймауту».
- *  - Подсказки ([Prompt]) — только на ДОБОР недостающих информативных
- *    секторов (фронт/бока/тыл вокруг текущего BEST φ) либо bootstrap
- *    «свободно сделайте оборот», пока частичный фит не устойчив.
- *  - Авто-финиш в [tick] при покрытии информативных секторов вокруг BEST φ
- *    (каждый ≥ [Config.minSamplesPerBin] замерами) либо по hard-cap
+ * Механика (P3 — ведомый равномерный оборот):
+ *  - Замкнутый контур MOVE → ALIGN → HOLD по бинам: стрелка ползёт к центру
+ *    бина ([Config.arrowSlewDegPerSec]), ждёт совмещения курса пользователя
+ *    (≤ [Config.alignTolDeg]), стоит пока копятся замеры (стоянка ≥
+ *    (K+1)×[Config.pingPeriodMs]), идёт дальше. Обход — только недобранные
+ *    бины, от ближайшего к текущему курсу.
+ *  - Промпт ([Prompt]) несёт целевой центр бина, счётчик HOLD, ETA и режим
+ *    (движение/доворот/замри). Bootstrap-добор свободным оборотом удалён.
+ *  - Авто-финиш в [tick] при обходе всех бинов прогона либо по hard-cap
  *    [Config.runTimeoutMs]. Ручной стоп — [finish] по накопленному.
  *
  * Робастность (из разбора полевого провала):
@@ -78,6 +78,17 @@ class Scan360(val cfg: Config = Config()) {
         val bootstrapMinDepthDb: Double = 2.0,
         /** Возраст пассивного окна: старше — авто-сброс (модель свежая). */
         val collectMaxAgeMs: Long = 600_000,
+        // ── P3: ведомый равномерный оборот (MOVE → ALIGN → HOLD) ──────────────
+        /** Скорость ползания стрелки к центру бина, °/с. */
+        val arrowSlewDegPerSec: Double = 18.0,
+        /** Порог совмещения курса с центром бина, ° (≤ sectorDeg/2). */
+        val alignTolDeg: Double = 20.0,
+        /** Максимум стоянки в одном бине, мс (защита от вечно молчащего маяка). */
+        val holdTimeoutMs: Long = 60_000,
+        /** Направление обхода: +1 по часовой, −1 против. */
+        val direction: Int = +1,
+        /** Плановый период пинга маяка, мс — база арифметики стоянки (K+1)×12 с. */
+        val pingPeriodMs: Long = 12_000,
     ) {
         /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
         val saturationEnabled: Boolean get() = !saturateDb.isNaN()
@@ -87,10 +98,12 @@ class Scan360(val cfg: Config = Config()) {
     enum class Gate { HIGH, MEDIUM, LOW }
 
     /**
-     * Промпт для UI. [targetDeg] = null, пока фит не устойчив (bootstrap:
-     * «свободно сделайте оборот»); иначе — целевой угол добора (стрелку
-     * ведёт на него пользователь, «совместите стрелку с целевым углом»).
-     * Счётчики сектора вместо dwell: [sectorSamples]/[sectorTarget].
+     * Промпт для UI (ведомый равномерный оборот, P3).
+     * [targetDeg] — центр текущего бина (стрелка ползёт к нему); во время
+     * ALIGN — курс пользователя не совпал, стрелка ждёт. Счётчики сектора
+     * [sectorSamples]/[sectorTarget] сохранены для совместимости с UI.
+     * [moving] — стрелка ещё ползёт; [alignErrDeg] — несовмещение при ALIGN;
+     * [etaMs] — расчётное время до финиша.
      */
     data class Prompt(
         val targetDeg: Double?,
@@ -99,6 +112,9 @@ class Scan360(val cfg: Config = Config()) {
         val filled: Int,
         val total: Int,
         val note: String,
+        val moving: Boolean = false,
+        val alignErrDeg: Double? = null,
+        val etaMs: Long = 0,
     )
 
     data class Result(
@@ -257,22 +273,87 @@ class Scan360(val cfg: Config = Config()) {
     /** Сколько пакетов отсеяно отсутствием азимута (компас молчит). */
     var noHeadingCount = 0; private set
 
-    fun start(nowMs: Long) {
+    // ── P3: состояние ведомого равномерного оборота (MOVE → ALIGN → HOLD) ────
+
+    /** Порядок обхода бинов: старт от ближайшего к курсу, далее шагом [Config.direction]. */
+    private var sweepOrder: List<Int> = emptyList()
+    /** Индекс текущего бина в [sweepOrder]. */
+    private var sweepIdx = 0
+    /** Текущий угол стрелки (ведомая), градусы — ползёт к центру бина. */
+    private var arrowDeg = 0.0
+    /** Начало стоянки (HOLD) в текущем бине, мс; 0 — стрелка ещё не встала. */
+    private var holdStartMs = 0L
+    /** Время последнего тика, мс (dt для slew стрелки). */
+    private var lastTickMs = 0L
+    /** Бины, где по hold-таймауту так и не набрались замеры (диагностика/ETA). */
+    private var sectorNoData = 0
+
+    /** Ведомый цикл MOVE→ALIGN→HOLD (P3). false — свободный оборот (тесты/legacy). */
+    private var scanPaced = true
+
+    /**
+     * Запустить прогон. [keepBins]=true — накопленные бины сохраняются
+     * (prefill из пассивного окна); false — бины чистятся (carryover
+     * прерванного прогона всё равно подхватывается). Пассивный сбор
+     * внутри прогона выключается сам (collecting=false): onPacket во время
+     * RUNNING идёт в ручной пайплайн с дедупом.
+     *
+     * [paced]=true — ведомый цикл MOVE→ALIGN→HOLD (P3, боевой путь);
+     * false — свободный оборот (opportunistic binning + авто-финиш по
+     * покрытию): режим сохранён для юнит-тестов фита.
+     */
+    fun start(nowMs: Long, keepBins: Boolean = false, paced: Boolean = true) {
+        scanPaced = paced
         phase = Phase.RUNNING; result = null
         abortReason = null; saturatedCount = 0; rejectedCount = 0
         dupCount = 0; noHeadingCount = 0
-        // Прерванный прогон НЕ пропал: его бины — отправная точка нового.
-        for (i in samples.indices) {
-            samples[i].clear()
-            samples[i].addAll(carryover[i])
-            carryover[i].clear()
+        if (!keepBins) {
+            // Прерванный прогон НЕ пропал: его бины — отправная точка нового.
+            for (i in samples.indices) {
+                samples[i].clear()
+                samples[i].addAll(carryover[i])
+                carryover[i].clear()
+            }
         }
         startMs = nowMs; lastHeadingMs = nowMs; lastPacketMs = nowMs
         consecutiveSat = 0
         ring.clear(); lastPacketId = null
-        // Ручной прогон имеет приоритет: окно пассивного сбора чистое.
+        // P3: ведомый цикл. Стрелка стартует с текущего курса; обход —
+        // только недобранные бины, от ближайшего к курсу далее по direction.
+        arrowDeg = headingAt(nowMs) ?: 0.0
+        sweepOrder = buildSweepOrder(arrowDeg)
+        sweepIdx = 0
+        holdStartMs = 0L
+        lastTickMs = nowMs
+        sectorNoData = 0
+        // Ручной прогон имеет приоритет: окно пассивного сбора выключено,
+        // но бины НЕ трогаем (prefill-сценарий P3.4).
+        collecting = false
         collectStartMs = nowMs
         collectLat = Double.NaN; collectLon = Double.NaN
+    }
+
+    /**
+     * Порядок обхода: бины с samples.size < minSamplesPerBin, ближайший к
+     * курсу первым, далее в направлении [Config.direction] через sectorDeg.
+     */
+    private fun buildSweepOrder(curDeg: Double): List<Int> {
+        val need = (0 until binCount).filter { samples[it].size < cfg.minSamplesPerBin }
+        if (need.isEmpty()) return emptyList()
+        val centers = DoubleArray(binCount) { it * cfg.sectorDeg + cfg.sectorDeg / 2 }
+        val first = need.minByOrNull { angDist(centers[it], curDeg) } ?: need.first()
+        val order = ArrayList<Int>(need.size)
+        var cur = first
+        repeat(need.size) {
+            order.add(cur)
+            cur = ((cur + cfg.direction).mod(binCount) + binCount).mod(binCount)
+            // Пропускаем бины, уже добраные (могли накопиться в HOLD прошлых шагов).
+            var guard = 0
+            while (samples[cur].size >= cfg.minSamplesPerBin && guard++ < binCount) {
+                cur = ((cur + cfg.direction).mod(binCount) + binCount).mod(binCount)
+            }
+        }
+        return order
     }
 
     fun cancel() {
@@ -415,7 +496,8 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     /**
-     * Тик 1 Гц из движка: stale-abort, авто-финиш по покрытию/runTimeout.
+     * Тик 1 Гц из движка: RUNNING — ведомый цикл MOVE→ALIGN→HOLD (P3),
+     * IDLE+collecting — пассивный сброс/публикация.
      * @return [Prompt] для UI или null (abort/финиш/не-Running).
      */
     fun tick(nowMs: Long): Prompt? {
@@ -430,25 +512,100 @@ class Scan360(val cfg: Config = Config()) {
             abort("нет пакетов маяка ${nowMs - lastPacketMs} мс — проверьте выбор узла/пинг")
             return null
         }
-        val note = when {
-            nowMs - lastHeadingMs > 2_000 -> "КОМПАС МОЛЧИТ — проверьте датчик/экран"
-            nowMs - lastPacketMs > 24_000 -> "НЕТ ПАКЕТОВ МАЯКА — проверьте выбор/пинг"
-            else -> ""
-        }
-        // Авто-финиш: покрытие информативных секторов вокруг BEST φ либо hard-cap.
-        val fit = quickFit()
-        if (fit != null && isReadyAround(fit.phiDeg)) {
-            // Покрытие достигнуто: финиш и возврат результата (prompt не нужен).
-            finish()
-            return null
-        }
         if (nowMs - startMs >= cfg.runTimeoutMs) {
             // Финиш по капу: result считается по накопленному (gate может быть
             // LOW/MEDIUM при недоборе) — это честная норма, не abort.
             finish()
             return null
         }
-        return buildPrompt(fit, note)
+        if (!scanPaced) {
+            // Свободный оборот (opportunistic binning): авто-финиш по покрытию
+            // информативных секторов вокруг BEST φ, промпт добора — путь
+            // юнит-тестов фита (paced=false) и legacy-вызовов.
+            val fit = quickFit()
+            if (fit != null && isReadyAround(fit.phiDeg)) { finish(); return null }
+            val note = when {
+                nowMs - lastHeadingMs > 2_000 -> "КОМПАС МОЛЧИТ — проверьте датчик/экран"
+                nowMs - lastPacketMs > 24_000 -> "НЕТ ПАКЕТОВ МАЯКА — проверьте выбор/пинг"
+                else -> ""
+            }
+            return buildPrompt(fit, note)
+        }
+        val dt = if (lastTickMs == 0L) 0.0 else (nowMs - lastTickMs) / 1000.0
+        lastTickMs = nowMs
+        while (true) {
+            if (sweepIdx >= sweepOrder.size) { finish(); return null }
+            val bin = sweepOrder[sweepIdx]
+            val center = binCenter(bin)
+            // 1) MOVE: стрелка ползёт к центру бина — пользователь идёт за ней.
+            if (angDist(arrowDeg, center) > 0.5) {
+                arrowDeg = stepToward(arrowDeg, center, cfg.arrowSlewDegPerSec * dt, cfg.direction)
+                return sweepPrompt(bin, center, moving = true, alignErr = null, nowMs)
+            }
+            // 2) ALIGN: стрелка встала на центр — ждёт совмещения курса пользователя.
+            val h = headingAt(nowMs)
+            val err = h?.let { angDist(it, center) } ?: 180.0
+            if (h == null || err > cfg.alignTolDeg)
+                return sweepPrompt(bin, center, moving = false, alignErr = err, nowMs)
+            // 3) HOLD: замираем, пока копятся замеры; hold-таймаут — идём дальше.
+            if (holdStartMs == 0L) holdStartMs = nowMs
+            val n = samples[bin].size
+            if (n >= cfg.minSamplesPerBin || nowMs - holdStartMs > cfg.holdTimeoutMs) {
+                if (n < cfg.minSamplesPerBin) sectorNoData++
+                sweepIdx++; holdStartMs = 0L; continue
+            }
+            return sweepPrompt(bin, center, moving = false, alignErr = 0.0, nowMs)
+        }
+    }
+
+    /** Промпт текущего бина ведомого цикла + диагностика «почему бины не растут». */
+    private fun sweepPrompt(bin: Int, center: Double, moving: Boolean, alignErr: Double?, nowMs: Long): Prompt {
+        val n = samples[bin].size
+        val note = when {
+            nowMs - lastHeadingMs > 2_000 -> "КОМПАС МОЛЧИТ — проверьте датчик/экран"
+            moving -> "ПЛАВНО ПОВЕРНИТЕСЬ ЗА СТРЕЛКОЙ"
+            alignErr != null && alignErr > 0.5 -> "ДОВЕРНИТЕ: стрелка ждёт вас (${alignErr.toInt()}°)"
+            else -> "ЗАМРИТЕ — копим $n/${cfg.minSamplesPerBin}"
+        }
+        val diag = buildString {
+            append(" бины ${filledBins()}/$binCount")
+            if (dupCount > 0) append(", дублей $dupCount")
+            if (noHeadingCount > 0) append(", без азимута $noHeadingCount")
+            if (rejectedCount > dupCount) append(", выбросов ${rejectedCount - dupCount}")
+            if (saturatedCount > 0) append(", насыщение $saturatedCount")
+        }
+        return Prompt(
+            targetDeg = center,
+            sectorSamples = n,
+            sectorTarget = cfg.minSamplesPerBin,
+            filled = filledBins(),
+            total = binCount,
+            note = note + diag,
+            moving = moving,
+            alignErrDeg = alignErr,
+            etaMs = estimateEtaMs(),
+        )
+    }
+
+    /**
+     * Расчётное время до финиша: оставшиеся бины × (стоянка (minSamplesPerBin+1)
+     * пинг-периодов + поворот сектора на скорости стрелки).
+     */
+    private fun estimateEtaMs(): Long {
+        val remaining = (sweepOrder.size - sweepIdx).coerceAtLeast(0)
+        val holdMs = (cfg.minSamplesPerBin + 1) * cfg.pingPeriodMs
+        val turnMs = (cfg.sectorDeg / cfg.arrowSlewDegPerSec * 1000).toLong()
+        return remaining * (holdMs + turnMs)
+    }
+
+    /** Центр бина, градусы. */
+    private fun binCenter(bin: Int): Double = bin * cfg.sectorDeg + cfg.sectorDeg / 2
+
+    /** Движение [cur] к [target] не более чем на [maxStepDeg] в направлении [dir]. */
+    private fun stepToward(cur: Double, target: Double, maxStepDeg: Double, dir: Int): Double {
+        if (angDist(cur, target) <= maxStepDeg) return target
+        return if (dir >= 0) (cur + maxStepDeg) % 360.0
+        else (cur - maxStepDeg + 360.0) % 360.0
     }
 
     /**
@@ -585,6 +742,10 @@ class Scan360(val cfg: Config = Config()) {
         }
     }
 
+    // P3: из БОЕВОГО (paced) RUNNING-пути buildPrompt/topupTarget удалены —
+    // ведомый цикл MOVE→ALIGN→HOLD больше не выдаёт bootstrap-подсказки добора.
+    // Ниже — свободный оборот (paced=false): путь юнит-тестов фита.
+
     /** Устойчив ли частичный фит для перехода bootstrap→добор (явный порог). */
     private fun fitStable(f: Fit?): Boolean =
         f != null && f.coveredBins >= cfg.bootstrapMinBins &&
@@ -609,14 +770,11 @@ class Scan360(val cfg: Config = Config()) {
         }
     }
 
-    /** Промпт: bootstrap («свободный оборот») либо добор ближайшего информативного сектора. */
+    /** Промпт свободного оборота: bootstrap либо добор ближайшего информативного сектора. */
     private fun buildPrompt(fit: Fit?, note: String): Prompt {
         val filled = filledBins()
         val target = if (fitStable(fit)) topupTarget(fit!!.phiDeg) else null
-        val secSamples = target?.let { t ->
-            val bin = binOf(t)
-            samples[bin].size
-        } ?: 0
+        val secSamples = target?.let { t -> samples[binOf(t)].size } ?: 0
         val secTarget = target?.let {
             minOf(samples[binOf(it)].size + 1, cfg.minSamplesPerBin)
         } ?: cfg.minSamplesPerBin
@@ -627,8 +785,6 @@ class Scan360(val cfg: Config = Config()) {
                 "ЗАМИРАЙТЕ — копим $secSamples/$secTarget в секторе ${"%.0f".format(target)}°"
             else -> "СЕКТОР ДОБРАН — продолжайте оборот или доберите бока/тыл"
         }
-        /* Диагностика «почему бины не растут»: без неё провал выглядел как
-           «маяк молчит», хотя пакеты приходили и отсеивались (дубли/азимут). */
         val diag = buildString {
             append(" бины $filled/$binCount")
             if (dupCount > 0) append(", дублей $dupCount")
@@ -639,7 +795,7 @@ class Scan360(val cfg: Config = Config()) {
         return Prompt(target, secSamples, secTarget, filled, binCount, promptNote + diag)
     }
 
-    /** Ближайший недобранный информативный сектор вокруг φ (для стрелки добора). */
+    /** Ближайший недобранный информативный сектор вокруг φ (стрелка свободного оборота). */
     private fun topupTarget(phiDeg: Double): Double? {
         val informative = (0 until binCount).filter { bin ->
             val c = bin * cfg.sectorDeg + cfg.sectorDeg / 2
