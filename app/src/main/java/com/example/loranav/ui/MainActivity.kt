@@ -414,6 +414,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("raySpread", nav.raySpreadDeg)
         put("headingAccUnreliable", nav.headingAccuracyUnreliable)
         put("bearingSource", nav.bearingSource ?: JSONObject.NULL)
+        /* P6: прозрачность ведомого скана — ETA, MOVE (стрелка ползёт),
+           ALIGN (несовмещение курса с центром бина). */
+        put("scanEtaMs", nav.scanEtaMs)
+        put("scanMoving", nav.scanMoving)
+        nav.scanAlignErrDeg?.let { put("scanAlignErr", it) }
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

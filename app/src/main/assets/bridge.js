@@ -503,7 +503,14 @@
       (nav.raySigma != null ? ' (±' + Math.round(nav.raySigma) + 'м)' : ''));
     if (nav.passiveBins != null) counters.push('бины: ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8));
     if (nav.scanBinsFilled != null && nav.scanPhase === 'RUNNING') {
-      counters.push('бины скана: ' + nav.scanBinsFilled + '/' + (nav.scanBinsTotal || 8));
+      /* P6: ведомый скан — счётчик бинов + режим + ETA + доворот. */
+      var etaMin = nav.scanEtaMs ? Math.round(nav.scanEtaMs / 6000) / 10 : 0;
+      var pace = '';
+      if (nav.scanMoving) pace = ' · плавно за стрелкой';
+      else if (nav.scanAlignErr) pace = ' · ДОВЕРНИТЕ (Δ' + Math.round(nav.scanAlignErr) + '°)';
+      else pace = ' · стойте когда она стоит';
+      counters.push('БИНЫ ' + nav.scanBinsFilled + '/' + (nav.scanBinsTotal || 8) +
+        ' · осталось ~' + etaMin + ' мин' + pace);
     }
     /* Источник стрелки: видно, КЕМ сейчас ведётся пеленг (прозрачность T5/T7). */
     var srcNames = { 'scan-target': 'СТОП-И-СМОТРИ', 'nav': 'НАВИГАЦИЯ', 'blind': 'СЛЕПОЙ' };

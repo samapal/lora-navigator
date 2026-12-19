@@ -1281,7 +1281,8 @@ class NavigatorEngine {
             },
             scanAbortReason = scanAbortReason,
             scanBinsTotal = scan.binCount,
-            scanRunPhase = if (scan.phase == Scan360.Phase.RUNNING) "FREE" else null,
+            // P6: ведомый обход (MOVE→ALIGN→HOLD) — «PACED», не «FREE».
+            scanRunPhase = if (scan.phase == Scan360.Phase.RUNNING) "PACED" else null,
             /* Пассивное «живое» окно (ПОИСК БЕЗ КООРДИНАТ): диагностика
                накопления бинов; null — сбор выключен. */
             passiveBins = if (scan.collecting) scan.filledBins() else null,
@@ -1308,6 +1309,10 @@ class NavigatorEngine {
                 headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN,
             bearingSource = bearingSource,
             raySpreadDeg = raySolution?.baseSpreadDeg ?: 0.0,
+            /* P6: прозрачность ведомого скана — ETA, режим стрелки, доворот. */
+            scanEtaMs = scanPrompt?.etaMs ?: 0,
+            scanMoving = scanPrompt?.moving ?: false,
+            scanAlignErrDeg = scanPrompt?.alignErrDeg,
         )
     }
 
