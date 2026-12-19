@@ -119,6 +119,12 @@ class GradientTracker(private val minBaseM: Double = 25.0, private val maxAgeSam
     /** Сколько сэмплов в окне — для UI («градиент: N сэмплов / база M м»). */
     val sampleCount: Int get() = samples.size
 
+    /**
+     * Уровни S сэмплов окна в порядке добавления — диагностика и тесты
+     * (градиент обязан получать сырой S, а не сглаженный).
+     */
+    val sampleLevels: List<Double> get() = samples.map { it.rssi }
+
     data class Gradient(
         /** Пеленг на рост сигнала, градусы. */
         val bearingDeg: Double,

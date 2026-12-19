@@ -151,6 +151,16 @@ class NavigatorEngine {
     private var smoothedRssi: Double? = null
 
     /**
+     * Последний СЫРОЙ S (дБм), дошедший до градиента — БЕЗ медианы и EMA.
+     * Градиент обязан строиться по немедианному, не-EMA уровню: сглаженное
+     * живёт минуты (EMA по времени) и систематически сдвигает оценку
+     * направления при движении (полевой провал: пространственный сдвиг
+     * градиента 40–85 м). [smoothedRssi] остаётся только для UI / режимов /
+     * Δ-теста / blind-CLOSE.
+     */
+    private var lastRawS: Double? = null
+
+    /**
      * Сырой уровень S (дБм) последнего пакета — БЕЗ медианы и EMA.
      * Для относительной индикации и для UI рядом со сглаженным значением:
      * сглаженное живёт минуты, а пользователю нужно «данные в моменте».
@@ -236,6 +246,12 @@ class NavigatorEngine {
     private var lastGradientRayMs = 0L
 
     /**
+     * Уровни S, попавшие в окно градиента (диагностика/тесты): градиент
+     * обязан получать СЫРОЙ S, а не медиану+EMA.
+     */
+    val gradientSampleLevels: List<Double> get() = gradient.sampleLevels
+
+    /**
      * Азимут телефона, градусы (0 = север).
      *
      * @param deg          истинный азимут оси корпуса
@@ -312,6 +328,7 @@ class NavigatorEngine {
         raySolution = null
         smoothedRssi = null
         rawWindow.clear()
+        lastRawS = null
         lastSnr = null
         mode = NavMode.COLD
         bearing = null
@@ -397,6 +414,9 @@ class NavigatorEngine {
         // застревает на шуме, а S продолжает падать — range ниже пола реален.
         val sTrue = SignalMath.trueSignalDbm(rssi, s.snr, SignalMath.LONG_FAST.second)
         s.snr?.let { lastSnr = it }
+        /* Сырой S для градиента — до медианы и EMA. Только сырой уровень
+           отражает ПРОСТРАНСТВЕННЫЙ наклон сигнала между точками замера. */
+        lastRawS = sTrue
         /* Сырой S — БЕЗ медианы и EMA: для относительной индикации и для UI рядом
            со сглаженным. Полевой вопрос «нет ощущения, что данные в моменте
            используются» упирается именно сюда: сглаженное живёт минуты. */
@@ -486,7 +506,11 @@ class NavigatorEngine {
             val pathM = odometer.totalM
             if (lastSamplePathM.isNaN() || pathM - lastSamplePathM >= 5.0) {
                 val (e, n) = Geo.toENU(oLat, oLon, o.lat, o.lon)
-                gradient.add(GradientTracker.Sample(pathM, smoothedRssi!!, e, n))
+                /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
+                   пространственно на 40–85 м (сглаженное «отстаёт» от текущей
+                   позиции при движении). lastRawS гарантированно non-null:
+                   оно проставляется выше в том же onSample до этого блока. */
+                gradient.add(GradientTracker.Sample(pathM, lastRawS!!, e, n))
                 lastSamplePathM = pathM
                 // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
                 // Запрещённая полуплоскость центрирована именно на этом направлении —
