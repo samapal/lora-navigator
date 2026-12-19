@@ -251,6 +251,24 @@ class NavigatorEngine {
      */
     val gradientSampleLevels: List<Double> get() = gradient.sampleLevels
 
+    // ── Диагностика пассивного окна (тесты позиционной целостности T3) ────────
+
+    /** true — текущий [Scan360.result] является пассивным (passive=true). */
+    val scanDebugPassiveResult: Boolean get() = scan.result?.passive == true
+
+    /** Заполненные бины пассивного окна — для теста сброса. */
+    val scanDebugFilledBins: Int get() = scan.filledBins()
+
+    /** Позиционное старение окна от текущей own — для теста сброса. */
+    fun scanDebugWindowStale(): Boolean {
+        val o = own ?: return false
+        return scan.windowStale(o.lat, o.lon)
+    }
+
+    /** Выставлен ли якорь пассивного окна (координаты не NaN) — тесты. */
+    val scanDebugAnchorSet: Boolean
+        get() = scan.collectAnchorLat.isFinite() && scan.collectAnchorLon.isFinite()
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -467,11 +485,11 @@ class NavigatorEngine {
                Именно эта привязка «пакет × курс × координаты» давала
                раньше постоянные обращения к GPS при слепом поиске. */
             scan.onPacket(nowMs, sTrue, s.packetId)
-            /* Точка привязки окна тянется за пользователем: модель круга
-               описывает картину ВОКРУГ ТЕКУЩЕЙ позиции. Без этого окно умирало
-               по дрейфу (было 20 м ≈ 15–20 с ходьбы), хотя бины продолжали
-               копиться — стрелка гасла без причины на экране. */
-            scan.noteWindowPosition(own?.lat, own?.lon)
+            /* Позиционная целостность: пассивная модель круга описывает
+               картину ВОКРУГ ТОЧКИ ПРИВЯЗКИ. Тянуть якорь за пользователем
+               (ранее noteWindowPosition) нельзя: бины «старой» локации
+               усреднялись бы с «новой» — систематический сдвиг φ. Уход > 20 м
+               обрабатывает updateBlind: окно сбрасывается с честным note. */
         }
 
         // Координаты маяка (если пришли и валидны) + кросс-валидация с сигналом.
@@ -700,7 +718,7 @@ class NavigatorEngine {
         bearing = computeBearing(mode, fix, dist, grad, estM)
         // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
         // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
-        updateBlind(mode, fix, grad, estM)
+        updateBlind(mode, fix, grad, estM, nowMs)
         // Относительный сектор (φ − курс): пересчитывается каждый тик 1 Гц и на
         // каждом пакете — при повороте на месте пакетов нет, а сектор меняется.
         updateRelative(nowMs)
@@ -717,6 +735,7 @@ class NavigatorEngine {
         fix: BeaconTracker.BeaconFix?,
         grad: GradientTracker.Gradient?,
         estM: Double?,
+        nowMs: Long,
     ) {
         val blindActive = blindMode || (fix == null || fix.sigmaM > 400.0)
         if (!blindActive) {
@@ -726,6 +745,22 @@ class NavigatorEngine {
             return
         }
         val o = own
+
+        /* Позиционная целостность пассивной модели (T3): результат с
+           passive=true описывает КАРТИНУ КРУГА ВОКРУГ ТОЧКИ ПРИВЯЗКИ окна.
+           Ушли > PASSIVE_DRIFT_M (20 м) — φ уже относится к другому месту:
+            - его bearing НЕ используется (ни здесь, ни в computeBearing —
+              тот тоже проверяет windowStale);
+            - окно СБРАСЫВАЕТСЯ (бины + якорь на текущую позицию): смешанные
+              бины «старой» и «новой» локации давали систематический сдвиг φ.
+           Проверка на каждом recompute: сработала — один раз, дальше окно
+           свежее (якорь = текущая own). */
+        if (scan.result?.passive == true && o != null && scan.windowStale(o.lat, o.lon)) {
+            scan.startCollecting(nowMs, keepResult = false, lat = o.lat, lon = o.lon)
+            blindNote = "модель круга сброшена: ушли >20 м — доберите оборотом"
+            Log.w(TAG, "passive-reset: ушли от якоря окна >${"%.0f".format(Scan360.PASSIVE_DRIFT_M)} м — бины очищены")
+        }
+
         val scanR = scan.result
         val rec = blindLocator.recommend(
             scanBearing = scanR?.bearingDeg,
@@ -738,7 +773,8 @@ class NavigatorEngine {
         )
         blindPhase = rec.phase
         blindEstDistanceM = rec.estDistanceM
-        blindNote = rec.note
+        // Не затираем честный «passive reset» нотис общей фразой recommend.
+        if (!blindNote.startsWith("модель круга сброшена")) blindNote = rec.note
         // Приоритет слепых направлений: живой пик/модель скана > оценка
         // пересечения лучей > градиент. FOUND (цель рядом) — стрелку не ведём.
         /* Идёт Скан-360°: стрелку держит computeBearing (целевой бин) —

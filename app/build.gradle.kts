@@ -15,6 +15,14 @@ android {
         versionName = "0.1.0"
     }
 
+    testOptions {
+        /* Юнит-тесты ядра гоняют NavigatorEngine на JVM: его диагностика
+           использует android.util.Log, который в unit-тестах «не мокирован»
+           и бросает RuntimeException. Возврат default-значений вместо
+           исключения: Log в движке — только диагностика, не логика. */
+        unitTests.isReturnDefaultValues = true
+    }
+
     /* Убрать resValues = true и resValue в buildTypes: два объявления одного
        ресурса app_name (по одному на debug и release) конфликтуют, а
        манифесту нужен ОДИН источник android:label.

@@ -94,4 +94,81 @@ class NavigatorEngineTest {
         // S = −50 − 10·log10(1+10^(−1)) (snr=10 по умолчанию).
         assertEquals(-50.0 - 10.0 * kotlin.math.log10(1.1), e.rawS!!, 1e-3)
     }
+
+    /**
+     * T3: пассивная модель сброшена при уходе > 20 м от якоря окна.
+     *
+     * Сценарий: blind-режим, пользователь сделал оборот (бины + passive
+     * результат), потом ушёл на ~100 м. Старый φ вестись НЕ должен (он описывает
+     * картину круга вокруг СТАРОЙ точки); бины очищены, якорь переставлен,
+     * blindNote — честное сообщение о сбросе.
+     */
+    @Test
+    fun passiveModelResetWhenMovedBeyondDriftGate() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        // Сначала GNSS-фикс, потом blind: якорь пассивного окна берётся из
+        // own на момент setBlindMode(true) (в живом приложении кнопка
+        // «ПОИСК БЕЗ КООРДИНАТ» доступна уже после первого фикса).
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Оборот вокруг точки A: 8 пакетов на 8 курсах (каждый бин 45°).
+        var t = 2_000L
+        // Оборот вокруг точки A: 8 пакетов на 8 курсах (каждый бин 45°).
+        // Кольцо азимута заполняется и на моменты ПРИЁМА пакетов (иначе
+        // scan.onPacket отсеет всё как «без азимута»).
+        repeat(12) { e.scanOnHeading(t++, 0.0) }
+        for (k in 0 until 8) {
+            e.scanOnHeading(t, k * 45.0)
+            t += 1_000L
+            e.onSample(beaconSample(rssi = -95 - k, snr = 10.0), nowMs = t)
+            t += 11_000L
+        }
+        // Тик публикует живой (passive) фит.
+        e.tick(nowMs = t)
+        assertTrue("пассивный результат опубликован", e.scanDebugPassiveResult)
+        assertTrue("якорь окна выставлен", e.scanDebugAnchorSet)
+
+        // Уход на ~100 м от якоря (45.0 + 0.0009° ≈ 100 м по широте).
+        e.onOwnFix(fix(45.0009, 35.0000, t))
+        assertTrue("до тика окно уже stale", e.scanDebugWindowStale())
+        t += 1_000L
+        e.tick(nowMs = t)
+
+        // Бины очищены (сброс окна): якорь переставлен, окно свежее.
+        assertEquals("бины сброшены", 0, e.scanDebugFilledBins)
+        assertTrue("окно больше не stale", !e.scanDebugWindowStale())
+        assertTrue(
+            "blindNote о сбросе модели: '${e.blindNote}'",
+            e.blindNote.startsWith("модель круга сброшена"),
+        )
+    }
+
+    /**
+     * T3 (негатив): в пределах 20 м от якоря окно НЕ сбрасывается —
+     * обычная ходьба не гасит живую модель круга.
+     */
+    @Test
+    fun passiveModelSurvivesShortWalk() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        var t = 2_000L
+        repeat(12) { e.scanOnHeading(t++, 0.0) }
+        for (k in 0 until 8) {
+            e.scanOnHeading(t, k * 45.0)
+            t += 1_000L
+            e.onSample(beaconSample(rssi = -95 - k, snr = 10.0), nowMs = t)
+            t += 11_000L
+        }
+        e.tick(nowMs = t)
+        // Ходьба 10 м — меньше гейта 20 м.
+        e.onOwnFix(fix(45.00009, 35.0000, t))
+        t += 1_000L
+        e.tick(nowMs = t)
+        assertTrue("бины не сброшены при 10 м", e.scanDebugFilledBins > 0)
+        assertTrue("окно не stale", !e.scanDebugWindowStale())
+    }
 }
