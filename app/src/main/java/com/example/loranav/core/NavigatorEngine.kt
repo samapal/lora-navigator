@@ -500,6 +500,15 @@ class NavigatorEngine {
             Log.w(TAG, "scan: пакет MQTT — в скан не идёт")
             return
         }
+
+        /* G1: координаты НЕ зависят от числа хопов и наличия rx_rssi. Позиция,
+           пришедшая через ретранслятор (обычное дело на дистанции), валидна:
+           раньше ранние return по hops/rssiDb обрывали весь пакет и фикс
+           до beacon.accept не доходил — GO_TO не включался вообще. Приём
+           позиции — сразу после фильтров selectedNode/viaMqtt; RSSI для
+           градиента/скана по-прежнему не используется при hops>0/нет rssi. */
+        s.position?.let { acceptBeaconPosition(it, nowMs) }
+
         if (s.hops > 0) {
             lastHopCount++
             Log.w(TAG, "scan: hops=${s.hops} — ретрансляция, в скан не идёт")
@@ -583,41 +592,6 @@ class NavigatorEngine {
                обрабатывает updateBlind: окно сбрасывается с честным note. */
         }
 
-        // Координаты маяка (если пришли и валидны) + кросс-валидация с сигналом.
-        // Узел БЕЗ GNSS-лока («no sats, no gps lock») часто ретранслирует
-        // stale/manual координаты: RTC синхронизирован приложением → время
-        // «свежее», sats_in_view может быть >0 (спутники видны, но нет lock).
-        // Физика не дрейфует: мощный сигнал рядом не может соответствовать
-        // фиксу в сотни километров — такой фикс отклоняем.
-        s.position?.let { pos ->
-            val fix = beacon.accept(pos, nowMs)
-            if (fix == null) {
-                /* G0: на каждом отказе beacon.accept — Log.w с полным полем позиции:
-                   в logcat видно, ПОЧЕМУ GO_TO не включается, а не «просто не определися».
-                   Log.w, не Log.d — на MIUI/LineageOS debug-логи режутся прошивкой. */
-                Log.w(
-                    TAG,
-                    "go_to: позиция маяка ОТКЛОНЕНА: ${beacon.lastRejectReason} — " +
-                        "time=${pos.timeSec} source=${pos.source} sats=${pos.sats} " +
-                        "bits=${pos.precisionBits} lat=${pos.lat} lon=${pos.lon}",
-                )
-            }
-            val o2 = own
-            val sm = smoothedRssi
-            if (fix != null && o2 != null && sm != null) {
-                val maxM = if (sm < RssiCalibration.SATURATION_DBM)
-                    calibration.distanceFrom(sm) * 8.0 + 300.0
-                else 100.0 // насыщение приёмника: цель в пределах десятков метров
-                val d = Geo.distance(o2.lat, o2.lon, fix.lat, fix.lon)
-                if (d > maxM) {
-                    beacon.rejectCurrent(
-                        "координаты маяка (%.0f км) не сходятся с сигналом (~%.0f м по RSSI) — " .format(d / 1000.0, maxM) +
-                            "узел без GNSS-лока, координата stale/manual"
-                    )
-                }
-            }
-        }
-
         // Сэмпл градиента — по метрам пути, не по времени
         val o = own
         val oLat = originLat
@@ -661,6 +635,52 @@ class NavigatorEngine {
             }
         }
         recompute(nowMs)
+    }
+
+    /**
+     * G1: приём координат маяка — НЕ зависит от hops и наличия rx_rssi.
+     * Вызывается сразу после фильтров selectedNode/viaMqtt в [onSample].
+     * Кросс-валидация (G5): координаты ↔ сигнал по lastRawS (не smoothedRssi):
+     * допуск distanceFrom(S)·20 м + 1 км (не 8× + 300 м) — маяк в 3 км при
+     * S=−100 дБм принимается; фантомный Монблан в 2582 км при −94 дБм —
+     * по-прежнему отклоняется. Насыщение приёмника — цель рядом, жёсткие 300 м.
+     */
+    private fun acceptBeaconPosition(pos: MeshPosition, nowMs: Long) {
+        lastPositionRxMs = nowMs
+        val fix = beacon.accept(pos, nowMs)
+        if (fix == null) {
+            /* G0: на каждом отказе beacon.accept — Log.w с полным полем позиции:
+               в logcat видно, ПОЧЕМУ GO_TO не включается, а не «просто не определися».
+               Log.w, не Log.d — на MIUI/LineageOS debug-логи режутся прошивкой. */
+            Log.w(
+                TAG,
+                "go_to: позиция маяка ОТКЛОНЕНА: ${beacon.lastRejectReason} — " +
+                    "time=${pos.timeSec} source=${pos.source} sats=${pos.sats} " +
+                    "bits=${pos.precisionBits} ageS=${(nowMs / 1000L - pos.timeSec).coerceAtLeast(0L)} " +
+                    "lat=${pos.lat} lon=${pos.lon}",
+            )
+            return
+        }
+        Log.w(
+            TAG,
+            "go_to: позиция принята: σ≈${"%.0f".format(fix.sigmaM)} м sats=${pos.sats} " +
+                "source=${pos.source} age=${"%.0f".format(fix.ageS)} с",
+        )
+        val o2 = own ?: return
+        // G5: кросс-валидация только по СЫРОМУ S (lastRawS) — smoothedRssi
+        // отстаёт на минуты и систематически завышает/занижает допуск.
+        val sNow = lastRawS ?: return
+        val maxM = if (sNow < RssiCalibration.SATURATION_DBM) {
+            max(2000.0, calibration.distanceFrom(sNow) * 20.0 + 1000.0)
+        } else 300.0 // насыщение приёмника: цель в пределах сотен метров
+        val d = Geo.distance(o2.lat, o2.lon, fix.lat, fix.lon)
+        if (d > maxM) {
+            beacon.rejectCurrent(
+                "координаты маяка (%.0f км) не сходятся с сигналом (~%.0f м по RSSI) — ".format(d / 1000.0, maxM) +
+                    "узел без GNSS-лока, координата stale/manual",
+            )
+            Log.w(TAG, "go_to: кросс-валидация ОТКЛОНИЛА фикс: d=${"%.0f".format(d)} м > maxM=${"%.0f".format(maxM)} м")
+        }
     }
 
     /** Запустить скан: свободный оборот, МНК-фит по всему кругу (см. [scan]). */
