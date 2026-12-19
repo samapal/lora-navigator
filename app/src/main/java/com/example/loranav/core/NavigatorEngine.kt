@@ -164,6 +164,35 @@ class NavigatorEngine {
     private var smoothedRssi: Double? = null
 
     /**
+     * Момент приёма позиции маяка (принятой beacon.accept), мс; 0 — не принималась.
+     * G0/G7: watchdog опроса позиции в сервисе.
+     */
+    var lastPositionRxMs: Long = 0L
+        private set
+
+    /**
+     * Пакеты маяка, пришедшие БЕЗ расшифрованной позиции (portNum == UNKNOWN):
+     * маяк на другом канале/PSK. Для advice «координаты не расшифровать» (G8).
+     */
+    private var encryptedFromTarget = 0
+
+    /**
+     * true — стрелка в текущем тике ведётся от ГРУБОГО собственного фикса
+     * (cell/Wi-Fi): для UI-пометки в advice и для NavState (G6).
+     */
+    private var bearingOwnCoarseUsed = false
+
+    /**
+     * Явная причина блокировки GO_TO для UI (null — GO_TO разрешён).
+     * Конкретная логика — в G4 (Δ-тест) и G2 (гейты);
+     * пока только Δ-серия — единственная действующая блокировка.
+     */
+    private fun goToBlockedReason(): String? =
+        deltaFailStreak.takeIf { it >= 2 }?.let {
+            "Δ-тест: координаты расходятся с сигналом $it раз(а) подряд"
+        }
+
+    /**
      * Последний СЫРОЙ S (дБм), дошедший до градиента — БЕЗ медианы и EMA.
      * Градиент обязан строиться по немедианному, не-EMA уровню: сглаженное
      * живёт минуты (EMA по времени) и систематически сдвигает оценку
@@ -562,6 +591,17 @@ class NavigatorEngine {
         // фиксу в сотни километров — такой фикс отклоняем.
         s.position?.let { pos ->
             val fix = beacon.accept(pos, nowMs)
+            if (fix == null) {
+                /* G0: на каждом отказе beacon.accept — Log.w с полным полем позиции:
+                   в logcat видно, ПОЧЕМУ GO_TO не включается, а не «просто не определися».
+                   Log.w, не Log.d — на MIUI/LineageOS debug-логи режутся прошивкой. */
+                Log.w(
+                    TAG,
+                    "go_to: позиция маяка ОТКЛОНЕНА: ${beacon.lastRejectReason} — " +
+                        "time=${pos.timeSec} source=${pos.source} sats=${pos.sats} " +
+                        "bits=${pos.precisionBits} lat=${pos.lat} lon=${pos.lon}",
+                )
+            }
             val o2 = own
             val sm = smoothedRssi
             if (fix != null && o2 != null && sm != null) {
@@ -1025,6 +1065,9 @@ class NavigatorEngine {
         if (scan.phase == Scan360.Phase.RUNNING) {
             return scanPrompt?.targetDeg
         }
+        /* G0: ownCoarseUsed — стрелка идёт от грубого own или от хорошего own.
+           Показывается в advice (G6/G8) и в NavState. */
+        bearingOwnCoarseUsed = own == null && ownCoarse != null
         val o = own ?: return null
         when {
             mode == NavMode.FOUND -> return null
@@ -1313,6 +1356,15 @@ class NavigatorEngine {
             scanEtaMs = scanPrompt?.etaMs ?: 0,
             scanMoving = scanPrompt?.moving ?: false,
             scanAlignErrDeg = scanPrompt?.alignErrDeg,
+            // ── G0: диагностика GO_TO ──
+            beaconRejectReason = beacon.lastRejectReason,
+            deltaFailStreak = deltaFailStreak,
+            goToBlockedReason = goToBlockedReason(),
+            positionAgeS = fix?.ageS,
+            positionSats = fix?.sats,
+            positionSource = beacon.lastPositionSource,
+            lastPositionRxMs = lastPositionRxMs,
+            ownCoarseUsed = bearingOwnCoarseUsed,
         )
     }
 

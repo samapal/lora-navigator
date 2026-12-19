@@ -32,6 +32,10 @@ class BeaconTracker {
     var lastRejectReason: String? = null
         private set
 
+    /** Источник координат последнего принятого фикса (для диагностики UI). */
+    var lastPositionSource: String? = null
+        private set
+
     fun accept(pos: MeshPosition, nowMs: Long = System.currentTimeMillis()): BeaconFix? {
         if (pos.timeSec <= 0L) {
             lastRejectReason = "GPS маяка без фиксации (time=0)"
@@ -65,6 +69,7 @@ class BeaconTracker {
             return null
         }
         lastFix = BeaconFix(pos.lat, pos.lon, sigma, ageS, pos.sats, nowMs)
+        lastPositionSource = pos.source.name
         lastRejectReason = null
         return lastFix
     }
@@ -77,7 +82,7 @@ class BeaconTracker {
     }
 
     /** При выборе другого узла история маяка сбрасывается. */
-    fun reset() { lastFix = null; lastRejectReason = null }
+    fun reset() { lastFix = null; lastRejectReason = null; lastPositionSource = null }
 
     /**
      * Отклонить только что принятый фикс внешней кросс-валидацией

@@ -216,4 +216,22 @@ data class NavState(
     val scanMoving: Boolean = false,
     /** Несовмещение курса со центром бина при ALIGN, градусы (null — не ALIGN). */
     val scanAlignErrDeg: Double? = null,
+
+    // ── G0: диагностика GO_TO — почему режим не включается ────────────────────
+    /** Причина последнего отказа beacon.accept принять позицию (null — позиция принята/нет пакетов). */
+    val beaconRejectReason: String? = null,
+    /** Серия отказов Δ-теста подряд (расхождение координат и сигнала). */
+    val deltaFailStreak: Int = 0,
+    /** Явная причина блокировки GO_TO (null — GO_TO разрешён). */
+    val goToBlockedReason: String? = null,
+    /** Возраст принятой позиции маяка, с (null — позиции не было). */
+    val positionAgeS: Double? = null,
+    /** Спутников в фиксе маяка (null — позиции не было). */
+    val positionSats: Int? = null,
+    /** Источник координат маяка (LOCAL и т.п.). */
+    val positionSource: String? = null,
+    /** Момент приёма позиции маяка, мс (0 — не принималась). */
+    val lastPositionRxMs: Long = 0L,
+    /** true — стрелка в GO_TO ведётся по грубому собственному фиксу (cell/Wi-Fi). */
+    val ownCoarseUsed: Boolean = false,
 )
