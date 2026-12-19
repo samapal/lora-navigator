@@ -508,10 +508,15 @@ class NavigatorEngine {
         /* G1: координаты НЕ зависят от числа хопов и наличия rx_rssi. Позиция,
            пришедшая через ретранслятор (обычное дело на дистанции), валидна:
            раньше ранние return по hops/rssiDb обрывали весь пакет и фикс
-           до beacon.accept не доходил — GO_TO не включался вообще. Приём
-           позиции — сразу после фильтров selectedNode/viaMqtt; RSSI для
-           градиента/скана по-прежнему не используется при hops>0/нет rssi. */
-        s.position?.let { acceptBeaconPosition(it, nowMs) }
+           до beacon.accept не доходил — GO_TO не включался вообще.
+           S из этого же пакета вычисляем ДО приёма координат: кросс-валидация
+           (G5) обязана видеть сырой уровень ТЕКУЩЕГО пакета, а не последнего
+           прямого — иначе фантом в тысячи километров при сильном сигнале
+           проходил бы по старому lastRawS. */
+        val sTrueNow = s.rssiDb?.let {
+            SignalMath.trueSignalDbm(it, s.snr, SignalMath.LONG_FAST.second)
+        }
+        s.position?.let { acceptBeaconPosition(it, nowMs, sTrueNow) }
 
         /* G8: маяк слышен, но пакеты без decoded (другой канал/PSK) — координаты
            не расшифровать. Считаем для advice; редкий лог на каждый 10-й пакет. */
@@ -522,13 +527,21 @@ class NavigatorEngine {
             }
         }
 
+        /* Фильтры RSSI-тракта: градиент/скан получают только прямые пакеты
+           с rx_rssi (hops>0 / нет rssi — режем, но координаты уже приняты). */
+
         if (s.hops > 0) {
             lastHopCount++
             Log.w(TAG, "scan: hops=${s.hops} — ретрансляция, в скан не идёт")
+            // Режим/advice пересчитываются даже без RSSI-сэмплов: пакет
+            // с координатами через ретранслятор обязан поднять GO_TO сразу,
+            // не дожидаясь следующего прямого пакета.
+            recompute(nowMs)
             return
         }
         val rssi = s.rssiDb ?: run {
             Log.w(TAG, "scan: rx_rssi отсутствует (сентинел/мусор) — в скан не идёт")
+            recompute(nowMs)
             return
         }
         // Истинная мощность сигнала S из (RSSI, SNR): гладкая формула
@@ -658,7 +671,7 @@ class NavigatorEngine {
      * S=−100 дБм принимается; фантомный Монблан в 2582 км при −94 дБм —
      * по-прежнему отклоняется. Насыщение приёмника — цель рядом, жёсткие 300 м.
      */
-    private fun acceptBeaconPosition(pos: MeshPosition, nowMs: Long) {
+    private fun acceptBeaconPosition(pos: MeshPosition, nowMs: Long, sTrueNow: Double?) {
         lastPositionRxMs = nowMs
         val fix = beacon.accept(pos, nowMs)
         if (fix == null) {
@@ -672,6 +685,7 @@ class NavigatorEngine {
                     "bits=${pos.precisionBits} ageS=${(nowMs / 1000L - pos.timeSec).coerceAtLeast(0L)} " +
                     "lat=${pos.lat} lon=${pos.lon}",
             )
+            recompute(nowMs)
             return
         }
         Log.w(
@@ -682,19 +696,37 @@ class NavigatorEngine {
         val o2 = own ?: return
         // G5: кросс-валидация только по СЫРОМУ S (lastRawS) — smoothedRssi
         // отстаёт на минуты и систематически завышает/занижает допуск.
-        val sNow = lastRawS ?: return
-        val maxM = if (sNow < RssiCalibration.SATURATION_DBM) {
-            max(2000.0, calibration.distanceFrom(sNow) * 20.0 + 1000.0)
-        } else 300.0 // насыщение приёмника: цель в пределах сотен метров
+        /* Фантомный Монблан (полевой кейс): координаты в 2582 км при −94 дБм.
+           Старый допуск distanceFrom(−94)·8+300 ≈ 2 км его отсекал, но так же
+           отсекал и законные 3 км при −100 дБм. Новый допуск — ×20 + 1 км
+           (3 км при −100: допуск ≈ 44 км — принимается), а фантом в тысячи
+           километров отсекается физическим потолком: LoRa-связь дальше
+           CROSS_CHECK_MAX_M не бывает при любом правдоподобном S. */
+        val sNow = sTrueNow ?: lastRawS ?: return
+        val maxM = minOf(
+            CROSS_CHECK_MAX_M,
+            if (sNow < RssiCalibration.SATURATION_DBM) {
+                calibration.distanceFrom(sNow) * 20.0 + 1000.0
+            } else 300.0, // насыщение приёмника: цель в пределах сотен метров
+        )
         val d = Geo.distance(o2.lat, o2.lon, fix.lat, fix.lon)
         if (d > maxM) {
             beacon.rejectCurrent(
                 "координаты маяка (%.0f км) не сходятся с сигналом (~%.0f м по RSSI) — ".format(d / 1000.0, maxM) +
                     "узел без GNSS-лока, координата stale/manual",
             )
+            // Фикс отклонён — пересчёт с пустым beacon.currentFix() обязан
+            // пройти СРАЗУ: иначе state() донесёт до UI/тестов отклонённый
+            // фикс как валидный до следующего тика 1 Гц.
+            recompute(nowMs)
             Log.w(TAG, "go_to: кросс-валидация ОТКЛОНИЛА фикс: d=${"%.0f".format(d)} м > maxM=${"%.0f".format(maxM)} м")
+            return
         }
+        /* G8/тесты: state() читает SNAPSHOT recompute — после приёма позиции
+           пересчитываем режим сразу, не дожидаясь следующего тика 1 Гц. */
+        recompute(nowMs)
     }
+
 
     /** Запустить скан: свободный оборот, МНК-фит по всему кругу (см. [scan]). */
     fun startScan360(nowMs: Long = System.currentTimeMillis()) {
@@ -863,6 +895,9 @@ class NavigatorEngine {
         // систематически смещены; считаем серию отказов только по калиброванной.
         deltaFailStreak = when {
             deltaDb == null || !calibration.isCalibrated -> 0
+            // Порог по КАЖДОМУ пересчёту (recompute идёт и на тике 1 Гц):
+            // одна и та же расходящаяся позиция даёт серию отказов быстрее,
+            // чем пакеты (раз в 12 с) — блокировка наступает за ~3 с.
             abs(deltaDb!!) > DELTA_TOL_DB -> deltaFailStreak + 1
             else -> 0
         }
@@ -1461,6 +1496,15 @@ class NavigatorEngine {
 
         /** G2: порог σ координат маяка для GO_TO, м. */
         const val GO_TO_SIGMA_M = 100.0
+
+        /**
+         * G5: физический потолок кросс-валидации координат ↔ сигнал, м.
+         * Дальше при любом правдоподобном S связь невозможна — фикс
+         * stale/manual (фантомный Монблан 2582 км при −94 дБм). 25 км:
+         * допуск G5 distanceFrom(−94)·20+1000 ≈ 103 км сам по себе фантома
+         * в тысячи километров не отсекает — потолок и есть та защита.
+         */
+        const val CROSS_CHECK_MAX_M = 25_000.0
 
         /** G4: допуск |Δ| (дБ) Δ-теста на некалиброванной... по калиброванной модели. */
         const val DELTA_TOL_DB = 15.0
