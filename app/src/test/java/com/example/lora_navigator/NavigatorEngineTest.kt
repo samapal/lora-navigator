@@ -391,4 +391,76 @@ class NavigatorEngineTest {
             com.example.loranav.core.Geo.angularDistance(before, after!!) <= 180.0,
         )
     }
+
+    // ── T1.1: единый хват (пеленгатор прижат к груди) в текстах подсказок ──
+
+    /**
+     * RUNNING-ветка blindAdvice: подсказка скана описывает единый хват
+     * (прижат к груди, антенна вертикально, поворот корпусом, смещение вбок)
+     * и НЕ содержит «вытянутая рука» / «горизонтально».
+     */
+    @Test
+    fun runningScanAdviceUsesChestGrip() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        e.startDebugScan(2_000L)
+        e.tick(nowMs = 3_000L)
+        val advice = e.state().advice
+        assertTrue("RUNNING-подсказка про грудь: '$advice'", advice.contains("прижат к груди"))
+        assertTrue("антенна вертикально: '$advice'", advice.contains("антенна вертикально"))
+        assertTrue("поворот корпусом: '$advice'", advice.contains("поворот всем корпусом"))
+        assertTrue("смещение вбок 20–30 см: '$advice'", advice.contains("20–30 см вбок"))
+        assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
+        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+    }
+
+    /**
+     * NEEDS_SCAN-ветка blindAdviceText: инструкции скана — единый хват,
+     * положение крепления не меняется весь сеанс.
+     */
+    @Test
+    fun needsScanAdviceUsesChestGrip() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        // Без own-фикса и без движения — blindActive (fix == null), фаза NEEDS_SCAN.
+        e.onSample(beaconSample(rssi = -100), nowMs = 2_000L)
+        e.tick(nowMs = 3_000L)
+        val advice = e.state().advice
+        assertTrue("NEEDS_SCAN про грудь: '$advice'", advice.contains("прижат к груди"))
+        assertTrue("крепление не менять: '$advice'", advice.contains("положение крепления не менять"))
+        assertTrue("смещение вбок: '$advice'", advice.contains("20–30 см вбок"))
+        assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
+        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+    }
+
+    /**
+     * GRADIENT-ветка buildAdvice (ходьба/градиент): подсказка не содержит
+     * запрещённых формулировок старого хвата («вытянутая рука»/«горизонтально»);
+     * при попадании в ветку GRADIENT — единый хват «весь сеанс».
+     */
+    @Test
+    fun gradientAdviceUsesChestGrip() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        var t = 2_000L
+        for (i in 0 until 4) {
+            t += 12_000L
+            e.onOwnFix(fix(45.0000 + i * 0.00018, 35.0000, t))
+            e.onSample(beaconSample(rssi = -100 + i * 2, snr = 10.0), nowMs = t)
+            e.tick(nowMs = t)
+        }
+        val advice = e.state().advice
+        // Позиции маяка нет → advice идёт через blind/GRADIENT-ветки; в любом
+        // случае запрещённых формулировок старого хвата быть не может.
+        assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
+        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+        // Прямая проверка ветки GRADIENT: если до неё дошли — хват единый.
+        if (advice.startsWith("ГРАДИЕНТ")) {
+            assertTrue("градиент про грудь: '$advice'", advice.contains("прижат к груди"))
+            assertTrue("весь сеанс: '$advice'", advice.contains("весь сеанс"))
+        }
+    }
 }
