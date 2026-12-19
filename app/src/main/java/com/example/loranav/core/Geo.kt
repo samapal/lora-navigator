@@ -1,5 +1,6 @@
 package com.example.loranav.core
 
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -50,5 +51,17 @@ object Geo {
     /** Круговая величина модуля разницы двух углов, 0..180. */
     fun angularDistance(a: Double, b: Double): Double = kotlin.math.abs(angleDiff(a, b))
 
-    fun hypot(x: Double, y: Double): Double = hypot(x, y)
+    /**
+     * Гипотенуза. Реализация НЕ делегирует stdlib.hypot (имя同一个 объекта):
+     * ранняя версия вызывала сама себя — бесконечная рекурсия → StackOverflow.
+     */
+    fun hypot(x: Double, y: Double): Double {
+        val ax = abs(x); val ay = abs(y)
+        return when {
+            ax == 0.0 -> ay
+            ay == 0.0 -> ax
+            ax >= ay -> ax * sqrt(1.0 + (ay / ax) * (ay / ax))
+            else -> ay * sqrt(1.0 + (ax / ay) * (ax / ay))
+        }
+    }
 }

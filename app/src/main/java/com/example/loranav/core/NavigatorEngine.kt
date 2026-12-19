@@ -120,6 +120,19 @@ class NavigatorEngine {
     private val blindLocator = BlindLocator()
 
     /**
+     * Журнал пространственных замеров (T8): «когда, где, куда смотрел,
+     * что слышал». Наполняется на каждом пакете маяка с GNSS-фиксом;
+     * [SpatialLocator] строит по нему оценку координат цели из ходьбы.
+     */
+    private val spatialLog = SpatialLog()
+
+    /**
+     * Оценка цели по журналу ходьбы (T8); null — гейт не пройден
+     * (<20 точек или база <50 м). Кандидат слепого арбитража (T4).
+     */
+    private var spatialFix: SpatialLocator.Fix? = null
+
+    /**
      * true — принудительный слепой режим: азимут ведётся по сигналу/сканам,
      * GPS-координаты маяка игнорируются (кнопка «ПОИСК БЕЗ КООРДИНАТ»).
      */
@@ -297,6 +310,15 @@ class NavigatorEngine {
     /** Prompt текущего прогона — тесты «стоп-и-смотри». */
     val scanPromptDebug: Scan360.Prompt? get() = scanPrompt
 
+    /** Пространственная оценка цели (T8) — тесты/диагностика. */
+    val spatialFixDebug: SpatialLocator.Fix? get() = spatialFix
+
+    /** Записать точку журнала и пересчитать оценку (тест T8). */
+    fun addSpatialSampleDebug(tMs: Long, lat: Double, lon: Double, sDb: Double) {
+        spatialLog.add(SpatialLog.Entry(tMs, lat, lon, headingDeg, sDb))
+        spatialFix = SpatialLocator.estimate(spatialLog.snapshot(), n = calibration.n)
+    }
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -372,6 +394,9 @@ class NavigatorEngine {
         scanPrompt = null
         rayFix.clear()
         raySolution = null
+        spatialLog.clear()
+        spatialFix = null
+        lastSpatialFixMs = 0L
         smoothedRssi = null
         rawWindow.clear()
         lastRawS = null
@@ -468,6 +493,15 @@ class NavigatorEngine {
            используются» упирается именно сюда: сглаженное живёт минуты. */
         rawS = sTrue
         rawSAtMs = nowMs
+
+        /* T8: журнал пространственных замеров — «когда, где, курс, S».
+           Только при GNSS-фиксе телефона (own): без координат точка
+           бесполезна для МНК. Пересчёт оценки — в tick (рейт-лимит). */
+        own?.let { o3 ->
+            spatialLog.add(
+                SpatialLog.Entry(nowMs, o3.lat, o3.lon, headingDeg, sTrue),
+            )
+        }
 
         /* Медиана перед EMA: одиночный всплеск (насыщение, multipath) не должен
            дёргать шкалу и режимы. В blind-режиме — медиана-1: окно RAW_WINDOW=3
@@ -681,7 +715,34 @@ class NavigatorEngine {
     /** Периодический пересчёт (старение фикса маяка и т.п.). */
     fun tick(nowMs: Long = System.currentTimeMillis()) {
         tickScan(nowMs)
+        recomputeSpatial(nowMs)
         recompute(nowMs)
+    }
+
+    /** Момент последнего пересчёта пространственной оценки, мс (рейт-лимит). */
+    private var lastSpatialFixMs = 0L
+
+    /**
+     * T8: пересчёт пространственной оценки цели из журнала ходьбы.
+     * Рейт-лимит 30 с: сетка МНК тяжёлая, а журнал меняется медленно
+     * (пакет маяка раз в 12 с). Гейт (≥20 точек, база ≥50 м) внутри
+     * [SpatialLocator] — при недоборе spatialFix гаснет.
+     */
+    private fun recomputeSpatial(nowMs: Long) {
+        if (nowMs - lastSpatialFixMs < SPATIAL_FIX_INTERVAL_MS) return
+        lastSpatialFixMs = nowMs
+        val prev = spatialFix
+        spatialFix = SpatialLocator.estimate(spatialLog.snapshot(), n = calibration.n)
+        if (spatialFix != null && prev == null) {
+            val o3 = own
+            val brg = o3?.let { Geo.bearing(it.lat, it.lon, spatialFix!!.lat, spatialFix!!.lon) }
+            Log.w(
+                TAG,
+                "spatial-fix: φ=${brg?.let { "%.0f".format(it) } ?: "—"}° " +
+                    "σ=${"%.0f".format(spatialFix!!.sigmaM)} м " +
+                    "(точек=${spatialFix!!.usedPoints} база=${"%.0f".format(spatialFix!!.baseSpreadM)} м)",
+            )
+        }
     }
 
     /**
@@ -927,7 +988,16 @@ class NavigatorEngine {
                 (estM ?: Double.MAX_VALUE) <= GRADIENT_CONE_M &&
                 !(wedgeBearing != null && Geo.angularDistance(grad.bearingDeg, wedgeBearing!!) < 90.0)
             val gradBrg = if (gradOk) grad.bearingDeg else null
-            val chosen = fixBrg ?: scanBrg ?: gradBrg ?: rec.bearingDeg
+            /* 4. ПРОСТРАНСТВЕННЫЙ ОЦЕНЩИК (T8): координаты цели из журнала
+               ходьбы (МНК log-distance). Кандидат НИЖЕ лучей и скана: оценка
+               строится по той же физике, что и градиент, но на длинной базе —
+               надёжна при обходе парка по диагоналям, где RayFix вырожден.
+               Гейт качества: σ ≤ 150 м (как у лучей). */
+            val spatialOk = spatialFix != null && spatialFix!!.sigmaM <= 150.0
+            val spatialBrg = if (spatialOk && o != null) {
+                Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
+            } else null
+            val chosen = fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: rec.bearingDeg
             blindArrowActive = chosen != null
             return chosen
         }
@@ -1257,6 +1327,9 @@ class NavigatorEngine {
 
         /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
         const val GRADIENT_RAY_INTERVAL_MS = 30_000L
+
+        /** Рейт-лимит пересчёта пространственной оценки (T8), мс. */
+        const val SPATIAL_FIX_INTERVAL_MS = 30_000L
 
         /** Азимут считается «изменившимся» при сдвиге больше этого порога, градусы. */
         const val HEADING_CHANGE_DEG = 2.0
