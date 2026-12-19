@@ -303,6 +303,12 @@ class NavigatorEngine {
     /** Заполненные бины пассивного окна — для теста сброса. */
     val scanDebugFilledBins: Int get() = scan.filledBins()
 
+    /** Порог старения пассивного окна (max(20, acc·1.5)) — тесты T1.3. */
+    val scanDebugDriftThresholdM: Double get() = scan.driftThresholdM
+
+    /** Точность GNSS якоря пассивного окна — тесты T1.3. */
+    val scanDebugWindowAccuracyM: Float get() = scan.windowAccuracyM
+
     /** Позиционное старение окна от текущей own — для теста сброса. */
     fun scanDebugWindowStale(): Boolean {
         val o = own ?: return false
@@ -408,6 +414,21 @@ class NavigatorEngine {
             return
         }
         ownCoarse = null
+        /* T1.3 (порядок важен): сначала сброс пассивного окна по ушедшему фиксу
+           (механика T3, честный note), ПОТОМ якорь тянется за новым фиксом.
+           noteWindowPosition перетягивает якорь только дальше ANCHOR_SNAP_M,
+           так что дрейф в пределах snap-порога остаётся измеримым. */
+        if (scan.collecting) {
+            val prev = own
+            if (mode != NavMode.FOUND && prev != null &&
+                scan.result?.passive == true && scan.windowStale(f.lat, f.lon)
+            ) {
+                scan.startCollecting(nowMs = f.tsMs, keepResult = false, lat = f.lat, lon = f.lon)
+                blindNote = "модель круга сброшена: ушли >${"%.0f".format(scan.driftThresholdM)} м — доберите оборотом"
+                Log.w(TAG, "passive-reset(fix): ушли от якоря окна >${"%.0f".format(scan.driftThresholdM)} м — бины очищены")
+            }
+            scan.noteWindowPosition(f.lat, f.lon, f.accuracyM)
+        }
         own = f
         if (originLat == null) {
             originLat = f.lat
@@ -447,7 +468,19 @@ class NavigatorEngine {
         // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
         encryptedFromTarget = 0
         // Смена маяка = другая картина круга: пассивное окно чистое.
-        if (!blindMode) scan.stopCollecting()
+        if (!blindMode) {
+            scan.stopCollecting()
+        } else if (scan.collecting) {
+            /* T1.3: blind-режим сохраняем — окно НЕ глушим, а переякориваем
+               на текущую позицию с очисткой бинов (другой маяк — другая
+               картина круга; бины старого маяка в новый не переходят). */
+            val o = own
+            scan.startCollecting(
+                lat = o?.lat ?: Double.NaN,
+                lon = o?.lon ?: Double.NaN,
+                accuracyM = o?.accuracyM ?: 0f,
+            )
+        }
     }
 
     /**
@@ -461,7 +494,11 @@ class NavigatorEngine {
             // пакета маяка (с привязкой к GNSS-фиксу телефона) без СКАН 360.
             // Координаты окна — точка привязки для позиционного старения.
             val o = own
-            scan.startCollecting(lat = o?.lat ?: Double.NaN, lon = o?.lon ?: Double.NaN)
+            scan.startCollecting(
+                lat = o?.lat ?: Double.NaN,
+                lon = o?.lon ?: Double.NaN,
+                accuracyM = o?.accuracyM ?: 0f,
+            )
         } else {
             scan.stopCollecting()
             blindPhase = null
@@ -1059,9 +1096,10 @@ class NavigatorEngine {
            Проверка на каждом recompute: сработала — один раз, дальше окно
            свежее (якорь = текущая own). */
         if (scan.result?.passive == true && o != null && scan.windowStale(o.lat, o.lon)) {
+            val thrM = scan.driftThresholdM
             scan.startCollecting(nowMs, keepResult = false, lat = o.lat, lon = o.lon)
-            blindNote = "модель круга сброшена: ушли >20 м — доберите оборотом"
-            Log.w(TAG, "passive-reset: ушли от якоря окна >${"%.0f".format(Scan360.PASSIVE_DRIFT_M)} м — бины очищены")
+            blindNote = "модель круга сброшена: ушли >${"%.0f".format(thrM)} м — доберите оборотом"
+            Log.w(TAG, "passive-reset: ушли от якоря окна >${"%.0f".format(thrM)} м — бины очищены")
         }
 
         val scanR = scan.result

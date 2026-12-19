@@ -187,15 +187,27 @@ class Scan360(val cfg: Config = Config()) {
     val collectAnchorLon: Double get() = collectLon
 
     /**
-     * Порог позиционного старения пассивного окна, м — [PASSIVE_DRIFT_M].
-     *
-     * Жёсткий критерий позиционной целостности: модель круга снимается
-     * вокруг ТОЧКИ ПРИВЯЗКИ; ушли дальше — φ относится к другому месту,
-     * окно сбрасывается движком (не тянется молча). Более мягкий порог
-     * (150 м) раньше маскировал этот сдвиг: бины «старой» локации
-     * усреднялись с «новой» — систематическая ошибка пеленга 40–85 м.
+     * Точность GNSS-фикса, с которым якорь окна последний раз выставлялся.
+     * T1.3: порог старения динамический — [driftThresholdM]; 0 — точность
+     * неизвестна (работает жёсткий минимум [PASSIVE_DRIFT_M]).
      */
-    val collectMaxDriftM: Double = PASSIVE_DRIFT_M
+    var windowAccuracyM: Float = 0f
+        private set
+
+    /**
+     * Порог позиционного старения пассивного окна, м (T1.3):
+     * `max(PASSIVE_DRIFT_M, windowAccuracyM · ACC_DRIFT_FACTOR)`.
+     * В подлеске точность GNSS 20–30 м: жёсткие 20 м сбрасывали окно на
+     * шуме стояния, хотя реальной привязки к месту не было. Механика
+     * сброса (движок, честный note) не меняется — только величина порога.
+     */
+    val driftThresholdM: Double
+        get() = maxOf(PASSIVE_DRIFT_M, windowAccuracyM.toDouble() * ACC_DRIFT_FACTOR)
+
+    /**
+     * Жёсткий минимум порога старения — [PASSIVE_DRIFT_M]; см. [driftThresholdM].
+     */
+    val collectMaxDriftM: Double get() = PASSIVE_DRIFT_M
 
     /**
      * Включить пассивный сбор. По умолчанию окно чистое; [keepResult]=true —
@@ -209,16 +221,19 @@ class Scan360(val cfg: Config = Config()) {
         keepResult: Boolean = false,
         lat: Double = Double.NaN,
         lon: Double = Double.NaN,
+        accuracyM: Float = 0f,
     ) {
         collecting = true
         if (!keepResult) {
             result = null
             abortReason = null
             saturatedCount = 0; rejectedCount = 0
+            windowAccuracyM = 0f
             samples.forEach { it.clear() }
         }
         collectStartMs = nowMs
         collectLat = lat; collectLon = lon
+        if (accuracyM > 0f) windowAccuracyM = accuracyM
     }
 
     /** Выключить пассивный сбор и очистить окно. */
@@ -226,6 +241,7 @@ class Scan360(val cfg: Config = Config()) {
         collecting = false
         result = null
         saturatedCount = 0; rejectedCount = 0
+        windowAccuracyM = 0f
         samples.forEach { it.clear() }
         collectStartMs = nowMs
         collectLat = Double.NaN; collectLon = Double.NaN
@@ -237,10 +253,13 @@ class Scan360(val cfg: Config = Config()) {
      * Без координат окна (NaN) или точки привязки — false (не стареем).
      */
     fun windowStale(lat: Double?, lon: Double?): Boolean {
+        // Якорь не выставлен (NaN): при collecting якорь ЕДЕТ за фиксами
+        // (noteWindowPosition в onOwnFix, T1.3) — окно по дрейфу не стареет;
+        // при !collecting позиционная проверка к passive-результату неприменима.
         if (collectLat.isNaN() || collectLon.isNaN()) return false
         if (lat == null || lon == null) return false
         val d = Geo.distance(collectLat, collectLon, lat, lon)
-        return d > collectMaxDriftM
+        return d > driftThresholdM
     }
 
     /**
@@ -251,11 +270,24 @@ class Scan360(val cfg: Config = Config()) {
      * просто шёл прямо и бины продолжали копиться — стрелка гасла без причины.
      * Вызывается движком на каждом пакете пассивного сбора.
      */
-    fun noteWindowPosition(lat: Double?, lon: Double?) {
+    /**
+     * Перепривязка якоря пассивного окна (T1.3): движок вызывает на каждом
+     * ХОРОШЕМ GNSS-фиксе во время collecting — якорь следует за позицией,
+     * а точность фикса задаёт динамический порог [driftThresholdM].
+     */
+    fun noteWindowPosition(lat: Double?, lon: Double?, accuracyM: Float = 0f) {
         if (!collecting) return
         if (lat == null || lon == null) return
-        collectLat = lat
-        collectLon = lon
+        if (accuracyM > 0f) windowAccuracyM = accuracyM
+        // Перетягиваем якорь ТОЛЬКО когда ушли дальше ANCHOR_SNAP_M: в пределах
+        // snap-порога бины — та же локация, а дрейф от СТАРОГО якоря остаётся
+        // измеримым (иначе якорь, едущий за каждым фиксом, обнулил бы сброс).
+        val anchorSet = !collectLat.isNaN() && !collectLon.isNaN()
+        val near = anchorSet && Geo.distance(collectLat, collectLon, lat, lon) <= ANCHOR_SNAP_M
+        if (!anchorSet || !near) {
+            collectLat = lat
+            collectLon = lon
+        }
     }
 
     private val samples = Array(binCount) { mutableListOf<Double>() }
@@ -850,6 +882,18 @@ class Scan360(val cfg: Config = Config()) {
          * смешивались с «новой» — систематическая ошибка пеленга.
          */
         const val PASSIVE_DRIFT_M = 20.0
+
+        /** T1.3: множитель порога старения от точности GNSS: max(20, acc·1.5). */
+        const val ACC_DRIFT_FACTOR = 1.5
+
+        /**
+         * T1.3: если якорь пассивного окна притянут к текущему фиксу ближе
+         * [ANCHOR_SNAP_M], бины СЧИТАЮТСЯ ПРИНАДЛЕЖАЩИМИ ТЕКУЩЕЙ ЛОКАЦИИ —
+         * сброс не нужен. Порог заведомо выше шума стояния (accuracy·1.5 при
+         * GNSS ≤ 30 м даёт ≤ 45 м), но на порядок меньше реального обхода:
+         * «уход на 100+ м» по-прежнему сбрасывает окно с честным note.
+         */
+        const val ANCHOR_SNAP_M = 50.0
 
         /**
          * Решить 3×3 систему M·x = rhs методом Гаусса с partial pivoting.

@@ -5,8 +5,10 @@ import com.example.loranav.core.MeshPosition
 import com.example.loranav.core.MeshSample
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.OwnFix
+import com.example.loranav.core.Scan360
 import com.example.loranav.core.RayFix
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -149,14 +151,14 @@ class NavigatorEngineTest {
         assertTrue("якорь окна выставлен", e.scanDebugAnchorSet)
 
         // Уход на ~100 м от якоря (45.0 + 0.0009° ≈ 100 м по широте).
+        // T1.3: сброс по дрейфу выполняется в onOwnFix (до перетягивания якоря) —
+        // бины очищены и note выставлены уже на момент приёма ушедшего фикса.
         e.onOwnFix(fix(45.0009, 35.0000, t))
-        assertTrue("до тика окно уже stale", e.scanDebugWindowStale())
+        assertEquals("бины сброшены на ушедшем фиксе", 0, e.scanDebugFilledBins)
+        assertTrue("окно больше не stale", !e.scanDebugWindowStale())
         t += 1_000L
         e.tick(nowMs = t)
-
-        // Бины очищены (сброс окна): якорь переставлен, окно свежее.
-        assertEquals("бины сброшены", 0, e.scanDebugFilledBins)
-        assertTrue("окно больше не stale", !e.scanDebugWindowStale())
+        assertTrue("окно стабильно свежее после тика", !e.scanDebugWindowStale())
         assertTrue(
             "blindNote о сбросе модели: '${e.blindNote}'",
             e.blindNote.startsWith("модель круга сброшена"),
@@ -462,5 +464,78 @@ class NavigatorEngineTest {
             assertTrue("градиент про грудь: '$advice'", advice.contains("прижат к груди"))
             assertTrue("весь сеанс: '$advice'", advice.contains("весь сеанс"))
         }
+    }
+    // ── T1.3: динамический порог дрейфа пассивного окна ────────────────────
+
+    /**
+     * acc = 25 м: порог = max(20, 25·1.5) = 37.5 м. Ключ T1.3: дрейф 30 м
+     * при жёстких 20 м раньше сбрасывал окно — теперь 30 м НЕ сбрасывает.
+     * Движковый сценарий: уход 30 м при acc 25 — окно живо и после тика.
+     */
+    @Test
+    fun driftThresholdScalesWithAccuracy() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(OwnFix(45.0000, 35.0000, accuracyM = 25f, speedMps = 0f, tsMs = 1_000L))
+        e.setBlindMode(true)
+        var t = e.rotateFullCircle(2_000L)
+        e.tick(nowMs = t)
+        assertEquals("точность окна = 25 м", 25.0, e.scanDebugWindowAccuracyM.toDouble(), 1e-6)
+        assertEquals("порог = 37.5 м", 37.5, e.scanDebugDriftThresholdM, 1e-6)
+
+        // Уход 30 м: < 37.5 м порога — окно живо (при жёстких 20 м сбросилось бы).
+        e.onOwnFix(OwnFix(45.00027, 35.0000, accuracyM = 25f, speedMps = 0f, tsMs = t))
+        t += 1_000L
+        e.tick(nowMs = t)
+        assertTrue("30 м при acc 25 — окно живо после тика", !e.scanDebugWindowStale())
+        assertTrue("бины не сброшены на 30 м", e.scanDebugFilledBins > 0)
+        assertTrue("note о сбросе НЕ выставлен", !e.blindNote.contains("сброшена"))
+    }
+
+    /**
+     * Точность неизвестна (acc не сообщался) — жёсткий минимум 20 м:
+     * старый инвариант не сломан.
+     */
+    @Test
+    fun driftThresholdFallsBackToHardMinimum() {
+        val s = Scan360(Scan360.Config())
+        s.startCollecting(nowMs = 1_000L, lat = 45.0, lon = 35.0)
+        assertEquals("без точности — жёсткие 20 м", 20.0, s.driftThresholdM, 1e-9)
+        // 10 м — живо, 30 м — stale (0.00027° ≈ 30 м).
+        assertFalse("10 м — не stale", s.windowStale(45.00009, 35.0))
+        assertTrue("30 м — stale", s.windowStale(45.00027, 35.0))
+    }
+
+    /**
+     * noteWindowPosition с точностью задаёт динамический порог;
+     * без точности (старый вызов) — порог остаётся 20 м.
+     */
+    @Test
+    fun noteWindowPositionCarriesAccuracy() {
+        val s = Scan360(Scan360.Config())
+        s.startCollecting(nowMs = 1_000L, lat = 45.0, lon = 35.0)
+        s.noteWindowPosition(45.0001, 35.0, accuracyM = 30f)
+        assertEquals("порог = 45 м", 45.0, s.driftThresholdM, 1e-9)
+        assertFalse("40 м при пороге 45 — живо", s.windowStale(45.00036, 35.0))
+        assertTrue("60 м при пороге 45 — stale", s.windowStale(45.00054, 35.0))
+    }
+
+    /**
+     * Смена маяка при включённом blind-режиме: окно НЕ глушится (collecting
+     * остаётся), но бины очищены (другая картина круга) — «окно чистое».
+     */
+    @Test
+    fun nodeSwitchInBlindModeResetsWindowBins() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        var t = e.rotateFullCircle(2_000L)
+        e.tick(nowMs = t)
+        assertTrue("бины накоплены до смены маяка", e.scanDebugFilledBins > 0)
+
+        e.resetForNode()
+        assertTrue("окно живо после смены маяка в blind", e.scanDebugAnchorSet)
+        assertEquals("бины очищены", 0, e.scanDebugFilledBins)
     }
 }
