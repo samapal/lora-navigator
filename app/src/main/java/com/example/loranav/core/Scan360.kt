@@ -89,6 +89,21 @@ class Scan360(val cfg: Config = Config()) {
         val direction: Int = +1,
         /** Плановый период пинга маяка, мс — база арифметики стоянки (K+1)×12 с. */
         val pingPeriodMs: Long = 12_000,
+        /**
+         * T1.4: компенсация задержки rx, мс. RssiPkt — усреднение по пакету:
+         * эффективный момент ≈ конец приёма − T_air/2 (LONG_FAST T_air ≈ 0.58 с
+         * → ≈0.29 с) + BLE-доставка 0.1–0.2 с ≈ 0.4–0.5 с. Курс для атрибуции
+         * бина берётся в момент `rxMs − rxLatencyOffsetMs`. Дефолт 0 — старые
+         * тесты не меняют семантику; боевой конфиг движка передаёт 550 мс.
+         */
+        val rxLatencyOffsetMs: Long = 0L,
+        /**
+         * T1.4: ω-гейт пассивного сбора, °/с. При быстром вращении корпуса
+         * уровень в пакете — среднее по разным направлениям: такой сэмпл не
+         * кладётся в бин (счётчик [rejectedFastRotation]). В paced-HOLD гейт
+         * НЕ применяется: там пользователь замирает по команде стрелки.
+         */
+        val omegaGateDps: Double = 15.0,
     ) {
         /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
         val saturationEnabled: Boolean get() = !saturateDb.isNaN()
@@ -305,6 +320,9 @@ class Scan360(val cfg: Config = Config()) {
     /** Сколько пакетов отсеяно отсутствием азимута (компас молчит). */
     var noHeadingCount = 0; private set
 
+    /** T1.4: сколько сэмплов пассивного окна отсеяно ω-гейтом (быстрое вращение). */
+    var rejectedFastRotation = 0; private set
+
     // ── P3: состояние ведомого равномерного оборота (MOVE → ALIGN → HOLD) ────
 
     /** Порядок обхода бинов: старт от ближайшего к курсу, далее шагом [Config.direction]. */
@@ -461,7 +479,10 @@ class Scan360(val cfg: Config = Config()) {
             return
         }
         consecutiveSat = 0
-        val h = headingAt(rxTimeMs)
+        /* T1.4: курс — в момент РАДИОПРИЁМА, а не доставки по BLE: эффективный
+           момент пакета ≈ rxTimeMs − rxLatencyOffsetMs. headingAt при
+           недостоточной истории фолбечится на самый ранний сэмпл кольца. */
+        val h = headingAt(rxTimeMs - cfg.rxLatencyOffsetMs)
         if (h == null) {
             // Пакет принят, но азимута нет — замер неатрибуируем. Считаем:
             // иначе «компас молчит» выглядит как «маяк молчит».
@@ -496,7 +517,17 @@ class Scan360(val cfg: Config = Config()) {
             saturatedCount++
             return
         }
-        val h = headingAt(rxTimeMs)
+        // T1.4: курс в момент радиоприёма (компенсация T_air/2 + BLE).
+        val rxMs = rxTimeMs - cfg.rxLatencyOffsetMs
+        /* T1.4: ω-гейт — при быстром вращении уровень пакета усреднён по
+           разным направлениям, бин такому замеру не доверяем. Считаем ω по
+           кольцу азимута на интервале 300–600 мс вокруг rxMs. */
+        val omega = omegaAt(rxMs)
+        if (omega != null && abs(omega) > cfg.omegaGateDps) {
+            rejectedFastRotation++
+            return
+        }
+        val h = headingAt(rxMs)
         if (h == null) { noHeadingCount++; return }
         val bin = binOf(h)
         /* Outlier-гейт — по ПРЕДСКАЗАНИЮ МОДЕЛИ для этого угла, а не по
@@ -852,6 +883,43 @@ class Scan360(val cfg: Config = Config()) {
     private fun median(v: List<Double>): Double {
         val s = v.sorted(); val m = s.size / 2
         return if (s.size % 2 == 1) s[m] else (s[m - 1] + s[m]) / 2
+    }
+
+    /**
+     * Угловая скорость курса (°/с) в момент [ts] по кольцу азимута: пара
+     * сэмплов на интервале 300–600 мс вокруг ts. null — истории не хватает
+     * (гейт молчит: лучше принять сэмпл, чем глохнуть без данных).
+     */
+    private fun omegaAt(ts: Long): Double? {
+        if (ring.size < 2) return null
+        val spanLo = 300L
+        val spanHi = 600L
+        var a: Pair<Long, Double>? = null
+        var b: Pair<Long, Double>? = null
+        for (s in ring) {
+            if (s.first <= ts && ts - s.first in spanLo..spanHi) {
+                a = s; break
+            }
+        }
+        if (a == null) {
+            // Точного попадения нет — берём пару вокруг ts с минимальным |Δt| в допуске.
+            var best = spanHi
+            for (i in 1 until ring.size) {
+                val p = ring[i - 1]; val q = ring[i]
+                val mid = (p.first + q.first) / 2
+                val d = abs(ts - mid)
+                if (d <= best && q.first - p.first in 50..1_500) { best = d; a = p; b = q }
+            }
+        } else {
+            b = ring.firstOrNull { it.first > a!!.first }
+        }
+        val (t1, d1) = a ?: return null
+        val (t2, d2) = b ?: return null
+        val dtS = (t2 - t1).toDouble() / 1000.0
+        if (dtS <= 0.0) return null
+        var dd = d2 - d1
+        if (dd > 180) dd -= 360; if (dd < -180) dd += 360
+        return dd / dtS
     }
 
     private fun headingAt(ts: Long): Double? {

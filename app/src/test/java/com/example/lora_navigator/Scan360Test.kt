@@ -761,4 +761,92 @@ class Scan360Test {
     private fun ang(a: Double, b: Double): Double {
         val d = kotlin.math.abs(a - b) % 360; return if (d > 180) 360 - d else d
     }
+    // ── T1.4: компенсация задержки rx + ω-гейт пассивного сбора ────────────
+
+    /**
+     * Плотное кольцо азимута (шаг 100 мс) и rx-пакет через 3 с: headingAt
+     * фолбечится на ring.first()/ring.last(), когда история короче offset —
+     * сэмпл кладётся, noHeading не растёт.
+     */
+    @Test fun `rx offset falls back to earliest ring sample`() {
+        val cfgOff = cfg().copy(rxLatencyOffsetMs = 550L)
+        val scan = Scan360(cfgOff)
+        scan.startCollecting(0L, lat = 45.0, lon = 35.0)
+        // Плотное стояние: 30 сэмплов курса с шагом 100 мс (ω = 0).
+        var t = 0L
+        repeat(30) { scan.onHeading(t, 100.0); t += 100L }
+        val before = scan.noHeadingCount
+        // rx = 3000 мс: момент приёма 2450 мс — внутри кольца, курс есть.
+        scan.onPacket(3_000L, rssi(100.0))
+        assertEquals("сэмпл не отброшен за нехваткой истории", before, scan.noHeadingCount)
+        assertEquals("бин пополнен", 1, scan.filledBins())
+    }
+
+    /**
+     * headingAt с offset: курс берётся в rxMs − offset, а не в rxMs.
+     * Кольцо: до 1000 мс — 45°, после — 100°; rx = 1500 мс, offset = 550 →
+     * момент 950 мс → курс 45° (бин 1), а не 100° (бин 2).
+     */
+    @Test fun `rx offset shifts attribution moment`() {
+        val cfgOff = cfg().copy(rxLatencyOffsetMs = 550L)
+        val scan = Scan360(cfgOff)
+        scan.startCollecting(0L, lat = 45.0, lon = 35.0)
+        var t = 0L
+        repeat(10) { scan.onHeading(t, 45.0); t += 100L }   // 0..900 мс — 45°
+        repeat(10) { scan.onHeading(t, 100.0); t += 100L }  // 1000..1900 — 100°
+        // rx = 1200 → момент 650 мс → курс 45° → бин 1 (0-based: 45..90°).
+        // Без offset атрибуция была бы по 1200 мс → курс 100° → бин 2.
+        scan.onPacket(1_200L, rssi(45.0))
+        assertEquals("бины не отброшены", 0, scan.noHeadingCount)
+        assertEquals("сэмпл НЕ в бине 2 (100°)", 0, scan.sampleCountOf(2))
+        assertEquals("сэмпл в бине 1 (45°)", 1, scan.sampleCountOf(1))
+        assertEquals("один бин пополнен", 1, scan.filledBins())
+    }
+
+    /**
+     * Вращение 30 °/с в пассивном сборе: |ω| > omegaGateDps (15) — сэмпл
+     * отсеивается, счётчик rejectedFastRotation растёт, бины не пополняются.
+     */
+    @Test fun `passive omega gate rejects fast rotation`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t, lat = 45.0, lon = 35.0)
+        // Плотное кольцо: вращение 30 °/с (шаг 3° каждые 100 мс), ω ≈ 30 > 15.
+        var h = 0.0
+        repeat(30) { scan.onHeading(t, h); t += 100L; h += 3.0 }
+        val binsBefore = scan.filledBins()
+        scan.onPacket(t, rssi(h))
+        assertEquals("сэмпл отброшен ω-гейтом", 1, scan.rejectedFastRotation)
+        assertEquals("бины не пополнены", binsBefore, scan.filledBins())
+    }
+
+    /**
+     * Стояние (ω ≈ 0) в пассивном сборе: сэмпл кладётся — гейт не мешает.
+     */
+    @Test fun `passive omega gate passes stationary`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t, lat = 45.0, lon = 35.0)
+        repeat(30) { scan.onHeading(t, 100.0); t += 100L }
+        scan.onPacket(t, rssi(100.0))
+        assertEquals("ω=0 — гейт молчит", 0, scan.rejectedFastRotation)
+        assertEquals("сэмпл кладётся", 1, scan.filledBins())
+    }
+
+    /**
+     * offset = 0 (дефолт Config): поведение прежнее — курс берётся ровно в rxMs.
+     */
+    @Test fun `zero rx offset keeps legacy behaviour`() {
+        assertEquals(0L, Scan360.Config().rxLatencyOffsetMs)
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.startCollecting(t, lat = 45.0, lon = 35.0)
+        // Плотное стояние на 100°: ω = 0, offset = 0.
+        repeat(30) { scan.onHeading(t, 100.0); t += 100L }
+        scan.onPacket(t, rssi(100.0))
+        assertEquals("бины не отброшены", 0, scan.noHeadingCount)
+        assertEquals("бины не отсеяны ω", 0, scan.rejectedFastRotation)
+        assertEquals("бин = 100°", 1, scan.filledBins())
+        assertTrue("бин 100°", binOf(scan, 100.0) > 0)
+    }
 }

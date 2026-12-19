@@ -31,6 +31,9 @@ class NavigatorEngine {
             sectorDeg = 45.0,
             minSamplesPerBin = 2,
             saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
+            // T1.4: боевая компенсация задержки rx: T_air(LONG_FAST)/2 ≈ 290 мс
+            // + BLE-доставка 100–200 мс ≈ 550 мс. Дефолт Config = 0 (тесты).
+            rxLatencyOffsetMs = 550L,
         ),
     )
     private val beacon = BeaconTracker()
