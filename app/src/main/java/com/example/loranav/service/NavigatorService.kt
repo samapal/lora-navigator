@@ -406,6 +406,15 @@ class NavigatorService : Service() {
                 // «USB …» — проводной; всё остальное = нет BLE.
                 val label = (st as? LinkManager.Status.Connected)?.label
                 val isBle = label != null && label.startsWith("BLE")
+                /* G7: при переходе в Connected перезапускаем пинг-петлю выбранного
+                   узла — она могла умереть при реконнекте: позиции не приходят,
+                   а ручной «Обновить» пользователь может не знать. */
+                if (st is LinkManager.Status.Connected) {
+                    engine.selectedNode?.let { sel ->
+                        Log.w(TAG, "go_to: Connected — перезапуск пинг-петли узла $sel (реконнект)")
+                        link.startPingLoop(sel)
+                    }
+                }
                 pushUiState(
                     connection = st.toString(),
                     ble = BleConn(
@@ -425,6 +434,22 @@ class NavigatorService : Service() {
         tickerJob = scope.launch {
             while (true) {
                 engine.tick()
+                /* G7: watchdog опроса позиции — если маяк выбран, линк подключен,
+                   позиции когда-то приходили, но молчат дольше POSITION_WATCHDOG_MS:
+                   пинг-петля могла умереть — перезапускаем (период пинга НЕ меняем). */
+                val sel = engine.selectedNode
+                if (sel != null && link.status.value is LinkManager.Status.Connected &&
+                    engine.lastPositionRxMs > 0 &&
+                    System.currentTimeMillis() - engine.lastPositionRxMs > POSITION_WATCHDOG_MS
+                ) {
+                    Log.w(
+                        TAG,
+                        "go_to: позиция не приходила " +
+                            "${(System.currentTimeMillis() - engine.lastPositionRxMs) / 1000} с — " +
+                            "перезапуск пинг-петли узла $sel",
+                    )
+                    link.startPingLoop(sel)
+                }
                 /* Скан 360°: темп пинга НЕ учащаем — естественный PING_PERIOD_S (12 с)
                    уже даёт ~3–4% duty cycle; 4 с ≈ 13% — за пределами разумного для
                    EU_868. Скан сделан робастным под 12 с: свободный оборот с
@@ -623,5 +648,8 @@ class NavigatorService : Service() {
 
         /** Пауза повторной попытки GPS до выдачи разрешения. */
         private const val GPS_RETRY_MS = 5_000L
+
+        /** G7: позиция маяка молчит дольше — перезапуск пинг-петли. */
+        private const val POSITION_WATCHDOG_MS = 45_000L
     }
 }
