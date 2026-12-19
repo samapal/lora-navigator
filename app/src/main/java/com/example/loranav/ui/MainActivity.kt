@@ -407,6 +407,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("gradBase", nav.gradientBaseM)
         put("rayCount", nav.rayCount)
         nav.rayFixSigmaM?.let { put("raySigma", it) }
+        /* T7: разнос базы лучей («лучи K/6 (разнос D°)»), независимый флаг
+           точности курса и источник стрелки («источник STR») — UI показывает,
+           КЕМ и НАСКОЛЬКО достоверно ведётся пеленг. */
+        put("raySpread", nav.raySpreadDeg)
+        put("headingAccUnreliable", nav.headingAccuracyUnreliable)
+        put("bearingSource", nav.bearingSource ?: JSONObject.NULL)
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

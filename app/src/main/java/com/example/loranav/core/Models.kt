@@ -192,4 +192,21 @@ data class NavState(
     val gradientBaseM: Double = 0.0,
     /** Число лучей в RayFix — «лучи: K/6». */
     val rayCount: Int = 0,
+    /**
+     * Точность fusion-датчика ниже порога (SENSOR_STATUS LOW/UNRELIABLE):
+     * отдельный флаг от compassUntrusted (там ещё «нет магнитометра») —
+     * UI подписывает именно причину «курс недостоверен».
+     */
+    val headingAccuracyUnreliable: Boolean = false,
+    /**
+     * Источник текущей стрелки: «scan-target» (стоп-и-смотри), «nav»
+     * (computeBearing: GPS/RayFix/градиент/φ) или «blind» (слепой арбитраж);
+     * null — стрелки нет. Прозрачность: видно, КЕМ сейчас ведётся пеленг.
+     */
+    val bearingSource: String? = null,
+    /**
+     * Угловой разнос базы лучей RayFix, градусы (0 — лучей <2): для строки
+     * «лучи K/6 (разнос D°)» — почему оценка вырождена или достоверна.
+     */
+    val raySpreadDeg: Double = 0.0,
 )

@@ -1226,6 +1226,12 @@ class NavigatorEngine {
             gradientSamples = gradient.sampleCount,
             gradientBaseM = grad?.baseM ?: 0.0,
             rayCount = rayFix.size(),
+            /* T7: честный статус компаса по точности и источник стрелки —
+               UI показывает, КЕМ сейчас ведётся пеленг. */
+            headingAccuracyUnreliable =
+                headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN,
+            bearingSource = bearingSource,
+            raySpreadDeg = raySolution?.baseSpreadDeg ?: 0.0,
         )
     }
 

@@ -490,18 +490,24 @@
       if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
       setScanHint('');
     }
-    /* Счётчики источников направления ОТДЕЛЬНО. Раньше «нав.бины 3/8» читалось
-       как «программа копит всего 8 точек» — на деле это угловые бины пеленга,
-       а направление ещё и по градиенту и по пересечению лучей. */
+    /* Счётчики источников направления ОТДЕЛЬНО (T7). Формат плана:
+       «градиент N/база M м · лучи K/6 (разнос D°) · бины X/8 · источник STR».
+       Раньше «нав.бины 3/8» читалось как «программа копит всего 8 точек» —
+       на деле это угловые бины пеленга, а направление ещё и по градиенту
+       и по пересечению лучей. */
     var counters = [];
-    if (nav.gradSamples) counters.push('градиент: ' + nav.gradSamples + ' сэмп/' +
+    if (nav.gradSamples) counters.push('градиент: ' + nav.gradSamples + '/база ' +
       Math.round(nav.gradBase || 0) + ' м' + (nav.gradientReliable ? ' ✓' : ''));
     if (nav.rayCount) counters.push('лучи: ' + nav.rayCount + '/6' +
+      (nav.raySpread ? ' (разнос ' + Math.round(nav.raySpread) + '°)' : '') +
       (nav.raySigma != null ? ' (±' + Math.round(nav.raySigma) + 'м)' : ''));
-    if (nav.passiveBins != null) counters.push('бины круга: ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8));
+    if (nav.passiveBins != null) counters.push('бины: ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8));
     if (nav.scanBinsFilled != null && nav.scanPhase === 'RUNNING') {
       counters.push('бины скана: ' + nav.scanBinsFilled + '/' + (nav.scanBinsTotal || 8));
     }
+    /* Источник стрелки: видно, КЕМ сейчас ведётся пеленг (прозрачность T5/T7). */
+    var srcNames = { 'scan-target': 'СТОП-И-СМОТРИ', 'nav': 'НАВИГАЦИЯ', 'blind': 'СЛЕПОЙ' };
+    if (nav.bearingSource) counters.push('источник: ' + (srcNames[nav.bearingSource] || nav.bearingSource));
 
     /* Живой относительный сектор: φ модели − курс. Обновляется каждый кадр —
        при повороте на месте пакетов НЕТ, а «сзади → сбоку» должно смениться
@@ -514,19 +520,24 @@
         ' · по бинам круга';
     }
 
-    /* Сырой S рядом со сглаженным: сглаженное живёт минуты (EMA по времени),
-       сырое — момент приёма пакета. Видно, фильтр врёт или сигнал таков. */
+    /* Сырой S рядом со сглаженным (T7): «S сырой X · сглаж Y (τ≈15 с)».
+       Сглаженное живёт минуты (EMA по времени), сырое — момент приёма пакета.
+       Сырой S обязан совпадать со списком «Модули в эфире» в пределах одного
+       пакета — видно, фильтр врёт или сигнал таков. */
     var sigTxt = '';
     if (nav.rawS != null) {
-      sigTxt = ' · сырой ' + Math.round(nav.rawS) + ' дБм' +
-        (nav.rawSAge != null ? ' (' + Math.round(nav.rawSAge / 1000) + 'с)' : '');
+      sigTxt = ' · S сырой ' + Math.round(nav.rawS) + ' дБм' +
+        (nav.rawSAge != null ? ' (' + Math.round(nav.rawSAge / 1000) + 'с)' : '') +
+        (nav.rssi != null ? ' · сглаж ' + Math.round(nav.rssi) + ' дБм' : '');
     }
 
     var ag = $('ag');
     if (ag) ag.textContent = 'НАВИГАТОР · ' + nav.mode +
       (nav.blindMode ? ' · ПОИСК БЕЗ КООРДИНАТ' : '') +
       (nav.sigma != null ? ' · σ=' + Math.round(nav.sigma) + 'м' : '') +
-      (nav.rssi != null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') + sigTxt +
+      /* Сглаженный уровень показывается ТОЛЬКО внутри sigTxt (иначе дубль
+         при наличии сырого S): «S сырой X · сглаж Y». */
+      (nav.rssi != null && nav.rawS == null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') + sigTxt +
       (counters.length ? '\n' + counters.join(' · ') : '') +
       (nav.compassNote ? '\n⚠ ' + nav.compassNote : '') +
       relTxt +
