@@ -50,6 +50,15 @@ class Scan360(val cfg: Config = Config()) {
         val minSamplesPerBin: Int = 2,
         /** Сэмпл старше этой давности = «пакеты маяка пропали» → abort. */
         val stalePacketMs: Long = 40_000,
+        /**
+         * Окно дедупа packetId, мс. Дедуп нужен против BURST-повторов одного
+         * пакета (position+routing-ack в одну секунду), а НЕ против следующего
+         * планового пинга: маяк отвечает тем же payload → тот же MeshPacket.id.
+         * Вечный дедуп по id отбрасывал каждый следующий плановый пинг и
+         * удваивал набор бина (1 бин ≈ 24 с вместо 12): при 40-секундном
+         * stale-гейте прогон успевал оборваться, не накобив покрытие.
+         */
+        val dedupWindowMs: Long = 3_000,
         /** Hard-cap прогона: после — finish по накопленному (не abort). */
         val runTimeoutMs: Long = 240_000,
         /** Насыщение приёмника: выше порога сэмпл «прокалывается» (не в бин). */
@@ -104,6 +113,12 @@ class Scan360(val cfg: Config = Config()) {
     private data class Fit(
         val phiDeg: Double, val depthDb: Double, val residualDb: Double,
         val coveredBins: Int, val coverageDeg: Double, val antipodeCovered: Boolean,
+        /**
+         * Константа модели a (средний уровень за круг). Нужна для
+         * outlier-гейта в [modelPrediction]: «ожидаемый уровень в этом
+         * направлении» = a + depth·cos(θ − φ).
+         */
+        val aDb: Double = 0.0,
     )
 
     val binCount = (360.0 / cfg.sectorDeg).roundToInt()
@@ -119,6 +134,16 @@ class Scan360(val cfg: Config = Config()) {
 
     /** Сколько сэмплов отсеяно как выбросы/дубли — диагностика в UI. */
     var rejectedCount = 0; private set
+
+    /**
+     * Бины, накопленные в ПРОШЛОМ прерванном прогоне: abort больше не стирает
+     * работу пользователя. При старте нового прогона они подхватываются
+     * (keepCarryover) — пользователь добирает покрытие вместо «с нуля».
+     */
+    private val carryover = Array(binCount) { mutableListOf<Double>() }
+
+    /** Есть ли накопленное с прошлого прерванного прогона (для подсказки UI). */
+    val hasCarryover: Boolean get() = carryover.any { it.isNotEmpty() }
 
     /**
      * Пассивный сбор («живая модель круга»): бины копятся с каждого пакета
@@ -141,8 +166,19 @@ class Scan360(val cfg: Config = Config()) {
     private var collectLat = Double.NaN
     private var collectLon = Double.NaN
 
-    /** Порог позиционного старения пассивного окна, м. */
-    val collectMaxDriftM: Double = 20.0
+    /**
+     * Порог позиционного старения пассивного окна, м.
+     *
+     * Было 20 м — это гасило стрелку БЫСТРЕЕ, чем копилась модель: при ходьбе
+     * 20 м проходятся за 15–20 секунд, а полный круг при пакете раз в 12 с
+     * набирается минуты. Пользователь просто шёл — и «живая модель круга»
+     * отключалась сама, без причины на экране.
+     *
+     * Стало [PASSIVE_DRIFT_M] = 150 м; вместе с этим точка привязки тянется
+     * за пользователем через [noteWindowPosition] — окно описывает картину
+     * ВОКРУГ ТЕКУЩЕЙ позиции, а не точку старта.
+     */
+    val collectMaxDriftM: Double = PASSIVE_DRIFT_M
 
     /**
      * Включить пассивный сбор. По умолчанию окно чистое; [keepResult]=true —
@@ -190,6 +226,21 @@ class Scan360(val cfg: Config = Config()) {
         return d > collectMaxDriftM
     }
 
+    /**
+     * Тянуть точку привязки пассивного окна за текущей позицией.
+     *
+     * Смысл: модель круга описывает КАРТИНУ ВОКРУГ ТЕКУЩЕЙ ПОЗИЦИИ, а не
+     * точку старта. Без этого вызова окно умирало по дрейфу, хотя пользователь
+     * просто шёл прямо и бины продолжали копиться — стрелка гасла без причины.
+     * Вызывается движком на каждом пакете пассивного сбора.
+     */
+    fun noteWindowPosition(lat: Double?, lon: Double?) {
+        if (!collecting) return
+        if (lat == null || lon == null) return
+        collectLat = lat
+        collectLon = lon
+    }
+
     private val samples = Array(binCount) { mutableListOf<Double>() }
     private var startMs = 0L
     private var lastHeadingMs = 0L; private var lastPacketMs = 0L
@@ -198,11 +249,23 @@ class Scan360(val cfg: Config = Config()) {
     private val ring = ArrayDeque<Pair<Long, Double>>()
     /** packetId последнего принятого пакета — дедуп burst-повторов. */
     private var lastPacketId: Int? = null
+    /** Время приёма пакета с [lastPacketId] — граница окна дедупа. */
+    private var lastPacketIdMs = 0L
+    /** Сколько пакетов отсеяно именно дедупом (диагностика «почему бины не растут»). */
+    var dupCount = 0; private set
+    /** Сколько пакетов отсеяно отсутствием азимута (компас молчит). */
+    var noHeadingCount = 0; private set
 
     fun start(nowMs: Long) {
         phase = Phase.RUNNING; result = null
         abortReason = null; saturatedCount = 0; rejectedCount = 0
-        samples.forEach { it.clear() }
+        dupCount = 0; noHeadingCount = 0
+        // Прерванный прогон НЕ пропал: его бины — отправная точка нового.
+        for (i in samples.indices) {
+            samples[i].clear()
+            samples[i].addAll(carryover[i])
+            carryover[i].clear()
+        }
         startMs = nowMs; lastHeadingMs = nowMs; lastPacketMs = nowMs
         consecutiveSat = 0
         ring.clear(); lastPacketId = null
@@ -215,21 +278,38 @@ class Scan360(val cfg: Config = Config()) {
         phase = Phase.IDLE; result = null; abortReason = null
         // Пассивное окно тоже чистое: cancel — полный сброс сканера.
         saturatedCount = 0; rejectedCount = 0
+        dupCount = 0; noHeadingCount = 0
         samples.forEach { it.clear() }
+        carryover.forEach { it.clear() }
         collectLat = Double.NaN; collectLon = Double.NaN
     }
 
     fun filledBins(): Int = samples.count { it.isNotEmpty() }
 
+    /**
+     * Сколько замеров накоплено в бин [bin] — диагностика добора бина до
+     * [Config.minSamplesPerBin] (видимо в тесте и в отладочной сводке).
+     */
+    fun sampleCountOf(bin: Int): Int = if (bin in samples.indices) samples[bin].size else 0
+
     /** Насыщение продолжается непрерывно ≥ satAbortN — abort-гейт для движка. */
     val inSaturationZone: Boolean
         get() = cfg.saturationEnabled && consecutiveSat >= cfg.satAbortN
 
-    /** Завершить скан abort-ом (результат не считается). */
+    /**
+     * Завершить скан abort-ом. Накопленные бины НЕ стираются: уходят в
+     * [carryover] и подхватываются следующим [start] — иначе один провал
+     * пакетов обнулял минуты вращения и пользователь начинал с нуля.
+     */
     fun abort(reason: String) {
         if (phase != Phase.RUNNING) return
+        for (i in samples.indices) {
+            carryover[i].clear()
+            carryover[i].addAll(samples[i])
+        }
         phase = Phase.IDLE; result = null; abortReason = reason
     }
+
 
     fun onHeading(tsMs: Long, deg: Double) {
         lastHeadingMs = tsMs
@@ -248,10 +328,17 @@ class Scan360(val cfg: Config = Config()) {
             collectPacket(rxTimeMs, sDb)
             return
         }
-        // Дедуп: повторный проход одного и того же пакета (SDK/routing-ack) —
-        // не новый замер, а тот же самый.
-        if (packetId != null && packetId == lastPacketId) { rejectedCount++; return }
+        // Дедуп: BURST-повтор того же пакета (SDK/routing-ack в ту же секунду).
+        // Граница — [cfg.dedupWindowMs], а не «всегда»: плановый пинг раз в 12 с
+        // несёт тот же MeshPacket.id, и вечный дедуп отбрасывал бы его целиком
+        // (1 бин вместо 2 замеров за 24 с → прогон не успевал набрать покрытие).
+        if (packetId != null && packetId == lastPacketId &&
+            rxTimeMs - lastPacketIdMs <= cfg.dedupWindowMs
+        ) {
+            dupCount++; rejectedCount++; return
+        }
         lastPacketId = packetId
+        lastPacketIdMs = rxTimeMs
         lastPacketMs = rxTimeMs
         // Насыщение: замер недостоверен (плоская диаграмма, прыжки ±10 дБ).
         // Прокалываем (не в бин); непрерывно ≥ satAbortN → движок делает abort.
@@ -260,7 +347,13 @@ class Scan360(val cfg: Config = Config()) {
             return
         }
         consecutiveSat = 0
-        val h = headingAt(rxTimeMs) ?: return
+        val h = headingAt(rxTimeMs)
+        if (h == null) {
+            // Пакет принят, но азимута нет — замер неатрибуируем. Считаем:
+            // иначе «компас молчит» выглядит как «маяк молчит».
+            noHeadingCount++
+            return
+        }
         val bin = binOf(h)
         // Робастный отсев: внутри сектора истинный уровень ~постоянен,
         // поэтому отклонение от медианы > outlierDb — fading/мусор.
@@ -276,20 +369,48 @@ class Scan360(val cfg: Config = Config()) {
      * Сэмпл пассивного окна: дедуп, насыщение-прокол, outlier-отсев, бин по
      * курсу. Без lastPacketId-дедупа между окнами (панель дедупа общая) —
      * packetId в пассиве не дедупим: окно живёт долго и id могут повторяться.
+     *
+     * Outlier-гейт — по ГЛОБАЛЬНОЙ медиане окна, а не по медиане своего бина:
+     * внутри бина всего [Config.minSamplesPerBin] замера, медиана двух = их
+     * среднее, и отклонение от неё почти никогда не превышало outlierDb — гейт
+     * был мёртвым и multipath-мусор попадал в бин. Глобальная медиана — это
+     * «типичный уровень за весь круг» и отклонение от неё действительно
+     * означает всплеск.
      */
     private fun collectPacket(rxTimeMs: Long, sDb: Double) {
         if (cfg.saturationEnabled && sDb >= cfg.saturateDb) {
             saturatedCount++
             return
         }
-        val h = headingAt(rxTimeMs) ?: return
+        val h = headingAt(rxTimeMs)
+        if (h == null) { noHeadingCount++; return }
         val bin = binOf(h)
-        val cur = samples[bin]
-        if (cur.isNotEmpty()) {
-            val med = median(cur)
-            if (abs(sDb - med) > cfg.outlierDb) { rejectedCount++; return }
+        /* Outlier-гейт — по ПРЕДСКАЗАНИЮ МОДЕЛИ для этого угла, а не по
+           медиане своего бина и не по глобальной медиане:
+            - медиана своего бина мертва: внутри бина minSamplesPerBin замера,
+              у двух это среднее, и отклонение от него редко превышает outlierDb;
+            - глобальная медиана ВРЕДИТ: косинусоида на всём круге даёт разброс
+              до depth дБ, и боковые бины (±90° от маяка) отбрасывались бы как
+              «выброс» — ровно в самых информативных точках (полевой тест это
+              поймал: 8 бинов вместо 6).
+           Правильный эталон: «ожидаемый уровень в этом направлении» из
+           текущего фита. Пока фита нет — гейт молчит (сравнивать не с чем). */
+        val pred = modelPrediction(bin)
+        if (pred != null && abs(sDb - pred) > cfg.outlierDb) {
+            rejectedCount++
+            return
         }
-        cur.add(sDb)
+        samples[bin].add(sDb)
+    }
+
+    /**
+     * Ожидаемый уровень в центре бина [bin] по текущему фиту модели круга
+     * (a + A·cosθ + B·sinθ). null — фита ещё нет (бинов < 3, система вырождена).
+     */
+    private fun modelPrediction(bin: Int): Double? {
+        val fit = quickFit() ?: return null
+        val th = Math.toRadians(bin * cfg.sectorDeg + cfg.sectorDeg / 2)
+        return fit.aDb + fit.depthDb * cos(th - Math.toRadians(fit.phiDeg))
     }
 
     /**
@@ -441,7 +562,7 @@ class Scan360(val cfg: Config = Config()) {
         val antiCovered = bins.any {
             angDist(it * cfg.sectorDeg + cfg.sectorDeg / 2, anti) <= cfg.sectorDeg / 2 + 1.0
         }
-        return Fit(phi, depth, resid, bins.size, coverage, antiCovered)
+        return Fit(phi, depth, resid, bins.size, coverage, antiCovered, aDb = a)
     }
 
     private fun Fit.sigmaDeg(): Double {
@@ -505,7 +626,16 @@ class Scan360(val cfg: Config = Config()) {
                 "ЗАМИРАЙТЕ — копим $secSamples/$secTarget в секторе ${"%.0f".format(target)}°"
             else -> "СЕКТОР ДОБРАН — продолжайте оборот или доберите бока/тыл"
         }
-        return Prompt(target, secSamples, secTarget, filled, binCount, promptNote)
+        /* Диагностика «почему бины не растут»: без неё провал выглядел как
+           «маяк молчит», хотя пакеты приходили и отсеивались (дубли/азимут). */
+        val diag = buildString {
+            append(" бины $filled/$binCount")
+            if (dupCount > 0) append(", дублей $dupCount")
+            if (noHeadingCount > 0) append(", без азимута $noHeadingCount")
+            if (rejectedCount > dupCount) append(", выбросов ${rejectedCount - dupCount}")
+            if (saturatedCount > 0) append(", насыщение $saturatedCount")
+        }
+        return Prompt(target, secSamples, secTarget, filled, binCount, promptNote + diag)
     }
 
     /** Ближайший недобранный информативный сектор вокруг φ (для стрелки добора). */
@@ -551,6 +681,13 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     companion object {
+        /**
+         * Порог позиционного старения пассивного окна, м: за это время бины
+         * успевают пересобрать покрытие, и картина круга действительно
+         * может измениться. Меньшее значение гасит стрелку при обычной ходьбе.
+         */
+        const val PASSIVE_DRIFT_M = 150.0
+
         /**
          * Решить 3×3 систему M·x = rhs методом Гаусса с partial pivoting.
          * det≈0 (вырожденная — фронт-only покрытие и т.п.) → null: φ не

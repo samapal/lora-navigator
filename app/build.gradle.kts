@@ -15,9 +15,33 @@ android {
         versionName = "0.1.0"
     }
 
+    /* Убрать resValues = true и resValue в buildTypes: два объявления одного
+       ресурса app_name (по одному на debug и release) конфликтуют, а
+       манифесту нужен ОДИН источник android:label.
+
+       Схема «debug и release ставятся на телефон одновременно»:
+        - applicationIdSuffix = ".debug" → разные package id, система считает
+          их разными приложениями (уже было);
+        - manifestPlaceholders["APP_NAME_SUFFIX"] → разный лейбл на экране.
+       */
+    /* Убрать resValues = true и resValue в buildTypes: два объявления одного
+       ресурса app_name (по одному на debug и release) конфликтуют, а
+       манифесту нужен ОДИН источник android:label.
+
+       Схема «debug и release ставятся на телефон одновременно»:
+        - applicationIdSuffix = ".debug" → разные package id, система считает
+          их разными приложениями (уже было);
+        - manifestPlaceholders["APP_NAME_LABEL"] → разный лейбл на экране.
+       */
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["APP_NAME_LABEL"] = "Lora Navigator Debug"
+        }
         release {
             isMinifyEnabled = false
+            manifestPlaceholders["APP_NAME_LABEL"] = "Lora Navigator"
         }
     }
 

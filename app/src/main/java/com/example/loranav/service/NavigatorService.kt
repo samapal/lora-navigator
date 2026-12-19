@@ -303,8 +303,17 @@ class NavigatorService : Service() {
         link.pingAllNodes()
     }
 
-    fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
-        engine.setHeading(deg, fusionIsGame)
+    /**
+     * Азимут телефона в движок и в кольцо скана.
+     *
+     * @param deg          истинный азимут, градусы
+     * @param fusionIsGame true — GAME_ROTATION_VECTOR (нет магнитометра)
+     * @param accuracy     SENSOR_STATUS_* от onAccuracyChanged; null — не сообщалась.
+     *   Раньше точность терялась на этом стыке и размагниченный магнитометр
+     *   выглядел как достоверный курс («повернул на запад — стрелка на востоке»).
+     */
+    fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
+        engine.setHeading(deg, fusionIsGame, accuracy)
         // Кольцо азимута для скана: пакет атрибутируется по heading в момент
         // приёма (интерполяция), поэтому компас должен литься в scan непрерывно.
         engine.scanOnHeading(System.currentTimeMillis(), deg)
@@ -476,7 +485,15 @@ class NavigatorService : Service() {
             return
         }
         gpsStarted = true
-        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            // Провайденного LocationManager не «лечим» флагом gpsStarted —
+            // разрешаем повторную попытку (провайдер мог появиться позже).
+            gpsStarted = false
+            Log.w(TAG, "gps: LocationManager недоступен — повтор через ${GPS_RETRY_MS / 1000} с")
+            scheduleGpsRetry()
+            return
+        }
         locationManager = lm
         val listener = LocationListener { loc ->
             engine.onOwnFix(
@@ -493,10 +510,51 @@ class NavigatorService : Service() {
             pushUiState(ownPosFix = engine.ownDisplay)
         }
         gpsListener = listener
-        runCatching {
-            @Suppress("DEPRECATION")
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener)
-            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 10f, listener)
+        /* Подписки по отдельности и с логом: раньше обе обёрнуты в один
+           runCatching, который МОЛЧА глотал исключение — при отказе (тип FGS
+           без FOREGROUND_SERVICE_LOCATION, отозванное разрешение, провайдер
+           выключен в настройках) gpsStarted оставался true, повторной попытки
+           не было, и координаты не запрашивались весь сеанс. */
+        var subscribed = false
+        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+            val minTime = if (provider == LocationManager.GPS_PROVIDER) 1_000L else 2_000L
+            val minDist = if (provider == LocationManager.GPS_PROVIDER) 0f else 10f
+            try {
+                @Suppress("DEPRECATION")
+                lm.requestLocationUpdates(provider, minTime, minDist, listener)
+                subscribed = true
+                Log.i(TAG, "gps: подписка $provider ok")
+            } catch (t: Throwable) {
+                // provider выключен в настройках — не фатально, пробуем следующий.
+                Log.w(TAG, "gps: подписка $provider провалена: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+        if (!subscribed) {
+            // Ни один провайдер не подписался: снимаем флаг и повторяем,
+            // вместо вечного молчания «координаты не запрашиваются».
+            gpsListener = null
+            locationManager = null
+            gpsStarted = false
+            scheduleGpsRetry()
+            return
+        }
+        // Есть и мгновенный фикс из кэша — не ждаём первого обновления (до минут
+        // в помещении): пассивному сбору нужна точка привязки сразу.
+        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+            try {
+                @Suppress("DEPRECATION")
+                lm.getLastKnownLocation(provider)?.let { listener.onLocationChanged(it) }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Повторная попытка GPS-подписки (провал провайдера/разрешения/FGS-типа). */
+    private fun scheduleGpsRetry() {
+        if (gpsRetryJob?.isActive == true) return
+        gpsRetryJob = scope.launch {
+            delay(GPS_RETRY_MS)
+            startGps()
         }
     }
 

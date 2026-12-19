@@ -6,6 +6,7 @@ import com.example.loranav.core.RayFix
 import com.example.loranav.core.RssiCalibration
 import com.example.loranav.core.RssiCalibrationWizard
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -147,6 +148,169 @@ class CoreMathTest {
         val r2 = floatArrayOf(0f, 0f, 1f, 0f, 1f, 0f, -1f, 0f, 0f)
         val az = AzimuthEstimator.trueAzimuth(r2, 0.0f, -11.0)
         assertEquals(259.0, az, 0.001)
+    }
+
+    // ── AzimuthEstimator: гистерезис оси и угловое сглаживание ────────────────
+    //
+    // Полевой симптом: «повернул на запад — стрелка продолжает показывать север,
+    // а то и северо-восток» + «маяк то сзади, то спереди» при повороте.
+    // Причина: жёсткий порог |R[8]| > 0.7 прыгал между ортогональными осями +Y
+    // и −Z (скачок до ~90°) при наклоне ≈45°, без гистерезиса.
+
+    /**
+     * |R[8]| = cos(наклон): БОЛЬШЕ — телефон горизонтален (ось +Y),
+     * МЕНЬШЕ — наклонён/вертикален (ось −Z). Выше FLAT_HIGH — однозначно
+     * горизонтальный хват.
+     */
+    @Test
+    fun chooseFlatAxisAboveHighIsFlat() {
+        assertTrue(AzimuthEstimator.chooseFlatAxis(0.80f, prev = false))
+    }
+
+    /** Ниже FLAT_LOW — однозначно вертикальный хват (телефон наклонён). */
+    @Test
+    fun chooseFlatAxisBelowLowIsVertical() {
+        assertFalse(AzimuthEstimator.chooseFlatAxis(0.60f, prev = true))
+    }
+
+    /**
+     * Ключевой регресс: в переходной зоне ось НЕ меняется на дребезг |R[8]|.
+     * Раньше 0.69/0.71 давало два разных азимута подряд (скачок ~90°).
+     */
+    @Test
+    fun chooseFlatAxisHoldsInTransitionBand() {
+        // Начали с вертикального — в зоне держим вертикальный
+        assertFalse(AzimuthEstimator.chooseFlatAxis(0.70f, prev = false))
+        assertFalse(AzimuthEstimator.chooseFlatAxis(0.71f, prev = false))
+        // И наоборот
+        assertTrue(AzimuthEstimator.chooseFlatAxis(0.70f, prev = true))
+        assertTrue(AzimuthEstimator.chooseFlatAxis(0.66f, prev = true))
+    }
+
+    /**
+     * Выход за границу зоны переключает ось: это единственные два места, где
+     * выбор должен измениться (и то не «на дребезге», а после ухода из зоны).
+     */
+    @Test
+    fun chooseFlatAxisSwitchesOnlyOutsideBand() {
+        var prev = true
+        // Телефон поднимают из горизонтального в вертикальный: |R[8]| падает.
+        // Ось должна смениться ровно один раз — когда |R[8]| ушёл ниже FLAT_LOW,
+        // а НЕ на дребезге внутри зоны (0.72 → 0.70 → 0.66 держат prev=true).
+        val series = floatArrayOf(0.95f, 0.90f, 0.80f, 0.72f, 0.70f, 0.66f, 0.64f, 0.50f)
+        var switches = 0
+        for (r8 in series) {
+            val next = AzimuthEstimator.chooseFlatAxis(r8, prev)
+            if (next != prev) switches++
+            prev = next
+        }
+        assertEquals("ровно одна смена оси при уходе из зоны", 1, switches)
+        assertFalse("ушли ниже FLAT_LOW — ось −Z", prev)
+    }
+
+    /**
+     * Азимут при переходе через 0/360 сглаживается по КОРОТКОЙ дуге:
+     * 359° → 1° должно дать ~0°, а не 180°.
+     */
+    @Test
+    fun smoothAzimuthTakesShortArcAcrossZero() {
+        val hold = AzimuthEstimator.AxisHold()
+        assertEquals(359.0, AzimuthEstimator.smoothAzimuth(359.0, hold, 0L, 100.0), 0.001)
+        val next = AzimuthEstimator.smoothAzimuth(1.0, hold, 100L, 100.0)
+        assertTrue(
+            "короткая дуга через север, получено $next",
+            next < 10.0 || next > 350.0,
+        )
+    }
+
+    /**
+     * EMA по ВРЕМЕНИ: после одного шага с τ=300 мс и Δt=300 мс α≈0.63 —
+     * значение подошло бы к цели, но не достигло её.
+     */
+    @Test
+    fun smoothAzimuthApproachesButDoesNotJump() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(0.0, hold, 0L, 300.0)
+        val out = AzimuthEstimator.smoothAzimuth(90.0, hold, 300L, 300.0)
+        assertTrue("промежуточное значение, получено $out", out in 1.0..89.0)
+    }
+
+    /**
+     * Slew-limit: поворот больше MAX_JUMP_DEG — не шум, а смена ориентации.
+     * Принимается сразу, без растягивания на минуты.
+     */
+    @Test
+    fun smoothAzimuthAcceptsLargeJumpImmediately() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
+        val out = AzimuthEstimator.smoothAzimuth(200.0, hold, 100L, 300.0)
+        assertEquals(200.0, out, 0.001)
+    }
+
+    /**
+     * Разрыв потока (Δt > RESET_GAP_MS): сглаживание не применяется — иначе
+     * после «залипания» сенсора стрелка минутами ползла бы к правде.
+     */
+    @Test
+    fun smoothAzimuthResetsAfterStreamGap() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
+        val out = AzimuthEstimator.smoothAzimuth(
+            100.0, hold, AzimuthEstimator.RESET_GAP_MS + 1_000L, 300.0,
+        )
+        assertEquals(100.0, out, 0.001)
+    }
+
+    /** τ = 0 — сглаживание выключено: значение проходит как есть. */
+    @Test
+    fun smoothAzimuthDisabledByZeroTau() {
+        val hold = AzimuthEstimator.AxisHold()
+        assertEquals(45.0, AzimuthEstimator.smoothAzimuth(45.0, hold, 0L, 0.0), 0.001)
+        assertEquals(300.0, AzimuthEstimator.smoothAzimuth(300.0, hold, 100L, 0.0), 0.001)
+    }
+
+    /**
+     * trueAzimuthHeld наклонной матрице: при дрейфе |R[8]| вокруг границы
+     * выходной азимут НЕ скачет на ~90° (главный полевой регресс).
+     *
+     * Матрица: наклон вокруг X + азимут Y = 30° (восток-север).
+     *  R = Rx(θ)·Rz(az): ось +Y корпуса → (восток, север) = (sin az, cos az).
+     */
+    @Test
+    fun trueAzimuthHeldNoJumpNearThreshold() {
+        val hold = AzimuthEstimator.AxisHold()
+        // sin/cos 30° = 0.5 / 0.866 — наклонная матрица с известным ответом
+        val flatish = floatArrayOf(
+            0.866f, 0.5f, 0f,
+            -0.433f, 0.75f, -0.5f,
+            0.25f, 0.433f, 0.866f,
+        )
+        val prevOutcomes = mutableListOf<Double>()
+        // Дребезг |R[8]| вокруг FLAT_HIGH — именно это давало скачок ранее
+        floatArrayOf(0.80f, 0.72f, 0.68f, 0.74f, 0.66f, 0.80f).forEachIndexed { i, r8 ->
+            prevOutcomes += AzimuthEstimator.trueAzimuthHeld(
+                flatish, r8, 0.0, hold, i * 100L, emaTauMs = 0.0,
+            )
+        }
+        val first = prevOutcomes.first()
+        for (o in prevOutcomes) {
+            val d = abs((o - first + 540.0) % 360.0 - 180.0)
+            assertTrue(
+                "скачок оси при дребезге |R[8]|: $first → $o",
+                d < AzimuthEstimator.MAX_JUMP_DEG,
+            )
+        }
+    }
+
+    /** AxisHold.reset() действительно обнуляет состояние. */
+    @Test
+    fun axisHoldResetClearsState() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(123.0, hold, 500L, 300.0)
+        hold.reset()
+        assertNull(hold.smoothedDeg)
+        assertEquals(0L, hold.lastMs)
+        assertTrue(hold.flatAxis)
     }
 
     // ── BlindLocator (слепой поиск по сигналу без GPS маяка) ──────────────────

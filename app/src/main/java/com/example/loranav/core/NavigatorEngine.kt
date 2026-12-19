@@ -1,6 +1,7 @@
 package com.example.loranav.core
 
 import android.util.Log
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -51,6 +52,14 @@ class NavigatorEngine {
     /** Позиция для UI: хороший фикс либо, если его нет, грубый (с пометкой в advice). */
     val ownDisplay: OwnFix? get() = own ?: ownCoarse
 
+    /**
+     * Момент последнего фикса ЛЮБОГО качества (включая грубый). Отличает
+     * «фиксов не было вовсе» (подписка не работает / геолокация выключена)
+     * от «фикс был и устарел». 0 — ни одного фикса за сеанс.
+     */
+    var lastOwnFixMs: Long = 0L
+        private set
+
     var headingDeg: Double? = null
         private set
 
@@ -60,6 +69,49 @@ class NavigatorEngine {
      */
     var headingFusionUnreliable: Boolean = false
         private set
+
+    /**
+     * Точность fusion-датчика от `SensorManager.onAccuracyChanged`
+     * (SENSOR_STATUS_*: 0 = UNRELIABLE, 10 = LOW, 20 = MEDIUM, 30 = ACCURATE).
+     * Отдельно от [headingFusionUnreliable] — это ДРУГАЯ причина недостоверности:
+     * сенсор настоящий ROTATION_VECTOR, но магнитометр размагничен / не
+     * откалиброван / рядом железо. Раньше onAccuracyChanged был заглушкой и
+     * LOW-точность выглядела как достоверный курс — «повернул на запад,
+     * стрелка на востоке». null — система точность не сообщала.
+     */
+    var headingAccuracy: Int? = null
+        private set
+
+    /**
+     * Момент последнего ИЗМЕНЕНИЯ азимута больше порога, мс; 0 — замеров не было
+     * (оба watchdog'а молчат, чтобы не кричать «компас молчит» до первого кадра).
+     */
+    var headingLastChangeMs: Long = 0L
+        private set
+
+    /**
+     * Азимут залип: поток идёт, но значение не меняется дольше [HEADING_STALE_MS].
+     * Условия движения (speedMps) тут НЕТ намеренно: при «моргающем» GPS
+     * скорость нулевая ровно тогда, когда подсказка нужнее всего, а поворот на
+     * месте — основной сценарий пеленга и даёт speed = 0 всегда.
+     */
+    val headingStale: Boolean
+        get() = headingLastChangeMs > 0 &&
+            System.currentTimeMillis() - headingLastChangeMs > HEADING_STALE_MS
+
+    /**
+     * Азимут вообще не поступал дольше [HEADING_SILENT_MS] мс — поток сенсора
+     * остановился (listener отвязан, приложение свёрнуто). UI держит последнее
+     * значение, и «курс липнет» выглядит как достоверный пеленг.
+     */
+    val headingSilent: Boolean
+        get() = headingLastChangeMs > 0 &&
+            System.currentTimeMillis() - headingLastChangeMs > HEADING_SILENT_MS
+
+    /** Курсу нельзя верить: нет магнитометра ИЛИ точность ниже порога. */
+    val compassUntrusted: Boolean
+        get() = headingFusionUnreliable ||
+            (headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN)
 
     /** Трекер лучей сканов: оценка координат пересечением (RayFix). */
     val rayFix = RayFix.Tracker()
@@ -97,6 +149,71 @@ class NavigatorEngine {
     private val rawWindow = ArrayDeque<Double>()
 
     private var smoothedRssi: Double? = null
+
+    /**
+     * Сырой уровень S (дБм) последнего пакета — БЕЗ медианы и EMA.
+     * Для относительной индикации и для UI рядом со сглаженным значением:
+     * сглаженное живёт минуты, а пользователю нужно «данные в моменте».
+     */
+    var rawS: Double? = null
+        private set
+
+    /** Момент приёма [rawS], мс. */
+    var rawSAtMs: Long = 0L
+        private set
+
+    /**
+     * Относительное положение цели от курса: φ_модели − курс, градусы
+     * (0 = спереди, 90 = справа, 180 = сзади, 270 = слева).
+     *
+     * Это ответ на полевой вопрос «я повернулся на 90°, а маяк показывает
+     * по-прежнему сзади»: абсолютный φ из бина не меняется при повороте на
+     * месте (данных новых нет), а вот ОТНОСИТЕЛЬНОЕ положение обязано
+     * считаться мгновенно — оно арифметика φ − курс, без ожидания пакета.
+     */
+    var relativeBearingDeg: Double? = null
+        private set
+
+    /**
+     * Человекочитаемый сектор: «СПЕРЕДИ»/«СПРАВА»/«СЗАДИ»/«СЛЕВА».
+     * null — модели нет (бинов меньше [MIN_BINS_FOR_SECTOR]) или курса нет.
+     */
+    var relativeSector: String? = null
+        private set
+
+    /**
+     * Причина недостоверности курса для UI; null — компас достоверен.
+     * Дублирует compassNote в advice, но коротко и без инструкции.
+     */
+    private fun compassNoteForUi(): String? = when {
+        headingFusionUnreliable -> "КОМПАС БЕЗ МАГНИТОМЕТРА"
+        compassUntrusted -> "КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"})"
+        headingSilent -> "ПОТОК КОМПАСА ОСТАНОВИЛСЯ"
+        headingStale -> "КУРС ЗАЛИП"
+        else -> null
+    }
+
+    /**
+     * Пересчитать относительный сектор. Вызывается и на пакете, и на тике
+     * 1 Гц — при повороте на месте пакетов нет, а φ − курс меняется.
+     */
+    private fun updateRelative(nowMs: Long) {
+        val h = headingDeg
+        val phi = scan.result?.bearingDeg
+        if (h == null || phi == null || scan.result!!.coveredSectors < MIN_BINS_FOR_SECTOR) {
+            relativeBearingDeg = null
+            relativeSector = null
+            return
+        }
+        val rel = ((phi - h) % 360.0 + 360.0) % 360.0
+        relativeBearingDeg = rel
+        relativeSector = when {
+            rel < SECTOR_HALF_DEG -> "СПЕРЕДИ"
+            rel < 180.0 - SECTOR_HALF_DEG -> "СПРАВА"
+            rel < 180.0 + SECTOR_HALF_DEG -> "СЗАДИ"
+            else -> "СЛЕВА"
+        }
+    }
     private var lastSnr: Double? = null
     private var lastHopCount = 0
 
@@ -118,10 +235,48 @@ class NavigatorEngine {
     /** Момент добавления последнего градиент-луча в rayFix — рейт-лимит. */
     private var lastGradientRayMs = 0L
 
-    fun setHeading(deg: Double, fusionIsGame: Boolean = false) {
+    /**
+     * Азимут телефона, градусы (0 = север).
+     *
+     * @param deg          истинный азимут оси корпуса
+     * @param fusionIsGame true — сенсор GAME_ROTATION_VECTOR (нет магнитометра,
+     *   курс не привязан к северу вообще)
+     * @param accuracy     SENSOR_STATUS_* от onAccuracyChanged; null — не сообщалась
+     */
+    fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
+        val now = System.currentTimeMillis()
+        val prev = headingDeg
         headingDeg = deg
         headingFusionUnreliable = fusionIsGame
+        accuracy?.let { headingAccuracy = it }
+        // Watchdog курса: считаем «изменился» только сдвиг больше порога — иначе
+        // шум ±0.5° держал бы залипший курс «свежим» навсегда.
+        if (prev == null || abs(normalizeDeg(deg - prev)) > HEADING_CHANGE_DEG) {
+            headingLastChangeMs = now
+            headingChangeStreak++
+        } else {
+            headingChangeStreak = 0
+        }
+        // Диагностика шага 0: тип сенсора + точность + наклон + сырой азимут.
+        // Log.w — на MIUI/LineageOS debug-логи режутся политикой прошивки.
+        if (now - lastHeadingLogMs >= HEADING_LOG_INTERVAL_MS) {
+            lastHeadingLogMs = now
+            Log.w(
+                TAG,
+                "heading: deg=${"%.1f".format(deg)} game=$fusionIsGame acc=${accuracy ?: "n/a"} " +
+                    "streak=$headingChangeStreak stale=$headingStale silent=$headingSilent",
+            )
+        }
     }
+
+    /** Сколько подряд замеров азимута пришли БЕЗ изменения (для диагностики). */
+    var headingChangeStreak: Int = 0
+        private set
+
+    /** Момент последней строки лога курса — рейт-лимит диагностики. */
+    private var lastHeadingLogMs = 0L
+
+    private fun normalizeDeg(deg: Double): Double = (deg % 360.0 + 360.0) % 360.0
 
     /** Азимут в кольцо скана (интерполяция heading в момент приёма пакета). */
     fun scanOnHeading(tsMs: Long, deg: Double) = scan.onHeading(tsMs, deg)
@@ -130,6 +285,7 @@ class NavigatorEngine {
     val scanRunning: Boolean get() = scan.phase == Scan360.Phase.RUNNING
 
     fun onOwnFix(f: OwnFix) {
+        lastOwnFixMs = System.currentTimeMillis()
         // Фикс без GNSS-фиксации (точность > 150 м — cell/Wi-Fi в помещении):
         // координаты «плывут» на сотни метров, в навигацию не берём — только на карту.
         if (f.accuracyM > MAX_OWN_ACCURACY_M) {
@@ -241,11 +397,25 @@ class NavigatorEngine {
         // застревает на шуме, а S продолжает падать — range ниже пола реален.
         val sTrue = SignalMath.trueSignalDbm(rssi, s.snr, SignalMath.LONG_FAST.second)
         s.snr?.let { lastSnr = it }
-        // Медиана-3 перед EMA: одиночный всплеск не должен дёргать шкалу и режимы.
-        rawWindow.addLast(sTrue)
-        while (rawWindow.size > RAW_WINDOW) rawWindow.removeFirst()
-        val median = rawWindow.sorted().let { it[it.size / 2] }
-        smoothedRssi = smoother.step(median)
+        /* Сырой S — БЕЗ медианы и EMA: для относительной индикации и для UI рядом
+           со сглаженным. Полевой вопрос «нет ощущения, что данные в моменте
+           используются» упирается именно сюда: сглаженное живёт минуты. */
+        rawS = sTrue
+        rawSAtMs = nowMs
+
+        /* Медиана перед EMA: одиночный всплеск (насыщение, multipath) не должен
+           дёргать шкалу и режимы. В blind-режиме — медиана-1: окно RAW_WINDOW=3
+           при пакете раз в 12 с добавляло ~36 с задержки ровно там, где нужна
+           живая реакция на поворот и шаг. */
+        val median = if (blindMode) {
+            sTrue
+        } else {
+            rawWindow.addLast(sTrue)
+            while (rawWindow.size > RAW_WINDOW) rawWindow.removeFirst()
+            rawWindow.sorted().let { it[it.size / 2] }
+        }
+        // EMA по ВРЕМЕНИ: α = 1 − exp(−Δt/τ) вместо поштучной 0.35.
+        smoothedRssi = smoother.step(median, nowMs)
 
         // Пакет → замер в сектор скана (атрибуция по heading в момент приёма,
         // интерполяция по кольцу азимута). Завершённый прогон становится лучом.
@@ -277,6 +447,11 @@ class NavigatorEngine {
                Именно эта привязка «пакет × курс × координаты» давала
                раньше постоянные обращения к GPS при слепом поиске. */
             scan.onPacket(nowMs, sTrue, s.packetId)
+            /* Точка привязки окна тянется за пользователем: модель круга
+               описывает картину ВОКРУГ ТЕКУЩЕЙ позиции. Без этого окно умирало
+               по дрейфу (было 20 м ≈ 15–20 с ходьбы), хотя бины продолжали
+               копиться — стрелка гасла без причины на экране. */
+            scan.noteWindowPosition(own?.lat, own?.lon)
         }
 
         // Координаты маяка (если пришли и валидны) + кросс-валидация с сигналом.
@@ -502,6 +677,9 @@ class NavigatorEngine {
         // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
         // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
         updateBlind(mode, fix, grad, estM)
+        // Относительный сектор (φ − курс): пересчитывается каждый тик 1 Гц и на
+        // каждом пакете — при повороте на месте пакетов нет, а сектор меняется.
+        updateRelative(nowMs)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad, deltaDb, deltaFailStreak)
     }
@@ -529,7 +707,7 @@ class NavigatorEngine {
             scanBearing = scanR?.bearingDeg,
             scanConfidence = scanR?.confidence ?: 0.0,
             gradientBearing = grad?.bearingDeg,
-            gradientReliable = grad?.reliable == true && !headingFusionUnreliable,
+            gradientReliable = grad?.reliable == true && !compassUntrusted,
             smoothedRssi = smoothedRssi,
             rssiEstM = estM,
             headingDeg = headingDeg,
@@ -596,7 +774,7 @@ class NavigatorEngine {
             //    устаревает: ушли от точки привязки окна на > 20 м — φ
             //    больше не отражает текущую позицию, не ведём стрелку.
             scan.result != null &&
-                scan.result!!.gate != Scan360.Gate.LOW && !headingFusionUnreliable &&
+                scan.result!!.gate != Scan360.Gate.LOW && !compassUntrusted &&
                 !(scan.result!!.passive && scan.windowStale(o.lat, o.lon)) ->
                 return scan.result!!.bearingDeg
         }
@@ -621,10 +799,36 @@ class NavigatorEngine {
            скана и при смене узла. */
         val abortNote = scanAbortReason?.let { " СКАН ПРЕРВАН: $it" } ?: ""
         // Честный статус собственной позиции: в помещении телефон рисует
-        // «какие-то координаты» по сотам — GNSS-фиксации не было
+        // «какие-то координаты» по сотам — GNSS-фиксации не было.
+        // Полный отказ GPS (ни одного фикса) тоже показываем: раньше провал
+        // подписки выглядел как «поиск просто не определся».
         val ownNote = when {
+            own == null && ownCoarse == null && lastOwnFixMs > 0 ->
+                " [СВОЯ ПОЗИЦИЯ НЕОПРЕДЕЛЕНА: фикс устарел ${
+                    (System.currentTimeMillis() - lastOwnFixMs) / 1000
+                } с — проверьте, что геолокация телефона включена]"
+            own == null && ownCoarse == null ->
+                " [СВОЕЙ ПОЗИЦИИ НЕТ: ждём первый GNSS-фикс — включите геолокацию " +
+                    "и выйдите на открытое место; без координат живая модель круга не копится]"
             ownCoarse != null && own == null ->
                 " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — нет GNSS-фиксации]"
+            else -> ""
+        }
+        /* Компас: раньше о недостоверном курсе пользователь не узнавал вообще —
+           «повернул на запад, стрелка показывает восток» выглядело как баг
+           навигации, а не как проблема датчика. Теперь причина и действие
+           показаны явно, по убыванию серьёзности. */
+        val compassNote = when {
+            headingFusionUnreliable ->
+                " [КОМПАС БЕЗ МАГНИТОМЕТРА: курс не привязан к северу — пеленг ведёт нельзя, " +
+                    "ориентируйтесь по бинам живого круга и по росту сигнала]"
+            compassUntrusted ->
+                " [КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}): " +
+                    "сделайте «восьмёрку» в приложении-компасе, подальше от металла и авто]"
+            headingSilent ->
+                " [ПОТОК КОМПАСА ОСТАНОВИЛСЯ: курс не поступал — вернитесь в приложение]"
+            headingStale ->
+                " [КУРС ЗАЛИП: азимут не меняется — проверьте калибровку компаса]"
             else -> ""
         }
         if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$ownNote"
@@ -643,7 +847,7 @@ class NavigatorEngine {
         // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
         // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
         if (blindActive() && mode != NavMode.FOUND) {
-            return blindAdviceText(ownNote) + abortNote
+            return blindAdviceText(ownNote) + abortNote + compassNote
         }
         when (mode) {
             NavMode.GO_TO -> {
@@ -803,6 +1007,23 @@ class NavigatorEngine {
             /* Пассивное «живое» окно (ПОИСК БЕЗ КООРДИНАТ): диагностика
                накопления бинов; null — сбор выключен. */
             passiveBins = if (scan.collecting) scan.filledBins() else null,
+            /* Сырой S и его давность: UI показывает рядом со сглаженным —
+               сглаженное живёт минуты, пользователю нужны данные в моменте. */
+            rawS = rawS,
+            rawSAgeMs = if (rawSAtMs > 0) System.currentTimeMillis() - rawSAtMs else null,
+            /* Относительный сектор: ответ на «повернулся на 90° — маяк всё
+               ещё сзади». Считается как φ − курс, без ожидания пакета. */
+            relativeBearingDeg = relativeBearingDeg,
+            relativeSector = relativeSector,
+            /* Компас: честный статус. Раньше о LOW-точности и залипании
+               пользователь не узнавал вообще. */
+            compassUntrusted = compassUntrusted,
+            compassNote = compassNoteForUi(),
+            /* Счётчики источников направления отдельно — чтобы «нав.бины 3/8»
+               не читалось как «всего 8 точек навигации». */
+            gradientSamples = gradient.sampleCount,
+            gradientBaseM = grad?.baseM ?: 0.0,
+            rayCount = rayFix.size(),
         )
     }
 
@@ -828,6 +1049,35 @@ class NavigatorEngine {
 
         /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
         const val GRADIENT_RAY_INTERVAL_MS = 30_000L
+
+        /** Азимут считается «изменившимся» при сдвиге больше этого порога, градусы. */
+        const val HEADING_CHANGE_DEG = 2.0
+
+        /**
+         * Азимут не менялся дольше — «залип» (поток идёт, значение стоит).
+         * 8 с: при 15 Гц и шуме ±0.5° честный поворот на месте всегда даёт
+         * серию изменений, а стоп сенсора — нет.
+         */
+        const val HEADING_STALE_MS = 8_000L
+
+        /** Азимут не поступал дольше — поток сенсора остановился. */
+        const val HEADING_SILENT_MS = 3_000L
+
+        /** Точность SENSOR_STATUS ниже этого — курсу не верим (LOW = 10). */
+        const val SENSOR_ACCURACY_MIN = 20
+
+        /** Рейт-лимит строки лога курса в logcat, мс. */
+        const val HEADING_LOG_INTERVAL_MS = 2_000L
+
+        /**
+         * Минимум заполненных бинов модели круга, чтобы показывать относительный
+         * сектор. 3 — порог фита quickFit (бинов < 3 система вырождена); ниже
+         * φ не имеет смысла и «СЗАДИ» было бы угадыванием.
+         */
+        const val MIN_BINS_FOR_SECTOR = 3
+
+        /** Половина сектора «СПЕРЕДИ»/«СЗАДИ», градусы (±45 вокруг оси). */
+        const val SECTOR_HALF_DEG = 45.0
     }
 }
 

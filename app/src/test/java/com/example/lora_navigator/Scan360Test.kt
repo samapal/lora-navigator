@@ -321,10 +321,67 @@ class Scan360Test {
         scan.start(t)
         val c = 100.0
         scan.onHeading(t, c)
+        t += 1_000; scan.onPacket(t, rssi(c), packetId = 77)
+        // BURST-повтор того же пакета внутри окна дедупа — не новый замер.
+        t += 500; scan.onPacket(t, rssi(c), packetId = 77)
+        assertTrue("дубль в окне отсечён: dup=${scan.dupCount}", scan.dupCount >= 1)
+    }
+
+    /**
+     * Регресс полевого провала: маяк отвечает ПЛАНОВЫМ пингом раз в 12 с тем же
+     * MeshPacket.id (тот же payload). Вечный дедуп по id отбрасывал каждый
+     * следующий пинг — бин не добирался до minSamplesPerBin и прогон не
+     * завершался. Замеры вне окна дедупа обязаны попадать в бин.
+     */
+    @Test fun `same packet id at ping cadence still fills bin`() {
+        val scan = Scan360(cfg())   // minSamplesPerBin = 2
+        var t = 0L
+        scan.start(t)
+        val c = 100.0
+        scan.onHeading(t, c)
         t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)
-        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)  // повтор того же пакета
-        t += 12_000; scan.onPacket(t, rssi(c), packetId = 78)
-        assertTrue(scan.rejectedCount >= 1)
+        t += 12_000; scan.onPacket(t, rssi(c), packetId = 77)  // плановый пинг
+        assertEquals("второй плановый пинг добрал бин", 2, scan.sampleCountOf(binOf(scan, c)))
+        assertEquals("дубли не считались", 0, scan.dupCount)
+    }
+
+    /** Индекс бина, в который скан положил бы замер при курсе [deg]. */
+    private fun binOf(scan: Scan360, deg: Double): Int =
+        ((deg / (360.0 / scan.binCount)).toInt().mod(scan.binCount))
+
+    /**
+     * Регресс: abort по провалу пакетов НЕ стирает накопленные бины — иначе
+     * минута вращения пропадала и пользователь начинал с нуля («работает только
+     * со второй попытки»: первая копилась и обнулялась, вторая начиналась с
+     * полуфабриката и добивалась быстрее).
+     */
+    @Test fun `abort keeps bins for next run`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        val c = 100.0
+        scan.onHeading(t, c)
+        t += 12_000; scan.onPacket(t, rssi(c))
+        assertEquals("бин накоплен", 1, scan.filledBins())
+
+        scan.abort("пакеты пропали")
+        assertEquals(Scan360.Phase.IDLE, scan.phase)
+        assertTrue("бины ушли в carryover", scan.hasCarryover)
+
+        // Новый прогон: накопленное — отправная точка, а не ноль.
+        scan.start(t + 60_000)
+        assertEquals("carryover подхвачен", 1, scan.filledBins())
+    }
+
+    /** Пакет без азимута не теряется молча: счётчик виден в диагностике. */
+    @Test fun `packet without heading counted`() {
+        val scan = Scan360(cfg())
+        var t = 0L
+        scan.start(t)
+        t += 12_000
+        scan.onPacket(t, rssi(100.0))   // onHeading не вызывали
+        assertEquals("отсев по азимуту посчитан", 1, scan.noHeadingCount)
+        assertEquals("в бин ничего не попало", 0, scan.filledBins())
     }
 
     // ── Гейт: HIGH требует бока+тыл и depth ──────────────────────────────────

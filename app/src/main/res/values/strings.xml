@@ -1,3 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">lora-navigator</string>
+    <!-- Единый источник android:label в манифесте. НЕ дублировать через
+         resValue в buildTypes: два resValue("string", "app_name", …) —
+         по одному на debug и на release — конфликтуют, а манифесту нужен
+         ОДИН источник.
+
+         Разные лейблы debug/release делаются manifestPlaceholders:
+         в build.gradle.kts задаётся APP_NAME_LABEL ("Lora Navigator Debug"
+         или "Lora Navigator"), сюда он подставляется как строковый ресурс.
+         Суффикс «(debug)» отдельно не нужен — он уже в имени. -->
+    <string name="app_name">Lora Navigator</string>
 </resources>

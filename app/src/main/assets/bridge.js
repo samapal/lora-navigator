@@ -490,14 +490,46 @@
       if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
       setScanHint('');
     }
+    /* Счётчики источников направления ОТДЕЛЬНО. Раньше «нав.бины 3/8» читалось
+       как «программа копит всего 8 точек» — на деле это угловые бины пеленга,
+       а направление ещё и по градиенту и по пересечению лучей. */
+    var counters = [];
+    if (nav.gradSamples) counters.push('градиент: ' + nav.gradSamples + ' сэмп/' +
+      Math.round(nav.gradBase || 0) + ' м' + (nav.gradientReliable ? ' ✓' : ''));
+    if (nav.rayCount) counters.push('лучи: ' + nav.rayCount + '/6' +
+      (nav.raySigma != null ? ' (±' + Math.round(nav.raySigma) + 'м)' : ''));
+    if (nav.passiveBins != null) counters.push('бины круга: ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8));
+    if (nav.scanBinsFilled != null && nav.scanPhase === 'RUNNING') {
+      counters.push('бины скана: ' + nav.scanBinsFilled + '/' + (nav.scanBinsTotal || 8));
+    }
+
+    /* Живой относительный сектор: φ модели − курс. Обновляется каждый кадр —
+       при повороте на месте пакетов НЕТ, а «сзади → сбоку» должно смениться
+       сразу. Раньше абсолютный φ не менялся и пользователь решал, что
+       навигация игнорирует его поворот. */
+    var relTxt = '';
+    if (nav.relSector) {
+      relTxt = '\nМАЯК: ' + nav.relSector +
+        (nav.relBearing != null ? ' (' + pad3(Math.round(((nav.relBearing + 540) % 360) - 180)) + '° от курса)' : '') +
+        ' · по бинам круга';
+    }
+
+    /* Сырой S рядом со сглаженным: сглаженное живёт минуты (EMA по времени),
+       сырое — момент приёма пакета. Видно, фильтр врёт или сигнал таков. */
+    var sigTxt = '';
+    if (nav.rawS != null) {
+      sigTxt = ' · сырой ' + Math.round(nav.rawS) + ' дБм' +
+        (nav.rawSAge != null ? ' (' + Math.round(nav.rawSAge / 1000) + 'с)' : '');
+    }
+
     var ag = $('ag');
     if (ag) ag.textContent = 'НАВИГАТОР · ' + nav.mode +
       (nav.blindMode ? ' · ПОИСК БЕЗ КООРДИНАТ' : '') +
       (nav.sigma != null ? ' · σ=' + Math.round(nav.sigma) + 'м' : '') +
-      (nav.rssi != null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') +
-      /* Пассивная «живая модель круга» (blind-режим без скана): бины
-         копятся сами — показываем прогресс, чтобы было видно, что сбор идёт. */
-      (nav.passiveBins != null ? ' · нав.бины ' + nav.passiveBins + '/' + (nav.scanBinsTotal || 8) : '') +
+      (nav.rssi != null ? ' · ' + Math.round(nav.rssi) + ' дБм' : '') + sigTxt +
+      (counters.length ? '\n' + counters.join(' · ') : '') +
+      (nav.compassNote ? '\n⚠ ' + nav.compassNote : '') +
+      relTxt +
       '\n' + (nav.advice || '') + scanTxt;
 
     if (nav.targetLat != null && nav.targetLon != null) LN.setTarget(nav.targetLat, nav.targetLon, true);

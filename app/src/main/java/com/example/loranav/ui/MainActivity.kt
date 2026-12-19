@@ -188,6 +188,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastLat: Double? = null
     private var lastLon: Double? = null
 
+    /**
+     * Состояние гистерезиса выбора оси + углового EMA азимута.
+     * Живёт ЗДЕСЬ, а не внутри [AzimuthEstimator]: тот — синглтон, и поле
+     * внутри него разделилось бы между сессиями и юнит-тестами.
+     */
+    private val axisHold = AzimuthEstimator.AxisHold()
+
+    /**
+     * Последняя УСПЕШНО вычисленная склонение, градусы.
+     * Кэшируется намеренно: раньше при пропадании GPS-фикса склонение
+     * схлопывалось в 0.0, и азимут прыгал на ~11° (средняя полоса России),
+     * а потом возвращался — на «моргающем» GPS это выглядело как сбой компаса.
+     * Склонение меняется на ~0.1°/год, так что устаревание его не пугает.
+     */
+    private var cachedDeclination: Double? = null
+
+    /** Точность fusion-датчика из onAccuracyChanged (SENSOR_STATUS_*); null — неизвестно. */
+    private var rotationAccuracy: Int? = null
+
+    /** Момент последней строки лога компаса — рейт-лимит диагностики шага 0. */
+    private var lastCompassLogMs = 0L
+
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR &&
             event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR
@@ -195,31 +217,74 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
 
         // Истинный азимут оси корпуса с поправкой на магнитное склонение.
-        // Склонение считаем от последней известной позиции (fix GPS)
+        // Склонение считаем от последней известной позиции (fix GPS) и КЭШИРУЕМ:
+        // пропал фикс — продолжаем по последней, а не обнуляем (прыжок ~11°).
         val pos = service?.engine?.own
         if (pos != null) { lastLat = pos.lat; lastLon = pos.lon }
         val lat = lastLat; val lon = lastLon
         val declination = if (lat != null && lon != null) {
             runCatching {
                 GeomagneticField(
-                    lat.toFloat(), lon.toFloat(),
-                    (pos?.let { 0f } ?: 0f), System.currentTimeMillis(),
+                    lat.toFloat(), lon.toFloat(), 0f, System.currentTimeMillis(),
                 ).declination.toDouble()
-            }.getOrDefault(0.0)
-        } else 0.0
+            }.getOrNull()?.also { cachedDeclination = it } ?: cachedDeclination ?: 0.0
+        } else cachedDeclination ?: 0.0
 
-        val deg = AzimuthEstimator.trueAzimuth(rotationMatrix, kotlin.math.abs(rotationMatrix[8]), declination)
+        // Гистерезис выбора оси + угловой EMA: жёсткий порог |R[8]| > 0.7
+        // прыгал между ортогональными осями +Y и −Z на ~90° при наклоне ≈45°.
+        val absR8 = kotlin.math.abs(rotationMatrix[8])
+        val now = System.currentTimeMillis()
+        val deg = AzimuthEstimator.trueAzimuthHeld(
+            rotationMatrix, absR8, declination, axisHold, now,
+        )
 
         // Азимут — дешёвый и быстрый: в WebView шлём на 15 Гц (стрелка не дёргается),
         // полный onState (панель узлов, JSON) приходит из сервиса раз в секунду.
-        val now = System.currentTimeMillis()
         if (now - lastSentHeadingMs >= HEADING_MIN_INTERVAL_MS) {
             lastSentHeadingMs = now
-            service?.setHeading(deg, fusionSensorIsGame)
+            service?.setHeading(deg, fusionSensorIsGame, rotationAccuracy)
+            // Шаг 0 диагностики: какой сенсор, точность, наклон, сырой vs сглаженный.
+            // Log.w — на MIUI/LineageOS debug-логи режутся политикой прошивки.
+            if (now - lastCompassLogMs >= COMPASS_LOG_INTERVAL_MS) {
+                lastCompassLogMs = now
+                val raw = AzimuthEstimator.trueAzimuth(rotationMatrix, absR8, declination)
+                Log.w(
+                    TAG,
+                    "compass: raw=${"%.1f".format(raw)} smooth=${"%.1f".format(deg)} " +
+                        "absR8=${"%.2f".format(absR8)} flat=${axisHold.flatAxis} " +
+                        "game=$fusionSensorIsGame acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)}",
+                )
+            }
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    /**
+     * Точность fusion-датчика. Раньше была заглушкой `= Unit`: при
+     * SENSOR_STATUS_LOW / UNRELIABLE (размагниченный магнитометр, железо рядом)
+     * курс продолжал выглядеть достоверным. Теперь точность доходит до движка
+     * и участвует в `compassUntrusted`.
+     */
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (sensor?.type != Sensor.TYPE_ROTATION_VECTOR &&
+            sensor?.type != Sensor.TYPE_GAME_ROTATION_VECTOR
+        ) return
+        rotationAccuracy = accuracy
+        Log.w(
+            TAG,
+            "compass accuracy: $accuracy " +
+                when (accuracy) {
+                    SensorManager.SENSOR_STATUS_UNRELIABLE -> "(UNRELIABLE — курсу не верим)"
+                    SensorManager.SENSOR_STATUS_ACCURACY_LOW -> "(LOW — нужна калибровка «восьмёрка»)"
+                    SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> "(MEDIUM)"
+                    SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> "(HIGH)"
+                    else -> ""
+                },
+        )
+        // Текущий азимут сразу отдаём с новой точностью — не ждём следующего кадра.
+        service?.engine?.headingDeg?.let {
+            service?.setHeading(it, fusionSensorIsGame, accuracy)
+        }
+    }
 
     // ── Наблюдение за состоянием сервиса → WebView ─────────────────────────
 
@@ -325,6 +390,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         /* Пассивная «живая модель круга» (ПОИСК БЕЗ КООРДИНАТ без скана):
            заполненные бины; null — сбор выключен (bridge.js не рисует). */
         nav.passiveBins?.let { put("passiveBins", it) }
+        /* Сырой S + давность: UI показывает рядом со сглаженным — сглаженное
+           живёт минуты (EMA по времени), нужно «данные в моменте». */
+        nav.rawS?.let { put("rawS", it) }
+        nav.rawSAgeMs?.let { put("rawSAge", it) }
+        /* Относительный сектор (φ модели − курс): «маяк СПЕРЕДИ/СПРАВА/СЗАДИ/СЛЕВА».
+           Считается каждый тик — при повороте на месте пакетов нет. */
+        nav.relativeBearingDeg?.let { put("relBearing", it) }
+        nav.relativeSector?.let { put("relSector", it) }
+        /* Компас: честный статус (нет магнитометра / LOW-точность / залипание). */
+        put("compassUntrusted", nav.compassUntrusted)
+        nav.compassNote?.let { put("compassNote", it) }
+        /* Счётчики источников направления ОТДЕЛЬНО — чтобы «нав.бины 3/8» не
+           читалось как «всего 8 точек навигации». */
+        put("gradSamples", nav.gradientSamples)
+        put("gradBase", nav.gradientBaseM)
+        put("rayCount", nav.rayCount)
+        nav.rayFixSigmaM?.let { put("raySigma", it) }
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {
@@ -535,5 +617,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     companion object {
         /** Минимальный интервал отправки азимута в WebView (≈15 Гц). */
         private const val HEADING_MIN_INTERVAL_MS = 66L
+
+        /** Рейт-лимит строки лога компаса (шаг 0 диагностики), мс. */
+        private const val COMPASS_LOG_INTERVAL_MS = 2_000L
     }
 }

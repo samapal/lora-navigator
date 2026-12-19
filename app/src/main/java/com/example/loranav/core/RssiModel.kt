@@ -2,6 +2,7 @@ package com.example.loranav.core
 
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.log10
 import kotlin.math.max
@@ -36,18 +37,60 @@ data class RssiCalibration(
     }
 }
 
-/** Экспоненциальный сглаживатель RSSI (EMA, α≈0.35 — как в HTML-прототипе). */
-class RssiSmoother(private val alpha: Double = 0.35) {
+/**
+ * Экспоненциальный сглаживатель RSSI (EMA).
+ *
+ * Раньше α была ПОШТУЧНОЙ (константа 0.35): «память» считалась в пакетах,
+ * а не во времени. Пакет маяка приходит раз в ~12 с, поэтому хвост EMA
+ * (6–9 пакетов) давал 70–110 с заметного отставания — полевой симптом
+ * «нет ощущения, что данные в моменте используются».
+ *
+ * Теперь α = 1 − exp(−Δt/τ): сглаживание идёт по ВРЕМЕНИ. При τ=15 с и
+ * пакете раз в 12 с α≈0.55 — отставание спадает в разы, а одиночный
+ * всплеск по-прежнему режется.
+ *
+ * @param alpha     запасная поштучная α, если время не передаётся (тесты)
+ * @param tauMs     постоянная времени, мс; 0 → Timeless-режим (alpha)
+ * @param maxAlpha  потолок α: защита от «сырого» прохода при длинном Δt
+ */
+class RssiSmoother(
+    private val alpha: Double = 0.35,
+    private val tauMs: Double = TIME_BASED_TAU_MS,
+    private val maxAlpha: Double = 0.8,
+) {
     private var value: Double? = null
+    private var lastMs: Long = 0L
 
-    fun step(x: Double): Double {
+    /**
+     * @param x     новый замер, дБм
+     * @param tsMs  момент замера; 0 — поштучный режим (обратная совместимость)
+     */
+    fun step(x: Double, tsMs: Long = 0L): Double {
         val prev = value
-        value = if (prev == null) x else prev + alpha * (x - prev)
+        if (prev == null) {
+            value = x
+            lastMs = tsMs
+            return x
+        }
+        val a = if (tauMs > 0.0 && tsMs > 0L && lastMs > 0L && tsMs > lastMs) {
+            // α = 1 − exp(−Δt/τ), ограниченная сверху: при разрыве потока
+            // (Δt = минута) α → 1 и сглаживание выключилось бы само.
+            (1.0 - exp(-(tsMs - lastMs) / tauMs)).coerceIn(0.0, maxAlpha)
+        } else {
+            alpha
+        }
+        lastMs = tsMs
+        value = prev + a * (x - prev)
         return value!!
     }
 
     val current: Double? get() = value
-    fun reset() { value = null }
+    fun reset() { value = null; lastMs = 0L }
+
+    companion object {
+        /** Постоянная времени по умолчанию, мс (15 с ≈ один пакет маяка). */
+        const val TIME_BASED_TAU_MS = 15_000.0
+    }
 }
 
 /**
@@ -72,6 +115,9 @@ class GradientTracker(private val minBaseM: Double = 25.0, private val maxAgeSam
         samples.addLast(sample)
         while (samples.size > maxAgeSamples) samples.removeFirst()
     }
+
+    /** Сколько сэмплов в окне — для UI («градиент: N сэмплов / база M м»). */
+    val sampleCount: Int get() = samples.size
 
     data class Gradient(
         /** Пеленг на рост сигнала, градусы. */
