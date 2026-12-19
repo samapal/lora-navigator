@@ -180,6 +180,14 @@ class NavigatorEngine {
     private var encryptedFromTarget = 0
 
     /**
+     * Пакеты НЕ выбранного узла (диагностика). поле экземпляра (T1.5):
+     * раньше лежало в companion object — счётчик делился между всеми
+     * экземплярами движка (тесты/сервис создавали по одному, но это была
+     * мина с глобальным состоянием).
+     */
+    private var offNodePackets = 0
+
+    /**
      * true — стрелка в текущем тике ведётся от ГРУБОГО собственного фикса
      * (cell/Wi-Fi): для UI-пометки в advice и для NavState (G6).
      */
@@ -620,6 +628,13 @@ class NavigatorEngine {
         }
         // EMA по ВРЕМЕНИ: α = 1 − exp(−Δt/τ) вместо поштучной 0.35.
         smoothedRssi = smoother.step(median, nowMs)
+        /* T1.5: окно тренда пополняется ЗДЕСЬ — один раз на пакет, а не на
+           каждый вызов state()/rssiTrend() (pushUiState зовётся на каждом
+           пакете/тике/обновлении списка узлов). */
+        smoothedRssi?.let {
+            rssiHistory.addLast(it)
+            while (rssiHistory.size > TREND_WINDOW) rssiHistory.removeFirst()
+        }
 
         // Пакет → замер в сектор скана (атрибуция по heading в момент приёма,
         // интерполяция по кольцу азимута). Завершённый прогон становится лучом.
@@ -902,9 +917,14 @@ class NavigatorEngine {
      */
     private val rssiHistory = ArrayDeque<Double>()
 
+    /**
+     * Тренд по окну [TREND_WINDOW] последних сглаженных уровней. ЧИСТАЯ функция:
+     * окно пополняется ТОЛЬКО в [onSample] (T1.5) — state() может вызываться
+     * несколько раз за тик (pushUiState на каждом пакете/тике/списке), и
+     * мутация внутри rssiTrend сдвигала окно на каждый вызов: «окно на 6
+     * замеров» покрывало секунды вместо пакетов.
+     */
     private fun rssiTrend(): String {
-        rssiHistory.addLast(smoothedRssi ?: return "STEADY")
-        while (rssiHistory.size > TREND_WINDOW) rssiHistory.removeFirst()
         if (rssiHistory.size < 3) return "STEADY"
         val delta = rssiHistory.last() - rssiHistory.first()
         return when {
@@ -1447,7 +1467,6 @@ class NavigatorEngine {
             beaconAgeS = fix?.ageS,
             wedgeBearing = wedgeBearing,
             scanPhase = scan.phase.name,
-            scanProgressDeg = 0.0,
             scanBearing = scan.result?.bearingDeg,
             scanFilledBins = scan.filledBins(),
             rayFixLat = raySolution?.lat,
@@ -1522,7 +1541,6 @@ class NavigatorEngine {
         private const val TAG = "NavigatorEngine"
 
         /** Пакеты не выбранного узла — для редкой диагностики. */
-        private var offNodePackets = 0
         /** Радиус, внутри которого градиент на всенаправленных ещё что-то знает. */
         const val GRADIENT_CONE_M = 250.0
 

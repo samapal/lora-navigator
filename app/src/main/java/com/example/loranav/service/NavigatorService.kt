@@ -26,6 +26,7 @@ import com.example.loranav.mesh.LinkManager
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 import com.example.loranav.mesh.RadioTransports
+import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavigatorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -207,6 +208,10 @@ class NavigatorService : Service() {
     override fun onDestroy() {
         tickerJob?.cancel()
         stopGps()
+        // T1.5: состояние компаса сбрасывается вместе с сервисом.
+        axisHold.reset()
+        rotationAccuracy = null
+        lastRotationFrameMs = 0L
         // BLE должен закрыться даже при отмене scope: disconnect в NonCancellable
         // (иначе scope.cancel() убивал корутину до client.disconnect()).
         runCatching {
@@ -312,6 +317,49 @@ class NavigatorService : Service() {
      *   Раньше точность терялась на этом стыке и размагниченный магнитометр
      *   выглядел как достоверный курс («повернул на запад — стрелка на востоке»).
      */
+    /**
+     * T1.5: состояние компаса (гистерезис оси + угловой EMA азимута) и
+     * точность fusion-датчика живут В СЕРВИСЕ: MainActivity только форвардит
+     * сырую матрицу поворота. Состояние переживает пересоздание Activity и
+     * сбрасывается вместе с сервисом (onDestroy) и разрывом потока сенсора.
+     */
+    private val axisHold = AzimuthEstimator.AxisHold()
+    private var rotationAccuracy: Int? = null
+    private var rotationFusionIsGame = false
+
+    /** Момент последнего кадра сенсора — watchdog разрыва потока (> RESET_GAP_MS). */
+    private var lastRotationFrameMs = 0L
+
+    /**
+     * Кадр rotation-вектора от Activity: сервис сам считает истинный азимут
+     * ([AzimuthEstimator.trueAzimuthHeld]) и зовёт [setHeading].
+     *
+     * @param matrix     9 элементов SensorManager.getRotationMatrixFromVector
+     * @param absR8      |R[8]| — косинус наклона (выбор оси хвата)
+     * @param declination магнитное склонение (Activity считает по GeomagneticField)
+     * @param nowMs      время кадра, мс
+     */
+    fun onRotationMatrix(matrix: FloatArray, absR8: Float, declination: Double, nowMs: Long) {
+        // Разрыв потока > RESET_GAP_MS: AxisHold сбрасывает EMA внутри
+        // smoothAzimuth, но выбор оси должен начать заново с дефолта.
+        if (lastRotationFrameMs != 0L && nowMs - lastRotationFrameMs > AzimuthEstimator.RESET_GAP_MS) {
+            axisHold.reset()
+        }
+        lastRotationFrameMs = nowMs
+        val deg = AzimuthEstimator.trueAzimuthHeld(matrix, absR8, declination, axisHold, nowMs)
+        setHeading(deg, rotationFusionIsGame, rotationAccuracy)
+    }
+
+    /** Точность fusion-датчика (SENSOR_STATUS_*) — форвардит MainActivity. */
+    fun setRotationAccuracy(accuracy: Int) {
+        rotationAccuracy = accuracy
+    }
+
+    /** Тип fusion-сенсора: true — GAME_ROTATION_VECTOR (нет магнитометра). */
+    fun setRotationFusionIsGame(isGame: Boolean) {
+        rotationFusionIsGame = isGame
+    }
+
     fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
         engine.setHeading(deg, fusionIsGame, accuracy)
         // Кольцо азимута для скана: пакет атрибутируется по heading в момент

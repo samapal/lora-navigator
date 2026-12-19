@@ -120,7 +120,6 @@ data class NavState(
      */
     val wedgeBearing: Double?,
     val scanPhase: String,
-    val scanProgressDeg: Double,
     val scanBearing: Double?,
     /** Покрытие скана: заполненные бины из Scan360.MIN_FILLED_BINS. */
     val scanFilledBins: Int = 0,

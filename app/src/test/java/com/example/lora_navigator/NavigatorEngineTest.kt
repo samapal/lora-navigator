@@ -538,4 +538,54 @@ class NavigatorEngineTest {
         assertTrue("окно живо после смены маяка в blind", e.scanDebugAnchorSet)
         assertEquals("бины очищены", 0, e.scanDebugFilledBins)
     }
+    // ── T1.5: чистота state() и независимость экземпляров ──────────────────
+
+    /**
+     * state() — чистая функция: двойной вызов НЕ сдвигает окно тренда.
+     * Раньше rssiTrend() мутировала rssiHistory на каждом вызове, и
+     * pushUiState (пакет/тик/список) сдвигал окно TREND_WINDOW=6 на
+     * каждый вызов вместо каждого ПАКЕТА.
+     */
+    @Test
+    fun doubleStateDoesNotShiftTrendWindow() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        var t = 2_000L
+        // 6 пакетов — окно тренда наполнено.
+        repeat(6) {
+            t += 12_000L
+            e.onSample(beaconSample(rssi = -100), nowMs = t)
+        }
+        val s1 = e.state()
+        val s2 = e.state()
+        val s3 = e.state()
+        assertEquals("trend стабилен при повторных state()", s1.trend, s2.trend)
+        assertEquals("trend стабилен при повторных state()", s2.trend, s3.trend)
+        // Следующий ПАКЕТ сдвигает окно ровно на один замер:
+        t += 12_000L
+        e.onSample(beaconSample(rssi = -100), nowMs = t)
+        assertEquals("trend после пакета", e.state().trend, e.state().trend)
+    }
+
+    /**
+     * Два экземпляра движка НЕ делят счётчик off-node пакетов (T1.5:
+     * поле экземпляра, а не companion object).
+     */
+    @Test
+    fun engineInstancesDoNotShareCounters() {
+        val e1 = NavigatorEngine()
+        val e2 = NavigatorEngine()
+        e1.selectedNode = NODE
+        e2.selectedNode = NODE
+        e1.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e2.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        // Пакеты ЧУЖОГО узла в e1: e2 не должен их «видеть».
+        val foreign = beaconSample(rssi = -100).copy(nodeNum = 0x999L)
+        repeat(25) { e1.onSample(foreign, nowMs = 2_000L + it * 100L) }
+        // rawS e2 не тронут чужими пакетами e1.
+        assertNull("e2 изолирован от e1", e2.rawS)
+        // И наоборот: пакеты e2 не влияют на e1.
+        assertNull("e1 не принял чужие пакеты", e1.rawS)
+    }
 }

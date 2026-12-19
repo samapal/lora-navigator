@@ -27,7 +27,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavState
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
@@ -87,6 +86,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             service?.onUsbPorts = { ports ->
                 postToWeb("window.LN&&LN.onUsbPorts(${JSONArray(ports).toString()})")
             }
+            service?.setRotationFusionIsGame(fusionSensorIsGame)
             observeService()
             // Азимут лёгким потоком (10–20 Гц) — стрелка компаса не дёргается;
             // полный onState с JSON узлов продолжает идти раз в секунду.
@@ -124,6 +124,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val rv = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         rotationSensor = rv ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         fusionSensorIsGame = rv == null
+        // T1.5: тип сенсораизвестен до bind — сервис принимает его заранее.
+        service?.setRotationFusionIsGame(fusionSensorIsGame)
 
         handleUsbAttachIntent(intent)
     }
@@ -188,13 +190,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastLat: Double? = null
     private var lastLon: Double? = null
 
-    /**
-     * Состояние гистерезиса выбора оси + углового EMA азимута.
-     * Живёт ЗДЕСЬ, а не внутри [AzimuthEstimator]: тот — синглтон, и поле
-     * внутри него разделилось бы между сессиями и юнит-тестами.
-     */
-    private val axisHold = AzimuthEstimator.AxisHold()
-
+    /* T1.5: AxisHold переехал в NavigatorService — состояние компаса
+       переживает пересоздание Activity. */
     /**
      * Последняя УСПЕШНО вычисленная склонение, градусы.
      * Кэшируется намеренно: раньше при пропадании GPS-фикса склонение
@@ -230,28 +227,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }.getOrNull()?.also { cachedDeclination = it } ?: cachedDeclination ?: 0.0
         } else cachedDeclination ?: 0.0
 
-        // Гистерезис выбора оси + угловой EMA: жёсткий порог |R[8]| > 0.7
-        // прыгал между ортогональными осями +Y и −Z на ~90° при наклоне ≈45°.
+        /* T1.5: расчёт азимута (гистерезис оси + угловой EMA) живёт В СЕРВИСЕ —
+           состояние компаса переживает пересоздание Activity. Здесь только
+           форвард сырой матрицы; рейт-лимит ~15 Гц остаётся на стороне Activity. */
         val absR8 = kotlin.math.abs(rotationMatrix[8])
         val now = System.currentTimeMillis()
-        val deg = AzimuthEstimator.trueAzimuthHeld(
-            rotationMatrix, absR8, declination, axisHold, now,
-        )
-
-        // Азимут — дешёвый и быстрый: в WebView шлём на 15 Гц (стрелка не дёргается),
-        // полный onState (панель узлов, JSON) приходит из сервиса раз в секунду.
         if (now - lastSentHeadingMs >= HEADING_MIN_INTERVAL_MS) {
             lastSentHeadingMs = now
-            service?.setHeading(deg, fusionSensorIsGame, rotationAccuracy)
-            // Шаг 0 диагностики: какой сенсор, точность, наклон, сырой vs сглаженный.
+            service?.onRotationMatrix(rotationMatrix.copyOf(), absR8, declination, now)
+            // Шаг 0 диагностики: какой сенсор, точность, наклон.
             // Log.w — на MIUI/LineageOS debug-логи режутся политикой прошивки.
             if (now - lastCompassLogMs >= COMPASS_LOG_INTERVAL_MS) {
                 lastCompassLogMs = now
-                val raw = AzimuthEstimator.trueAzimuth(rotationMatrix, absR8, declination)
+                val raw = service?.engine?.headingDeg
                 Log.w(
                     TAG,
-                    "compass: raw=${"%.1f".format(raw)} smooth=${"%.1f".format(deg)} " +
-                        "absR8=${"%.2f".format(absR8)} flat=${axisHold.flatAxis} " +
+                    "compass: az=${raw?.let { "%.1f".format(it) } ?: "—"} " +
+                        "absR8=${"%.2f".format(absR8)} " +
                         "game=$fusionSensorIsGame acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)}",
                 )
             }
@@ -269,6 +261,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             sensor?.type != Sensor.TYPE_GAME_ROTATION_VECTOR
         ) return
         rotationAccuracy = accuracy
+        service?.setRotationAccuracy(accuracy)
         Log.w(
             TAG,
             "compass accuracy: $accuracy " +
@@ -280,10 +273,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     else -> ""
                 },
         )
-        // Текущий азимут сразу отдаём с новой точностью — не ждём следующего кадра.
-        service?.engine?.headingDeg?.let {
-            service?.setHeading(it, fusionSensorIsGame, accuracy)
-        }
+        /* T1.5: дубль setHeading убран — точность хранится в сервисе
+           (setRotationAccuracy) и подмешается на следующем кадре сенсора. */
     }
 
     // ── Наблюдение за состоянием сервиса → WebView ─────────────────────────
@@ -369,7 +360,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("targetLon", nav.targetLon ?: JSONObject.NULL)
         put("sigma", nav.beaconSigmaM ?: JSONObject.NULL)
         put("scanPhase", nav.scanPhase)
-        put("scanProgress", nav.scanProgressDeg)
         put("scanBearing", nav.scanBearing ?: JSONObject.NULL)
         // Слепой поиск по сигналу («ПОИСК БЕЗ КООРДИНАТ»): фаза/режим/дистанция
         // и подсказка темпа Скан-360° — для UI и пошаговых инструкций.

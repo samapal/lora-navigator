@@ -810,12 +810,19 @@ class Scan360(val cfg: Config = Config()) {
     // Ниже — свободный оборот (paced=false): путь юнит-тестов фита.
 
     /** Устойчив ли частичный фит для перехода bootstrap→добор (явный порог). */
+    /**
+     * @visible-for-testing живёт ради paced=false (путь юнит-тестов фита и legacy-вызовов);
+     * в боевом ведомом обходе (paced=true) не вызывается.
+     */
     private fun fitStable(f: Fit?): Boolean =
         f != null && f.coveredBins >= cfg.bootstrapMinBins &&
             f.coverageDeg >= cfg.bootstrapMinCoverageDeg &&
             f.depthDb >= cfg.bootstrapMinDepthDb
 
     /** Покрыты ли информативные сектора вокруг φ: фронт ±45°, бока ±90°±22°, тыл ±45°. */
+    /**
+     * @visible-for-testing: только paced=false путь; в боевом обходе не используется.
+     */
     private fun isReadyAround(phiDeg: Double): Boolean {
         val groups = listOf(
             Pair(phiDeg, 45.0),                       // фронт
@@ -834,6 +841,9 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     /** Промпт свободного оборота: bootstrap либо добор ближайшего информативного сектора. */
+    /**
+     * @visible-for-testing: только paced=false путь (свободный оборот + добор-подсказки).
+     */
     private fun buildPrompt(fit: Fit?, note: String): Prompt {
         val filled = filledBins()
         val target = if (fitStable(fit)) topupTarget(fit!!.phiDeg) else null
@@ -859,6 +869,9 @@ class Scan360(val cfg: Config = Config()) {
     }
 
     /** Ближайший недобранный информативный сектор вокруг φ (стрелка свободного оборота). */
+    /**
+     * @visible-for-testing: только paced=false путь.
+     */
     private fun topupTarget(phiDeg: Double): Double? {
         val informative = (0 until binCount).filter { bin ->
             val c = bin * cfg.sectorDeg + cfg.sectorDeg / 2
