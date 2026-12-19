@@ -858,12 +858,15 @@ class NavigatorEngine {
         val closeThreshold =
             if (inCloseZone) RssiCalibration.CLOSE_DBM + CLOSE_HYSTERESIS_DB
             else RssiCalibration.CLOSE_DBM
+        // G2: GO_TO достижим БЕЗ RSSI. Раньше sm == null -> COLD стояло первым
+        // и блокировало GO_TO даже при валидных координатах (пакет с координатами
+        // через ретранслятор без rx_rssi — обычный случай на дистанции).
+        val goToBlocked = deltaFailStreak >= 2
         mode = when {
-            sm == null -> NavMode.COLD
             // SX1262 насыщается около -40 дБм: цель рядом, дистанция по сигналу meaningless
-            dist != null && dist < 15.0 && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
-            sm >= closeThreshold -> NavMode.CLOSE
-            fix != null && fix.sigmaM <= 100.0 && deltaFailStreak < 2 -> NavMode.GO_TO
+            dist != null && dist < 15.0 && sm != null && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
+            fix != null && fix.sigmaM <= GO_TO_SIGMA_M && !goToBlocked -> NavMode.GO_TO
+            sm != null && sm >= closeThreshold -> NavMode.CLOSE
             fix != null && fix.sigmaM <= 400.0 -> NavMode.GRADIENT
             else -> NavMode.COLD
         }
@@ -1134,7 +1137,9 @@ class NavigatorEngine {
         fails: Int,
     ): String {
         if (selectedNode == null) return "Выберите узел-маяк (панель 02)"
-        if (sm == null) return "ОЖИДАНИЕ ПАКЕТОВ ОТ МАЯКА…"
+        /* G2: проверку sm == null ПЕРЕНЕСЛИ ниже GO_TO — «ОЖИДАНИЕ ПАКЕТОВ…»
+           больше не гасит advice режима GO_TO (валидный фикс + пакет без
+           rx_rssi через ретранслятор — штатный сценарий на дистанции). */
         /* Приоритет 0: abort скана (насыщение/пропали пакеты) показываем всегда —
            это действие пользователя, а не фоновая деталь. Чистится при старте
            скана и при смене узла. */
@@ -1190,14 +1195,16 @@ class NavigatorEngine {
         if (blindActive() && mode != NavMode.FOUND) {
             return blindAdviceText(ownNote) + abortNote + compassNote
         }
+        /* G2: «ОЖИДАНИЕ ПАКЕТОВ…» — только когда пакетов нет И РЕЖИМА нет.
+           Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
+        if (sm == null) return "ОЖИДАНИЕ ПАКЕТОВ ОТ МАЯКА…"
         when (mode) {
             NavMode.GO_TO -> {
                 if (fails >= 2) return "GPS маяка противоречит сигналу (Δ=" +
                     (delta?.let { "%.0f".format(it) } ?: "—") + " дБ) — перехожу на градиент"
                 val sig = fix?.sigmaM?.let { " ±%.0f м".format(it) } ?: ""
                 return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig). RSSI — валидатор.$abortNote"
-            }
-            NavMode.GRADIENT -> {
+            }            NavMode.GRADIENT -> {
                 // Физика: критерий |∇|·база ≥ 2σ требует пройти ≈ 0.92·d при σ=6 дБ
                 val needM = (estM ?: dist)?.let { d -> "%.0f".format(0.92 * d) }
                 val baseHint = needM?.let { " (нужно пройти ~$it м)" } ?: ""
@@ -1407,6 +1414,9 @@ class NavigatorEngine {
 
         /** Гистерезис порога CLOSE, дБ (защита от дёргания режимов на шумящем RSSI). */
         const val CLOSE_HYSTERESIS_DB = 4.0
+
+        /** G2: порог σ координат маяка для GO_TO, м. */
+        const val GO_TO_SIGMA_M = 100.0
 
         /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
         const val GRADIENT_RAY_INTERVAL_MS = 30_000L
