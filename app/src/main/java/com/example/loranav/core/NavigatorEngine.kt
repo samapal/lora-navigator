@@ -413,7 +413,7 @@ class NavigatorEngine {
             originLat = f.lat
             originLon = f.lon
         }
-        odometer.add(f.lat, f.lon, f.tsMs)
+        odometer.add(f.lat, f.lon, f.accuracyM, f.speedMps, f.tsMs)
     }
 
     /** Сброс при смене выбранного узла. */
