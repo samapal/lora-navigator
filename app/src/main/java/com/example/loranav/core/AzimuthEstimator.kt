@@ -27,7 +27,10 @@ object AzimuthEstimator {
     private const val FLAT_THRESHOLD = 0.7f
 
     /**
-     * Истинный азимут (0 = север, 90 = восток), градусы.
+     * Истинный азимут (0 = север, 90 = восток), градусы — для ДИАГНОСТИКИ
+     * (лог «raw» в MainActivity). ОСЬ выбирается жёстко по |R[8]| > 0.7 —
+     * именно этот жёсткий выбор и давал скачок ~90° при наклоне ≈45°;
+     * для навигации используется [trueAzimuthHeld] с гистерезисом.
      *
      * @param rotationMatrix 9 элементов из SensorManager.getRotationMatrixFromVector
      * @param absR8          |R[8]| — используется для выбора «плоский/вертикальный» хват
