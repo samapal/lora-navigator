@@ -625,6 +625,15 @@ class NavigatorEngine {
 
     /** Запустить скан: свободный оборот, МНК-фит по всему кругу (см. [scan]). */
     fun startScan360(nowMs: Long = System.currentTimeMillis()) {
+        /* Приоритет 0а (P3.4): ведомый скан ведёт пользователя стрелкой —
+           при недостоверном компасе обход бинов невозможен (ALIGN никогда
+           не сойдётся). Отказ с честной причиной вместо мучений. */
+        if (compassUntrusted) {
+            scanAbortReason =
+                "компас недостоверен — калибруйте («восьмёрка»), ведомый скан невозможен"
+            Log.w(TAG, "scan360: отказ — компас недостоверен (fusion=$headingFusionUnreliable, acc=$headingAccuracy)")
+            return
+        }
         /* Приоритет 0: в зоне насыщения (цель в десятках метров) скан физически
            не работает — диаграмма плоская, RSSI/SNR прыгают на ±10 дБ. Отказ
            вместо вида: advice «отойдите 50–100 м / шаг-и-сравнение». */
@@ -636,22 +645,19 @@ class NavigatorEngine {
             Log.w(TAG, "scan360: отказ — насыщение S=${"%.1f".format(sm)}")
             return
         }
-        scan = Scan360(
-            Scan360.Config(
-                sectorDeg = 45.0,
-                minSamplesPerBin = 2,
-                saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
-            ),
-        )
+        /* P3.4: НЕ пересоздаём Scan360 — пассивные бины и кольцо азимута
+           живут дальше. Prefill: если пассивное окно свежее (якорь near
+           текущей own), его бины — отправная точка ведомого обхода (обходим
+           только недобранные). start сам выключает collecting; stopCollecting
+           после start НЕ вызываем — он стёр бы prefill и результат. */
+        val o = own
+        val prefill = scan.collecting && o != null && !scan.windowStale(o.lat, o.lon)
         scanAbortReason = null
-        scan.start(nowMs)
-        // Ручной прогон имеет приоритет: пассивное окно чистое, пока идёт
-        // скан (сбор возобновится сам после finish — collecting не сбрасываем).
-        scan.stopCollecting(nowMs)
+        scan.start(nowMs, keepBins = prefill)
         // Синхронизация blindPhase: во время RUNNING advice НЕ печатает
         // «направление ещё не определено» (чинит мерцание ПОИСК ПО СИГНАЛУ).
         if (blindMode || blindActive()) blindPhase = BlindLocator.Phase.NEEDS_SCAN
-        Log.w(TAG, "scan360: старт свободного оборота (45°/бин, МНК-фит, saturate=${"%.0f".format(RssiCalibration.SATURATION_DBM + 2.0)} дБм)")
+        Log.w(TAG, "scan360: старт ведомого обхода (45°/бин, prefill=$prefill, бины ${scan.filledBins()})")
     }
 
     /** Остановить скан вручную: считает по накопленному (gate может быть LOW). */
