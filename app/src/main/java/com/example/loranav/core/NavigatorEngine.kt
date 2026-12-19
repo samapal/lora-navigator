@@ -833,7 +833,9 @@ class NavigatorEngine {
 
     private fun recompute(nowMs: Long) {
         val sm = smoothedRssi
-        val o = own
+        /* G6: для GO_TO дистанция считается от ownDisplay (включая грубый фикс):
+           раньше при accuracy > 150 м dist = null и стрелки/дистанции не было. */
+        val o = if (mode == NavMode.GO_TO) ownDisplay else own
         val fix = beacon.currentFix(nowMs)
         val dist = if (fix != null && o != null) Geo.distance(o.lat, o.lon, fix.lat, fix.lon) else null
 
@@ -1095,15 +1097,20 @@ class NavigatorEngine {
         /* G0: ownCoarseUsed — стрелка идёт от грубого own или от хорошего own.
            Показывается в advice (G6/G8) и в NavState. */
         bearingOwnCoarseUsed = own == null && ownCoarse != null
-        val o = own ?: return null
+        /* G6: GO_TO достижим при ГРУБОМ собственном фиксе (accuracy > 150 м):
+           раньше «val o = own ?: return null» лишало стрелки вообще, даже с
+           валидной целью. ownCoarse разрешён ТОЛЬКО для GO_TO; одометрия/
+           градиент/RayFix/пассивные бины по-прежнему питаются хорошим фиксом. */
+        val oNav = own ?: ownCoarse.takeIf { mode == NavMode.GO_TO } ?: return null
         when {
             mode == NavMode.FOUND -> return null
             mode == NavMode.GO_TO && fix != null ->
-                return Geo.bearing(o.lat, o.lon, fix.lat, fix.lon)
+                return Geo.bearing(oNav.lat, oNav.lon, fix.lat, fix.lon)
             // 2. RayFix дал координаты цели (из сканов ИЛИ градиент-лучей) —
-            //    идём к точке пересечения.
-            raySolution != null ->
-                return Geo.bearing(o.lat, o.lon, raySolution!!.lat, raySolution!!.lon)
+            //    идём к точке пересечения. ownCoarse здесь НЕ используется:
+            //    лучи строятся по хорошим фиксам (G6).
+            raySolution != null && own != null ->
+                return Geo.bearing(own!!.lat, own!!.lon, raySolution!!.lat, raySolution!!.lon)
             // 3. Градиент — основной пеленг при движении: стрелка РЕАГИРУЕТ
             //    на ходьбу (полевой провал: застывший scan.result перекрывал
             //    живой градиент). Теневой клин по-прежнему вето.
@@ -1123,7 +1130,7 @@ class NavigatorEngine {
             //    больше не отражает текущую позицию, не ведём стрелку.
             scan.result != null &&
                 scan.result!!.gate != Scan360.Gate.LOW && !compassUntrusted &&
-                !(scan.result!!.passive && scan.windowStale(o.lat, o.lon)) ->
+                !(scan.result!!.passive && own != null && scan.windowStale(own!!.lat, own!!.lon)) ->
                 return scan.result!!.bearingDeg
         }
         return null
@@ -1207,8 +1214,13 @@ class NavigatorEngine {
                 if (fails >= 2) return "GPS маяка противоречит сигналу (Δ=" +
                     (delta?.let { "%.0f".format(it) } ?: "—") + " дБ) — перехожу на градиент"
                 val sig = fix?.sigmaM?.let { " ±%.0f м".format(it) } ?: ""
-                return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig). RSSI — валидатор.$abortNote"
-            }            NavMode.GRADIENT -> {
+                /* G6: собственная позиция грубая — стрелка всё равно ведёт
+                   (bearing по ownCoarse), но честно предупреждаем о точности. */
+                val coarseNote = ownCoarse?.takeIf { own == null }
+                    ?.let { " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — точность ±${"%.0f".format(it.accuracyM)} м]" } ?: ""
+                return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig). RSSI — валидатор.$coarseNote$abortNote"
+            }
+            NavMode.GRADIENT -> {
                 // Физика: критерий |∇|·база ≥ 2σ требует пройти ≈ 0.92·d при σ=6 дБ
                 val needM = (estM ?: dist)?.let { d -> "%.0f".format(0.92 * d) }
                 val baseHint = needM?.let { " (нужно пройти ~$it м)" } ?: ""
@@ -1291,7 +1303,8 @@ class NavigatorEngine {
 
     fun state(): NavState {
         val fix = beacon.currentFix()
-        val o = own
+        /* G6: distanceM для GO_TO — от ownDisplay (включая грубый own). */
+        val o = if (mode == NavMode.GO_TO) ownDisplay else own
         val sm = smoothedRssi
         val dist = if (fix != null && o != null) Geo.distance(o.lat, o.lon, fix.lat, fix.lon) else null
         val estM = sm?.let { if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it) }
