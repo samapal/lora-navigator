@@ -314,6 +314,26 @@ class NavigatorEngine {
     /** Заполненные бины пассивного окна — для теста сброса. */
     val scanDebugFilledBins: Int get() = scan.filledBins()
 
+    // ── T1.6: снимок для SessionLog ─────────────────────────────────────────
+
+    /** Текущий режим FSM — для JSONL-логгера. */
+    val logModeName: String get() = mode.name
+
+    /** Текущий азимут стрелки — для JSONL-логгера. */
+    val logBearingDeg: Double? get() = bearing
+
+    /** Источник стрелки («nav»/«blind»/«scan-target») — для JSONL-логгера. */
+    val logBearingSource: String? get() = bearingSource
+
+    /** Фаза скана — для JSONL-логгера. */
+    val logScanPhaseName: String get() = scan.phase.name
+
+    /** Gate результата скана/окна — для JSONL-логгера (null — результата нет). */
+    val logScanGateName: String? get() = scan.result?.gate?.name
+
+    /** ω курса (°/с) по кольцу азимута скана — для JSONL-логгера. */
+    val logHeadingOmegaDps: Double? get() = scan.omegaNow()
+
     /** Порог старения пассивного окна (max(20, acc·1.5)) — тесты T1.3. */
     val scanDebugDriftThresholdM: Double get() = scan.driftThresholdM
 

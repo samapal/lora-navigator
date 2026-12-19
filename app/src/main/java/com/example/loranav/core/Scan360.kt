@@ -935,6 +935,12 @@ class Scan360(val cfg: Config = Config()) {
         return dd / dtS
     }
 
+    /**
+     * ω курса (°/с) СЕЙЧАС по кольцу азимута (T1.6: поле для SessionLog).
+     * null — кольца не хватает (менее двух сэмплов).
+     */
+    fun omegaNow(): Double? = omegaAt(System.currentTimeMillis())
+
     private fun headingAt(ts: Long): Double? {
         if (ring.isEmpty()) return null
         val a = ring.lastOrNull { it.first <= ts } ?: ring.first()

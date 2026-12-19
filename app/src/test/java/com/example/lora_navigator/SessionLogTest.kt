@@ -1,0 +1,89 @@
+package com.example.lora_navigator
+
+import com.example.loranav.core.SessionLog
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * T1.6: JSONL-логгер сессии — сериализация записи и контракт полей.
+ * (Файловый writer с ротацией живёт в сервисе и проверяется полевым
+ * сценарием: пишется при выключенном экране, размер ограничен 5 МБ × 3.)
+ *
+ * Парсинг — ручной (org.json в Android-stub на JVM возвращает дефолты,
+ * что подтверждено падением serialize до перехода на ручной сбор).
+ */
+class SessionLogTest {
+
+    /** Простой поиск поля в JSON-строке: "\"key\":value" или "\"key\":\"value\"". */
+    private fun hasField(json: String, key: String): Boolean = json.contains("\"$key\":")
+
+    /**
+     * Полная запись пакета содержит все поля ТЗ: t, nodeNum, packetId,
+     * rssi, snr, S, hops, heading, omega, lat, lon, acc, speed, mode,
+     * bearing, bearingSource, scanPhase, binsFilled, gate.
+     */
+    @Test
+    fun entrySerializesAllContractFields() {
+        val log = SessionLog()
+        val snap = SessionLog.Snapshot(
+            headingDeg = 123.4,
+            omegaDps = 5.6,
+            ownLat = 45.0,
+            ownLon = 35.0,
+            accM = 8f,
+            speedMps = 1.2f,
+            mode = "GRADIENT",
+            bearingDeg = 100.0,
+            bearingSource = "nav",
+            scanPhase = "IDLE",
+            binsFilled = 3,
+            gate = "MEDIUM",
+        )
+        val e = log.entry(
+            nodeNum = 0x1234ABCDL,
+            packetId = 42,
+            rssi = -95,
+            snr = 8.5,
+            sDb = -95.3,
+            hops = 0,
+            nowMs = 1_700_000_000_000L,
+            snap = snap,
+        )
+        val json = log.serialize(e)
+        for (key in listOf(
+            "t", "nodeNum", "packetId", "rssi", "snr", "S", "hops",
+            "heading", "omega", "lat", "lon", "acc", "speed",
+            "mode", "bearing", "bearingSource", "scanPhase", "binsFilled", "gate",
+        )) {
+            assertTrue("поле '$key' отсутствует в $json", hasField(json, key))
+        }
+        assertTrue("t = момент записи", json.contains("\"t\":1700000000000"))
+        assertTrue("mode", json.contains("\"mode\":\"GRADIENT\""))
+        assertTrue("bearingSource", json.contains("\"bearingSource\":\"nav\""))
+        assertTrue("S (истинная мощность)", json.contains("\"S\":-95.3"))
+        assertTrue("nodeNum", json.contains("\"nodeNum\":305441741"))
+        // Одна строка — ни одного перевода строки внутри (JSONL).
+        assertFalse("JSONL: без \\n внутри записи", json.contains('\n'))
+    }
+
+    /** Null-поля не пишутся (строка компактная, схема чистая). */
+    @Test
+    fun nullFieldsOmitted() {
+        val log = SessionLog()
+        val e = SessionLog.Entry(tMs = 1L, event = "scan-start")
+        val json = log.serialize(e)
+        assertTrue("t", json.contains("\"t\":1"))
+        assertTrue("event", json.contains("\"event\":\"scan-start\""))
+        assertFalse("rssi не пишется при null", hasField(json, "rssi"))
+        assertFalse("mode не пишется при null", hasField(json, "mode"))
+    }
+
+    /** Константы ротации из ТЗ: 5 МБ × 3. */
+    @Test
+    fun rotationConstants() {
+        assertEquals(5L * 1024 * 1024, SessionLog.MAX_FILE_BYTES)
+        assertEquals(3, SessionLog.MAX_FILES)
+    }
+}

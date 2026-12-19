@@ -28,6 +28,12 @@ import com.example.loranav.mesh.MeshtasticUsb
 import com.example.loranav.mesh.RadioTransports
 import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavigatorEngine
+import com.example.loranav.core.SessionLog
+import java.io.File
+import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,6 +108,13 @@ class NavigatorService : Service() {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     /**
+     * T1.6: JSONL-логгер сессии (сборка строк — SessionLog в core; файловая
+     * часть ниже: файлы filesDir/logs/session-<ts>.jsonl, ротация 5 МБ × 3,
+     * буферизованно на Dispatchers.IO; пишется и при выключенном экране).
+     */
+    private val sessionLog = SessionLog()
+
+    /**
      * Азимут: лёгкий поток на 10–20 Гц (стрелка компаса не дёргается), отдельно
      * от тяжёлого onState с JSON узлов, который идёт раз в секунду.
      */
@@ -128,6 +141,7 @@ class NavigatorService : Service() {
     override fun onCreate() {
         super.onCreate()
         usb = MeshtasticUsb(this)
+        startSessionLog()
         createChannel()
         wireFlows()
         startTicker()
@@ -418,10 +432,101 @@ class NavigatorService : Service() {
         scope.launch { runCatching { block() }.onFailure { toast("линк: ${it.message}") } }
     }
 
+    // ── T1.6: JSONL-логгер сессии ──────────────────────────────────────────
+
+    /** Открытый файл текущей сессии (filesDir/logs/session-<ts>.jsonl). */
+    private var logFile: FileWriter? = null
+    private var logBytes = 0L
+
+    /**
+     * Открыть файл текущей сессии + ротация старых (5 МБ × 3).
+     * Вызывается из onCreate — пишет даже при выключенном экране.
+     */
+    private fun startSessionLog() {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(filesDir, "logs").apply { mkdirs() }
+                rotateSessionLogs(dir)
+                val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                val f = File(dir, "session-$ts.jsonl")
+                logFile = FileWriter(f, true)
+                logBytes = f.length()
+            }.onFailure { Log.w(TAG, "sessionLog: старт не удался: ${it.message}") }
+        }
+    }
+
+    /**
+     * Ротация: старых файлов больше MAX_FILES — удаляем самые старые.
+     * Текущий (только что создаваемый) не трогаем: вызывается ДО его создания.
+     */
+    private fun rotateSessionLogs(dir: File) {
+        val files = dir.listFiles { f -> f.name.startsWith("session-") && f.name.endsWith(".jsonl") }
+            ?.sortedBy { it.name } ?: return
+        val excess = files.size - (SessionLog.MAX_FILES - 1)
+        for (i in 0 until maxOf(0, excess)) files[i].delete()
+    }
+
+    /** Записать один пакет (строка JSONL). Буферизованно на Dispatchers.IO. */
+    private fun logPacket(sample: com.example.loranav.core.MeshSample) {
+        val now = System.currentTimeMillis()
+        val snap = SessionLog.Snapshot(
+            headingDeg = engine.headingDeg,
+            omegaDps = engine.logHeadingOmegaDps,
+            ownLat = engine.own?.lat,
+            ownLon = engine.own?.lon,
+            accM = engine.own?.accuracyM,
+            speedMps = engine.own?.speedMps,
+            mode = engine.logModeName,
+            bearingDeg = engine.logBearingDeg,
+            bearingSource = engine.logBearingSource,
+            scanPhase = engine.logScanPhaseName,
+            binsFilled = engine.scanDebugFilledBins,
+            gate = engine.logScanGateName,
+        )
+        val line = sessionLog.entry(
+            nodeNum = sample.nodeNum.toLong(),
+            packetId = sample.packetId,
+            rssi = sample.rssiDb,
+            snr = sample.snr,
+            sDb = engine.rawS,
+            hops = sample.hops,
+            nowMs = now,
+            snap = snap,
+        ).let { sessionLog.serialize(it) }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val w = logFile ?: return@runCatching
+                w.write(line); w.write("\n")
+                logBytes += line.length + 1
+                // Рост > MAX_FILE_BYTES — ротация на следующем старте сессии,
+                // но обрезаем и текущий: переоткрываем новый файл.
+                if (logBytes >= SessionLog.MAX_FILE_BYTES) {
+                    w.flush(); w.close(); logFile = null
+                    scope.launch { startSessionLog() }
+                }
+            }.onFailure { Log.w(TAG, "sessionLog: запись не удалась: ${it.message}") }
+        }
+    }
+
+    /**
+     * Путь последнего файла лога (для экспорта через FileProvider).
+     * null — лог ещё не открыт.
+     */
+    fun latestLogFile(): File? {
+        val dir = File(filesDir, "logs")
+        return dir.listFiles { f -> f.name.startsWith("session-") && f.name.endsWith(".jsonl") }
+            ?.maxByOrNull { it.name }
+    }
+
     private fun wireFlows() {
         scope.launch {
             link.samples.collect { sample ->
                 engine.onSample(sample)
+                // T1.6: JSONL — только пакеты выбранного маяка; сырые поля
+                // пакета + снимок контекста движка. Пишется и при выключенном
+                // экране (FGS живёт, scope Main.immediate не блокируется —
+                // запись внутри launch(IO)).
+                if (sample.nodeNum.toLong() == engine.selectedNode) logPacket(sample)
                 // «Моя позиция» — ТОЛЬКО GPS/A-GPS телефона (startGps → engine.onOwnFix).
                 // Позиция mesh-узла сюда НЕ подмешивается: она перезаписывала реальный
                 // фикс телефона координатами пеленгатора, и позиция «прыгала».

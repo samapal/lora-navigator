@@ -268,6 +268,13 @@
       };
     }
 
+    /* T1.6: «Поделиться логом» — экспорт JSONL-лога сессии
+       (нативный FileProvider + ACTION_SEND через Bridge.cmd). */
+    var shareLogBtn = $('sharelog');
+    if (shareLogBtn) {
+      shareLogBtn.onclick = function () { cmd('shareLog'); };
+    }
+
     /* Строка статуса BLE-линк под кнопками панели 03 «СВЯЗЬ И РЕЖИМЫ» */
     var bleInfo = document.createElement('div');
     bleInfo.id = 'bleInfo';

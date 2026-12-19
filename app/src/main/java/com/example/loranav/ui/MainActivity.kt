@@ -23,6 +23,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -560,9 +561,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             toast(msg)
                         }
                     }
+                    // T1.6: экспорт JSONL-лога сессии (FileProvider + ACTION_SEND).
+                    "shareLog" -> shareSessionLog()
                     else -> toast("Неизвестная команда: $command")
                 }
             }
+        }
+    }
+
+    /**
+     * T1.6: «Поделиться логом» — последний session-*.jsonl через FileProvider
+     * в системный шит ACTION_SEND (почта/мессенджер/файловый менеджер).
+     */
+    private fun shareSessionLog() {
+        val f = service?.latestLogFile()
+        if (f == null || !f.exists() || f.length() == 0L) {
+            toast("Лог сессии пуст — дождитесь пакетов маяка")
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", f,
+            )
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "LoRa Navigator session log")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Поделиться логом сессии"))
+        }.onFailure {
+            toast("Экспорт лога не удался: ${it.message}")
         }
     }
 
