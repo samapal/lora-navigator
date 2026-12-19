@@ -2,7 +2,7 @@ package com.example.loranav.core
 
 import kotlin.math.max
 import kotlin.math.pow
-import kotlin.math.ceil
+import kotlin.math.cos
 
 /**
  * Валидация координат маяка и расчёт априорной сигмы (по TZ Qwen §2.2/§2.3).
@@ -10,7 +10,9 @@ import kotlin.math.ceil
  * Не доверяем Position без проверки:
  *  - time == 0 → GPS маяка не поймал фиксацию вообще;
  *  - location_source != LOCAL → чужие координаты (MQTT/Locator/вручную) → только RSSI-режим;
- *  - age > MAX_AGE_S → маяк мог уехать;
+ *  - age > MAX_USABLE_AGE_S → маяк мог уехать;
+ *  - sats 1..3 → реально мало спутников (фикции нет);
+ *  - sats == 0 → прошивка не отдаёт sats_in_view: доверяем time+LOCAL, σ=35 м;
  *  - precision_bits режет координату (приватность) → σ раздувается.
  */
 class BeaconTracker {
@@ -59,7 +61,10 @@ class BeaconTracker {
             return null
         }
         val ageS = max(0.0, (nowSec - pos.timeSec).toDouble())
-        if (ageS > MAX_AGE_S) {
+        // G3.2: допуск расширен до MAX_USABLE_AGE_S — позиция 120–300 с годна
+        // с плавной деградацией σ; раньше accept отрезал на 120 с и ветка
+        // stale в beaconSigmaM была мёртвой (множитель всегда 1.0).
+        if (ageS > MAX_USABLE_AGE_S) {
             lastRejectReason = "Позиция протухла (${ageS.toInt()} с)"
             return null
         }
@@ -74,11 +79,11 @@ class BeaconTracker {
         return lastFix
     }
 
-    /** Текущий фикс с учётом устаревания; null, если age > MAX_AGE_S. */
+    /** Текущий фикс с учётом устаревания; null, если age > MAX_USABLE_AGE_S. */
     fun currentFix(nowMs: Long = System.currentTimeMillis()): BeaconFix? {
         val f = lastFix ?: return null
         val age = (nowMs - f.acceptedAtMs) / 1000.0 + f.ageS
-        return if (age > MAX_AGE_S) null else f.copy(ageS = age)
+        return if (age > MAX_USABLE_AGE_S) null else f.copy(ageS = age)
     }
 
     /** При выборе другого узла история маяка сбрасывается. */
@@ -97,7 +102,11 @@ class BeaconTracker {
         p.lat !in -90.0..90.0 || p.lon !in -180.0..180.0
 
     companion object {
+        /** «Свежая» позиция, с: старше — плавная деградация σ (стale-множитель). */
         const val MAX_AGE_S = 120.0
+
+        /** Позиция годна с деградацией σ до этого возраста, с; дальше — отказ. */
+        const val MAX_USABLE_AGE_S = 300.0
 
         /** Допуск расхождения часов маяка и телефона, сек (часы без GPS-фиксации). */
         const val CLOCK_SKEW_TOLERANCE_S = 300L
@@ -105,27 +114,38 @@ class BeaconTracker {
         /**
          * Координатная неопределённость маяка, м — из полей Position.
          * ∞ = фиксации нет → чистый RSSI-режим.
+         *
+         * G3.1: sats == 0 больше НЕ ∞ — многие прошивки не заполняют
+         * sats_in_view при реальном локе; доверяем time+LOCAL, σ=35 м.
+         * sats 1..3 — реально мало, отказ.
          */
         fun beaconSigmaM(p: MeshPosition, ageS: Double): Double {
             val base = when {
                 p.sats >= 9 -> 6.0
                 p.sats >= 6 -> 15.0
                 p.sats >= 4 -> 45.0
-                else -> Double.POSITIVE_INFINITY
+                p.sats == 0 -> 35.0     // прошивка не отдаёт sats: доверяем time+LOCAL
+                else -> Double.POSITIVE_INFINITY   // 1..3 — реально мало
             }
             // Пространственная приватность: precision_bits маскирует координату
-            val priv = if (p.precisionBits in 1..30) {
-                // 2^(31-bits) * ~0.011° … грубо: метры маскировки
-                minMeters(p.precisionBits)
-            } else 0.0
-            // Маяк мог уехать, пока молчал
-            val stale = if (ageS > MAX_AGE_S) minOf(ageS / 60.0, 30.0) else 1.0
+            val priv = if (p.precisionBits in 1..30) privacySigmaM(p.precisionBits, p.lat) else 0.0
+            // G3.2: плавная деградация вместо мёртвой ветки — accept уже
+            // пропускает ageS ≤ MAX_USABLE_AGE_S, старое условие
+            // ageS > MAX_AGE_S внутри давало множитель всегда 1.0.
+            val stale = 1.0 + (ageS / MAX_AGE_S).coerceAtMost(3.0)
             if (base.isInfinite()) return Double.POSITIVE_INFINITY
             return (base * stale + priv)
         }
 
-        /** Метры маскировки при precision_bits: каждый бит ×3 (~85 м/бит на экваторе). */
-        private fun minMeters(precisionBits: Int): Double =
-            85.0 * ceil(2.0.pow((31 - precisionBits).coerceIn(0, 27)) / 8192.0)
+        /**
+         * G3.3: метры маскировки при precision_bits — корректная формула
+         * приватности Meshtastic: координата квантуется сеткой 2^(31−bits)
+         * градусов по долготе; σ приватности = половина ячейки в метрах
+         * на данной широте. Старая 85·ceil(2^(31−bits)/8192) давала плоские
+         * 85 м для bits ≥ 20 и завышала для 31.
+         * bits=16 → ячейка 2^15/2^32° ≈ 0.0076° → σ≈300 м; bits=31 → ≈0.
+         */
+        private fun privacySigmaM(bits: Int, lat: Double): Double =
+            (40_075_000.0 * cos(Math.toRadians(lat)) / 2.0.pow(bits)) / 2.0
     }
 }
