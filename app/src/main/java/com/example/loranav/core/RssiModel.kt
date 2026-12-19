@@ -22,6 +22,12 @@ data class RssiCalibration(
     var n: Double = 3.0,
     /** Реальный разброс измерений, дБ (σ_r). */
     var sigmaR: Double = 6.0,
+    /**
+     * G4: модель откалибрована полевой калибровкой (ручной setCalibration или
+     * мастер). До калибровки Δ-тест не блокирует GO_TO: пороги дБ на
+     * некалиброванной модели систематически смещены.
+     */
+    var isCalibrated: Boolean = false,
 ) {
     fun predict(distM: Double): Double = rssi1m - 10.0 * n * log10(max(distM, 1.0))
 

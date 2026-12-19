@@ -324,6 +324,8 @@ class NavigatorService : Service() {
     fun setCalibration(rssi1m: Double, n: Double) {
         engine.calibration.rssi1m = rssi1m
         engine.calibration.n = n
+        // G4: модель откалибрована — Δ-тест теперь может блокировать GO_TO.
+        engine.calibration.isCalibrated = true
     }
 
     /**
@@ -351,6 +353,8 @@ class NavigatorService : Service() {
         engine.calibration.rssi1m = fit.rssi1m
         engine.calibration.n = fit.n
         engine.calibration.sigmaR = fit.sigmaR
+        // G4: мастер калибровки завершён — Δ-тест теперь валиден.
+        engine.calibration.isCalibrated = true
         calPoints.clear()
         return "КАЛИБРОВКА: rssi1m=${"%.1f".format(fit.rssi1m)} дБм, n=${"%.2f".format(fit.n)}, σ=${"%.1f".format(fit.sigmaR)} дБ — сохранено"
     }

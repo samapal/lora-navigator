@@ -187,10 +187,12 @@ class NavigatorEngine {
      * Конкретная логика — в G4 (Δ-тест) и G2 (гейты);
      * пока только Δ-серия — единственная действующая блокировка.
      */
-    private fun goToBlockedReason(): String? =
-        deltaFailStreak.takeIf { it >= 2 }?.let {
-            "Δ-тест: координаты расходятся с сигналом $it раз(а) подряд"
-        }
+    private fun goToBlockedReason(): String? {
+        if (deltaFailStreak < DELTA_FAIL_MAX) return null
+        if ((beacon.currentFix()?.ageS ?: 0.0) <= 60.0) return null
+        return "Δ-тест: координаты расходятся с сигналом $deltaFailStreak раз(а) подряд" +
+            " и позиция протухла ${"%.0f".format(beacon.currentFix()?.ageS ?: 0.0)} с"
+    }
 
     /**
      * Последний СЫРОЙ S (дБм), дошедший до градиента — БЕЗ медианы и EMA.
@@ -841,12 +843,15 @@ class NavigatorEngine {
         }
 
         // Δ-тест непротиворечивости GPS ↔ RSSI (§3.1)
-        deltaDb = if (dist != null && sm != null) sm - calibration.predict(dist) else null
-        deltaDb?.let { d ->
-            // Δ < −10 дБ при хорошем GNSS — между вами экран (холм/здание/лес);
-            // Δ > +8 дБ — маяк ближе, чем рисует его GPS. Два отказа подряд —
-            // координаты маяка перестают быть валидатором GO-TO.
-            deltaFailStreak = if (d < -10.0 || d > 8.0) deltaFailStreak + 1 else 0
+        /* G4: Δ считается по СЫРОМУ S (lastRawS), не по smoothedRssi: сглаженное
+           отстаёт на 30–60 с и при движении систематически смещает Δ. */
+        deltaDb = if (dist != null && lastRawS != null) lastRawS!! - calibration.predict(dist) else null
+        // G4: некалиброванная модель не блокирует GO_TO — пороги дБ на ней
+        // систематически смещены; считаем серию отказов только по калиброванной.
+        deltaFailStreak = when {
+            deltaDb == null || !calibration.isCalibrated -> 0
+            abs(deltaDb!!) > DELTA_TOL_DB -> deltaFailStreak + 1
+            else -> 0
         }
 
         // Выбор режима. Приоритет: насыщение приёмника → FOUND, ближняя зона → CLOSE,
@@ -858,10 +863,9 @@ class NavigatorEngine {
         val closeThreshold =
             if (inCloseZone) RssiCalibration.CLOSE_DBM + CLOSE_HYSTERESIS_DB
             else RssiCalibration.CLOSE_DBM
-        // G2: GO_TO достижим БЕЗ RSSI. Раньше sm == null -> COLD стояло первым
-        // и блокировало GO_TO даже при валидных координатах (пакет с координатами
-        // через ретранслятор без rx_rssi — обычный случай на дистанции).
-        val goToBlocked = deltaFailStreak >= 2
+        // G2/G4: блокируем GO_TO только при повторяющемся расхождении И
+        // подозрительно старой позиции (свежая позиция — Δ-шум не приговор).
+        val goToBlocked = deltaFailStreak >= DELTA_FAIL_MAX && (beacon.currentFix(nowMs)?.ageS ?: 0.0) > 60.0
         mode = when {
             // SX1262 насыщается около -40 дБм: цель рядом, дистанция по сигналу meaningless
             dist != null && dist < 15.0 && sm != null && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
@@ -1417,6 +1421,12 @@ class NavigatorEngine {
 
         /** G2: порог σ координат маяка для GO_TO, м. */
         const val GO_TO_SIGMA_M = 100.0
+
+        /** G4: допуск |Δ| (дБ) Δ-теста на некалиброванной... по калиброванной модели. */
+        const val DELTA_TOL_DB = 15.0
+
+        /** G4: сколько отказов Δ-теста подряд блокируют GO_TO (при age > 60 с). */
+        const val DELTA_FAIL_MAX = 3
 
         /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
         const val GRADIENT_RAY_INTERVAL_MS = 30_000L
