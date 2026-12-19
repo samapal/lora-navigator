@@ -102,7 +102,17 @@ class RssiSmoother(
  * Реальность (конус градиента на всенаправленных): градиент достоверен лишь внутри
  * ~100–250 м от цели — наружу [estimate] помечает результат как недостоверный.
  */
-class GradientTracker(private val minBaseM: Double = 25.0, private val maxAgeSamples: Int = 40) {
+class GradientTracker(
+    private val minBaseM: Double = 25.0,
+    private val maxAgeSamples: Int = 40,
+    /**
+     * Скользящее ПРОСТРАНСТВЕННОЕ окно: сэмплы старше [maxBaseM] пройденных
+     * метров от текущего выпадают. Без него обход парка (300+ м) усреднял
+     * ВЕСЬ круг: в оценке оставались точки, где картина сигнала уже другая —
+     * систематический пространственный сдвиг направления (40–85 м).
+     */
+    private val maxBaseM: Double = 120.0,
+) {
 
     class Sample(val pathM: Double, val rssi: Double, val east: Double, val north: Double)
 
@@ -114,6 +124,11 @@ class GradientTracker(private val minBaseM: Double = 25.0, private val maxAgeSam
     fun add(sample: Sample) {
         samples.addLast(sample)
         while (samples.size > maxAgeSamples) samples.removeFirst()
+        /* Пространственное окно: старая база не смешивается с новой.
+           Условие size>1 — никогда не оставляем окно пустым. */
+        while (samples.size > 1 && samples.last().pathM - samples.first().pathM > maxBaseM) {
+            samples.removeFirst()
+        }
     }
 
     /** Сколько сэмплов в окне — для UI («градиент: N сэмплов / база M м»). */

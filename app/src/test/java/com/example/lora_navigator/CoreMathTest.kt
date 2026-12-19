@@ -313,6 +313,73 @@ class CoreMathTest {
         assertTrue(hold.flatAxis)
     }
 
+    // ── GradientTracker: пространственное окно ──────────────────────
+
+    /**
+     * T2: окно градиента ≤ maxBaseM пройденного пути. Обход парка 300 м НЕ
+     * должен усреднять весь круг: в оценке остаются только последние ≤120 м.
+     *
+     * «Переломный» профиль по пути: первые 185 м сигнал быстро растёт
+     * (1 дБ/м), последние 120 м — медленно (0.25 дБ/м). Без обрезки окна
+     * МНК вернул бы сглаженный наклон всего круга (gain ≈ 0.7+ дБ/м);
+     * с окном — только медленный участок (gain ≈ 0.25 дБ/м).
+     */
+    @Test
+    fun gradientWindowTruncatesToMaxBaseM() {
+        // Обход 300 м с «переломным» профилем: первые 185 м сигнал быстро
+        // растёт при движении на север (1 дБ/м пути), последние 120 м —
+        // медленно (0.25 дБ/м). east — биполярный зигзаг ±20 м (мелкий
+        // multipath, гасится симметрией): матрица МНК при этом разрешима,
+        // а bearing держится около севера.
+        // Без обрезки окна МНК вернул бы сглаженный наклон всего круга
+        // (gain к ~1.1 дБ/м); с окном — только медленный участок (< 0.5).
+        val g = com.example.loranav.core.GradientTracker(minBaseM = 25.0, maxAgeSamples = 1000)
+        var pathM = 0.0
+        // Первые 185 м: быстрый рост сигнала (1 дБ на метр пути)
+        for (i in 1..37) {
+            pathM += 5.0
+            val e = if (i % 2 == 0) -20.0 else 20.0
+            g.add(com.example.loranav.core.GradientTracker.Sample(pathM, i * 5.0, e, pathM))
+        }
+        // Последние 120 м: медленный рост (0.25 дБ на метр)
+        for (i in 1..24) {
+            pathM += 5.0
+            val e = if (i % 2 == 0) -20.0 else 20.0
+            g.add(com.example.loranav.core.GradientTracker.Sample(pathM, 185.0 + i * 1.25, e, pathM))
+        }
+        val est = g.estimate(sigmaR = 1.0)
+        assertNotNull("база ≥ minBaseM и система разрешима", est)
+        assertTrue("база окна ≤ 120 м, получено ${est!!.baseM}", est.baseM <= 120.0)
+        // Только последние 120 м: в окне НЕТ старого быстрого участка.
+        // Старый участок — чистый тренд 1 дБ/м; МНК «расширенного» окна (300 м)
+        // дал бы базу ~300 м и north-наклон ~1 дБ/м (bearing у севера).
+        // Только медленные 120 м: north-наклон мал → bearing уходит к
+        // востоку/западу. Прямые гейты обрезки — база ≤ 120 м (выше) и
+        // отклонение bearing от севера (здесь).
+        val brg = est.bearingDeg
+        assertTrue(
+            "bearing не «северный» (старый участок вытеснен): $brg",
+            com.example.loranav.core.Geo.angularDistance(brg, 90.0) < 60.0 ||
+                com.example.loranav.core.Geo.angularDistance(brg, 270.0) < 60.0,
+        )
+    }
+
+    /** Короткий путь (< окна) — все сэмплы остаются, поведение прежнее. */
+    @Test
+    fun gradientKeepsAllSamplesWhenPathShort() {
+        val g = com.example.loranav.core.GradientTracker(minBaseM = 25.0, maxAgeSamples = 1000)
+        // Зигзаг e = ±20 вокруг 0 при монотонном росте north: b ≈ 0 (симметрия
+        // восток/запад гасится), c > 0 → bearing ≈ 0° (рост на север).
+        for (i in 0..9) {
+            val e = if (i % 2 == 0) -20.0 else 20.0
+            g.add(com.example.loranav.core.GradientTracker.Sample(i * 10.0, 4.0 * i + e, e, 6.0 * i))
+        }
+        assertEquals(10, g.sampleCount)
+        val est = g.estimate(sigmaR = 0.5)
+        assertNotNull("система разрешима при зигзаге", est)
+        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est!!.bearingDeg, 0.0), 5.0)
+    }
+
     // ── BlindLocator (слепой поиск по сигналу без GPS маяка) ──────────────────
 
     /** Пик скана 360° с высокой уверенностью → ведём стрелку по нему. */
