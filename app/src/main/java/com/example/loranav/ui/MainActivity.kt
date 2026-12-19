@@ -381,8 +381,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
            undefined и не показывал «СТРЕЛКА → X°» (проверено на устройстве: 0/24). */
         put("scanTargetBearing", nav.scanTargetBearingDeg ?: JSONObject.NULL)
         put("scanBinsFilled", nav.scanFilledBins)
-        /* Всего бинов текущего прогона из native (8 для coarse 45°, 24 для refine 10°)
-           + фаза прогона: bridge.js больше не хардкодит 24 и не путает COARSE/REFINE. */
+        /* Всего бинов текущего прогона из native (8 бинов × 45°)
+           + фаза прогона: bridge.js больше не хардкодит 24 и не путает
+           COARSE/REFINE — берёт фазу из native. */
         put("scanBinsTotal", nav.scanBinsTotal)
         put("scanRunPhase", nav.scanRunPhase ?: JSONObject.NULL)
         put("scanAbortReason", nav.scanAbortReason ?: JSONObject.NULL)

@@ -291,7 +291,7 @@ class NavigatorService : Service() {
         engine.selectedNode?.let { link.startPingLoop(it) }
     }
 
-    /** Запустить COARSE-прогон скана (полный круг 45°; refine — автоматически). */
+    /** Запустить прогон скана (8 бинов × 45°, свободный оборот + МНК-фит). */
     fun startScan360() = engine.startScan360()
 
     /** Остановить скан вручную: результат по накопленному (gate может быть LOW). */
@@ -423,8 +423,9 @@ class NavigatorService : Service() {
                 engine.tick()
                 /* Скан 360°: темп пинга НЕ учащаем — естественный PING_PERIOD_S (12 с)
                    уже даёт ~3–4% duty cycle; 4 с ≈ 13% — за пределами разумного для
-                   EU_868. Скан сделан робастным под 12 с: dwell 42–50 с, minSamples
-                   2–3, abort при провале пакетов (см. Scan360). */
+                   EU_868. Скан сделан робастным под 12 с: свободный оборот с
+                   opportunistic-биннингом (≥2 замера на бин), abort при провале
+                   пакетов (см. Scan360). */
                 pushUiState()
                 delay(1000)
             }

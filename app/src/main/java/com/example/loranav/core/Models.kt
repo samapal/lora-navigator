@@ -154,9 +154,9 @@ data class NavState(
     val scanDiag: String? = null,
     /** Причина abort скана (насыщение/пропали пакеты) — для advice; null — скан цел. */
     val scanAbortReason: String? = null,
-    /** Число бинов текущего прогона (8 для coarse 45°, 24 для refine 10°). */
+    /** Число бинов текущего прогона (8 бинов × 45°). */
     val scanBinsTotal: Int = 0,
-    /** Текущий прогон скана: COARSE / REFINE / null — скан не идёт. */
+    /** Текущая фаза прогона скана (см. scanRunPhase в Engine; null — скан не идёт). */
     val scanRunPhase: String? = null,
     /**
      * Заполненные бины пассивного «живого» окна (ПОИСК БЕЗ КООРДИНАТ без
