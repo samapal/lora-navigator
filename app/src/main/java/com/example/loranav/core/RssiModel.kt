@@ -120,7 +120,30 @@ class GradientTracker(
     private val maxBaseM: Double = 120.0,
 ) {
 
-    class Sample(val pathM: Double, val rssi: Double, val east: Double, val north: Double)
+    /**
+     * T2.2: сэмпл градиента с качеством. [snrDb], [accuracyM], [omegaDps]
+     * со значениями по умолчанию — старые вызовы дают w_norm = 1 (идеал),
+     * поведение МНК побитово прежнее.
+     */
+    class Sample(
+        val pathM: Double,
+        val rssi: Double,
+        val east: Double,
+        val north: Double,
+        val snrDb: Double? = null,
+        val accuracyM: Float = 0f,
+        val omegaDps: Double = 0.0,
+    ) {
+        /** Нормированный вес (σ_r/σ_i)² при эталонном σ_r; σ_r ≤ 0 → 1.0. */
+        fun weightNorm(sigmaR: Double): Double {
+            if (sigmaR <= 0.0) return 1.0
+            val snrPenalty = 1.0 + maxOf(0.0, -(snrDb ?: 0.0)) / 10.0
+            val accPenalty = kotlin.math.sqrt(1.0 + (accuracyM.toDouble() / 10.0).pow(2))
+            val omegaPenalty = kotlin.math.sqrt(1.0 + (omegaDps / 15.0).pow(2))
+            val sigmaI = sigmaR * snrPenalty * accPenalty * omegaPenalty
+            return (sigmaR / sigmaI).pow(2)
+        }
+    }
 
     private val samples = ArrayDeque<Sample>()
 
@@ -166,14 +189,17 @@ class GradientTracker(
         val base = last.pathM - first.pathM
         if (base < minBaseM) return null
 
-        // Нормальные уравнения МНК для rssi = a + b·e + c·n
+        // Нормальные уравнения МНК для rssi = a + b·e + c·n.
+        // T2.2: взвешенные по w_norm = (σ_r/σ_i)²; при идеальных сэмплах
+        // (дефолтные snr/acc/ω) w = 1 и система побитово прежняя.
         var n = 0.0; var se = 0.0; var sn = 0.0
         var see = 0.0; var sen = 0.0; var snn = 0.0
         var sy = 0.0; var sey = 0.0; var sny = 0.0
         for (s in samples) {
-            n += 1.0; se += s.east; sn += s.north
-            see += s.east * s.east; sen += s.east * s.north; snn += s.north * s.north
-            sy += s.rssi; sey += s.east * s.rssi; sny += s.north * s.rssi
+            val w = s.weightNorm(sigmaR)
+            n += w; se += w * s.east; sn += w * s.north
+            see += w * s.east * s.east; sen += w * s.east * s.north; snn += w * s.north * s.north
+            sy += w * s.rssi; sey += w * s.east * s.rssi; sny += w * s.north * s.rssi
         }
         val sol = solve3(
             doubleArrayOf(n, se, sn, se, see, sen, sn, sen, snn),

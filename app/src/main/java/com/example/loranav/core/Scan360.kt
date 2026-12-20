@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -43,7 +44,22 @@ import kotlin.math.sqrt
  * [Config.minDepthDb] (sanity: малый depth = шум, σ огромна — ложной
  * уверенности не даём).
  */
-class Scan360(val cfg: Config = Config()) {
+class Scan360(var cfg: Config = Config()) {
+
+    /**
+     * T2.2: замер в бине с качеством. [level] — сырой S (дБм); [snrDb],
+     * [accuracyM], [omegaDps] — метрики качества для нормированного веса
+     * `w_norm = (σ_r/σ_i)²` (идеальный сэмпл → ровно 1.0). Значения по
+     * умолчанию: старые вызовы дают w_norm = 1 — поведение прежнее
+     * (Σ w_norm = n, cap по сумме сохраняется).
+     */
+    data class Sample(
+        val level: Double,
+        val snrDb: Double? = null,
+        val accuracyM: Float = 0f,
+        val omegaDps: Double = 0.0,
+        val tsMs: Long = 0L,
+    )
 
     data class Config(
         val sectorDeg: Double = 45.0,
@@ -104,6 +120,12 @@ class Scan360(val cfg: Config = Config()) {
          * НЕ применяется: там пользователь замирает по команде стрелки.
          */
         val omegaGateDps: Double = 15.0,
+        /**
+         * T2.2: эталонный разброс σ_r (дБ) для нормированных весов
+         * w_norm = (σ_r/σ_i)². 0 — веса выключены (старый путь: w = n);
+         * боевой конфиг движка передаёт calibration.sigmaR.
+         */
+        val sigmaR: Double = 0.0,
     ) {
         /** NaN-порог saturateDb трактуем как «гейт насыщения выключен». */
         val saturationEnabled: Boolean get() = !saturateDb.isNaN()
@@ -171,7 +193,7 @@ class Scan360(val cfg: Config = Config()) {
      * работу пользователя. При старте нового прогона они подхватываются
      * (keepCarryover) — пользователь добирает покрытие вместо «с нуля».
      */
-    private val carryover = Array(binCount) { mutableListOf<Double>() }
+    private val carryover = Array(binCount) { mutableListOf<Sample>() }
 
     /** Есть ли накопленное с прошлого прерванного прогона (для подсказки UI). */
     val hasCarryover: Boolean get() = carryover.any { it.isNotEmpty() }
@@ -305,7 +327,7 @@ class Scan360(val cfg: Config = Config()) {
         }
     }
 
-    private val samples = Array(binCount) { mutableListOf<Double>() }
+    private val samples = Array(binCount) { mutableListOf<Sample>() }
     private var startMs = 0L
     private var lastHeadingMs = 0L; private var lastPacketMs = 0L
     /** Непрерывные прокаленные (насыщение) замеры подряд — для satAbortN. */
@@ -451,13 +473,26 @@ class Scan360(val cfg: Config = Config()) {
     /**
      * @param packetId id меш-пакета (дедуп burst-повторов: один пакет = один
      *        сэмпл); null — дедуп отключён (тесты/legacy).
+     * @param snrDb T2.2: SNR пакета (дБ) — для нормированного веса (null =
+     *        идеал: w_norm = 1, поведение прежнее).
+     * @param accuracyM T2.2: точность GNSS-фикса, м (0 = идеал).
+     * @param omegaDps T2.2: |ω| курса, °/с (0 = идеал).
+     * @param tsMs момент замера, мс (0 = не задан).
      */
-    fun onPacket(rxTimeMs: Long, sDb: Double, packetId: Int? = null) {
+    fun onPacket(
+        rxTimeMs: Long,
+        sDb: Double,
+        packetId: Int? = null,
+        snrDb: Double? = null,
+        accuracyM: Float = 0f,
+        omegaDps: Double = 0.0,
+        tsMs: Long = 0L,
+    ) {
         if (phase != Phase.RUNNING) {
             // Пассивный сбор: тот же пайплайн, но без abort-таймеров и prompt-тики.
             // Окно чистится по возрасту в [tick]; старт/стоп — движок (blind-режим).
             if (!collecting || phase == Phase.DONE) return
-            collectPacket(rxTimeMs, sDb)
+            collectPacket(rxTimeMs, sDb, snrDb, accuracyM, omegaDps, tsMs)
             return
         }
         // Дедуп: BURST-повтор того же пакета (SDK/routing-ack в ту же секунду).
@@ -494,10 +529,10 @@ class Scan360(val cfg: Config = Config()) {
         // поэтому отклонение от медианы > outlierDb — fading/мусор.
         val cur = samples[bin]
         if (cur.isNotEmpty()) {
-            val med = median(cur)
+            val med = median(cur.map { it.level })
             if (abs(sDb - med) > cfg.outlierDb) { rejectedCount++; return }
         }
-        cur.add(sDb)
+        cur.add(Sample(sDb, snrDb, accuracyM, omegaDps, tsMs))
     }
 
     /**
@@ -512,7 +547,14 @@ class Scan360(val cfg: Config = Config()) {
      * «типичный уровень за весь круг» и отклонение от неё действительно
      * означает всплеск.
      */
-    private fun collectPacket(rxTimeMs: Long, sDb: Double) {
+    private fun collectPacket(
+        rxTimeMs: Long,
+        sDb: Double,
+        snrDb: Double? = null,
+        accuracyM: Float = 0f,
+        omegaDps: Double = 0.0,
+        tsMs: Long = 0L,
+    ) {
         if (cfg.saturationEnabled && sDb >= cfg.saturateDb) {
             saturatedCount++
             return
@@ -545,7 +587,7 @@ class Scan360(val cfg: Config = Config()) {
             rejectedCount++
             return
         }
-        samples[bin].add(sDb)
+        samples[bin].add(Sample(sDb, snrDb, accuracyM, omegaDps, tsMs))
     }
 
     /**
@@ -553,7 +595,7 @@ class Scan360(val cfg: Config = Config()) {
      * (a + A·cosθ + B·sinθ). null — фита ещё нет (бинов < 3, система вырождена).
      */
     private fun modelPrediction(bin: Int): Double? {
-        val fit = quickFit() ?: return null
+        val fit = quickFit(cfg.sigmaR) ?: return null
         val th = Math.toRadians(bin * cfg.sectorDeg + cfg.sectorDeg / 2)
         return fit.aDb + fit.depthDb * cos(th - Math.toRadians(fit.phiDeg))
     }
@@ -585,7 +627,7 @@ class Scan360(val cfg: Config = Config()) {
             // Свободный оборот (opportunistic binning): авто-финиш по покрытию
             // информативных секторов вокруг BEST φ, промпт добора — путь
             // юнит-тестов фита (paced=false) и legacy-вызовов.
-            val fit = quickFit()
+            val fit = quickFit(cfg.sigmaR)
             if (fit != null && isReadyAround(fit.phiDeg)) { finish(); return null }
             val note = when {
                 nowMs - lastHeadingMs > 2_000 -> "КОМПАС МОЛЧИТ — проверьте датчик/экран"
@@ -677,7 +719,7 @@ class Scan360(val cfg: Config = Config()) {
      */
     fun finish(): Result? {
         if (phase != Phase.RUNNING) return result
-        val fit = quickFit()
+        val fit = quickFit(cfg.sigmaR)
         if (fit == null) {
             // Все бины пусты (сатурация) ИЛИ система вырождена (мало покрытия).
             phase = Phase.IDLE
@@ -715,7 +757,7 @@ class Scan360(val cfg: Config = Config()) {
             collectStartMs = nowMs
             return
         }
-        val f = quickFit() ?: return
+        val f = quickFit(cfg.sigmaR) ?: return
         // Публикация живого фита. Раньше тонкое покрытие (бинов <5 или
         // покрытие <180°) «молчало» — result не публиковался вовсе и стрелка
         // после ручного скана гасла. Теперь публикация есть ВСЕГДА, когда фит
@@ -742,18 +784,25 @@ class Scan360(val cfg: Config = Config()) {
 
     /**
      * Взвешенный МНК 3 параметра по медианам заполненных бинов:
-     * m(θ) = a + A·cosθ + B·sinθ, w_i = min(n_i, weightCap).
+     * m(θ) = a + A·cosθ + B·sinθ, w_i = min(Σ w_norm, weightCap).
+     *
+     * T2.2: [sigmaR] — эталонный разброс σ_r (дБ); вес замера
+     * w_norm = (σ_r/σ_i)², где
+     * σ_i = σ_r·(1 + max(0, −snr)/10)·sqrt(1 + (acc/10)²)·sqrt(1 + (ω/15)²).
+     * Идеальный сэмпл (snr=null, acc=0, ω=0) → w_norm = 1.0, и Σ w_norm = n —
+     * при дефолтных параметрах onPacket фит побитово совпадает со старым
+     * min(n, cap): старые тесты weightCap/gate не меняются.
      * @return [Fit] либо null — система вырождена (det≈0) или бинов < 3.
      */
-    private fun quickFit(): Fit? {
+    private fun quickFit(sigmaR: Double = 0.0): Fit? {
         val bins = (0 until binCount).filter { samples[it].isNotEmpty() }
         if (bins.size < 3) return null
         var sw = 0.0; var sx = 0.0; var sy = 0.0
         var sxx = 0.0; var sxy = 0.0; var syy = 0.0
         var sm = 0.0; var sxm = 0.0; var sym = 0.0
         for (i in bins) {
-            val m = median(samples[i])
-            val w = minOf(samples[i].size, cfg.weightCap).toDouble()
+            val m = median(samples[i].map { it.level })
+            val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
             val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
             val c = cos(th); val s = sin(th)
             sw += w; sx += w * c; sy += w * s
@@ -770,10 +819,10 @@ class Scan360(val cfg: Config = Config()) {
         var rss = 0.0
         var coverage = 0.0
         for (i in bins) {
-            val m = median(samples[i])
+            val m = median(samples[i].map { it.level })
             val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
             val pred = a + A * cos(th) + B * sin(th)
-            val w = minOf(samples[i].size, cfg.weightCap).toDouble()
+            val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
             rss += w * (m - pred) * (m - pred)
             coverage += cfg.sectorDeg
         }
@@ -790,6 +839,28 @@ class Scan360(val cfg: Config = Config()) {
         if (depthDb < 1e-6) return cfg.sectorDeg
         val s = Math.toDegrees(residualDb / (depthDb * sqrt(coveredBins.toDouble())))
         return minOf(s, cfg.sectorDeg)
+    }
+
+    /**
+     * T2.2: вес бина — сумма нормированных весов его замеров (cap накладывает
+     * quickFit). sigmaR ≤ 0 (не задан) — старый путь: w = n (Σ w_norm = n при
+     * идеальных сэмплах, поведение побитово прежнее).
+     *
+     * σ_i = σ_r·(1 + max(0, −snr)/10)·sqrt(1 + (acc/10)²)·sqrt(1 + (ω/15)²);
+     * w_norm = (σ_r/σ_i)² — идеальный сэмпл (snr=null, acc=0, ω=0) → 1.0.
+     */
+    private fun binWeight(bin: Int, sigmaR: Double): Double {
+        val list = samples[bin]
+        if (sigmaR <= 0.0) return list.size.toDouble()
+        var sum = 0.0
+        for (s in list) {
+            val snrPenalty = 1.0 + maxOf(0.0, -(s.snrDb ?: 0.0)) / 10.0
+            val accPenalty = sqrt(1.0 + (s.accuracyM.toDouble() / 10.0).pow(2))
+            val omegaPenalty = sqrt(1.0 + (s.omegaDps / 15.0).pow(2))
+            val sigmaI = sigmaR * snrPenalty * accPenalty * omegaPenalty
+            sum += (sigmaR / sigmaI).pow(2)
+        }
+        return sum
     }
 
     private fun gateOf(f: Fit): Gate {
@@ -940,6 +1011,12 @@ class Scan360(val cfg: Config = Config()) {
      * null — кольца не хватает (менее двух сэмплов).
      */
     fun omegaNow(): Double? = omegaAt(System.currentTimeMillis())
+
+    /**
+     * T2.2: ω курса (°/с) в момент [ts] по кольцу азимута — для качества
+     * сэмпла в весах (движок передаёт |ω| в onPacket). null — кольца не хватает.
+     */
+    fun logOmegaAt(ts: Long): Double? = omegaAt(ts)
 
     private fun headingAt(ts: Long): Double? {
         if (ring.isEmpty()) return null

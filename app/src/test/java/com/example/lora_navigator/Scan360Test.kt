@@ -849,4 +849,104 @@ class Scan360Test {
         assertEquals("бин = 100°", 1, scan.filledBins())
         assertTrue("бин 100°", binOf(scan, 100.0) > 0)
     }
+
+    // ── T2.2: нормированные гетероскедастичные веса ────────────────────────
+
+    /**
+     * Все-идеальные сэмплы (дефолтные snr/acc/ω) при заданном σ_r: фит
+     * идентичен прежнему — Σ w_norm = n, cap по сумме сохраняется.
+     */
+    @Test fun `all ideal samples identical to legacy`() {
+        val cfgW = cfg().copy(sigmaR = 6.0)
+        val scanW = Scan360(cfgW)
+        val scanPlain = Scan360(cfg())
+        var t = 0L
+        scanW.start(t, paced = false)
+        scanPlain.start(t, paced = false)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scanW.onHeading(t, h); scanPlain.onHeading(t, h)
+            t += 12_000; scanW.onPacket(t, rssiAt(h))
+            t += 12_000; scanW.onPacket(t, rssiAt(h))
+            t += 12_000; scanPlain.onPacket(t, rssiAt(h))
+            t += 12_000; scanPlain.onPacket(t, rssiAt(h))
+        }
+        val rw = scanW.finish()
+        val rp = scanPlain.finish()
+        assertNotNull(rw); assertNotNull(rp)
+        assertEquals("φ идентичен старому поведению", rp!!.bearingDeg, rw!!.bearingDeg, 1e-9)
+        assertEquals("depth идентичен", rp.depthDb, rw.depthDb, 1e-9)
+    }
+
+    /**
+     * SNR=−15 (плохой канал) весит МЕНЬШЕ, чем SNR=+10: бины с плохим SNR
+     * не должны доминировать в фазе. Синтетика: фронт с хорошими SNR, тыл —
+     * с плохими; φ обязана остаться у фронта.
+     */
+    @Test fun `low snr sample weighs less`() {
+        val scan = Scan360(cfg().copy(sigmaR = 6.0))
+        var t = 0L
+        scan.start(t, paced = false)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000
+            // Фронт (0..90°): SNR +10; тыл (180..270°): SNR −15 с тем же уровнем.
+            val snr = if (h < 135.0) 10.0 else -15.0
+            scan.onPacket(t, rssiAt(h), snrDb = snr)
+            t += 12_000
+            scan.onPacket(t, rssiAt(h), snrDb = snr)
+        }
+        val r = scan.finish()
+        assertNotNull(r)
+        assertTrue("φ≈$trueBrg при плохом SNR тыла: ${r!!.bearingDeg}", ang(r.bearingDeg, trueBrg) <= 22.5)
+    }
+
+    /**
+     * weightCap по-прежнему ограничивает СУММУ нормированных весов бина:
+     * 5 замеров идеального качества при cap=4 дают корректную фазу.
+     */
+    @Test fun `weight cap still limits normalized sum`() {
+        val cfgCap = cfg().copy(sigmaR = 6.0, weightCap = 4)
+        val scan = Scan360(cfgCap)
+        var t = 0L
+        scan.start(t, paced = false)
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            repeat(5) {
+                t += 3_000
+                scan.onPacket(t, rssiAt(h))
+            }
+        }
+        val r = scan.finish()
+        assertNotNull(r)
+        assertTrue("cap=4 ограничивает: φ≈$trueBrg", ang(r!!.bearingDeg, trueBrg) <= 22.5)
+    }
+
+    /**
+     * Outlier-гейт по предсказанию модели сохранён (T2.2 не трогает):
+     * после фита по всем 8 бинам провал уровня на 20 дБ — отсев.
+     */
+    @Test fun `outlier gate kept with quality samples`() {
+        val scan = Scan360(cfg().copy(sigmaR = 6.0))
+        var t = 0L
+        scan.startCollecting(t)
+        // Полный круг: quickFit разрешим, предсказание есть для каждого угла.
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            t += 12_000; scan.onPacket(t, rssiAt(h), snrDb = 10.0)
+            t += 12_000; scan.onPacket(t, rssiAt(h), snrDb = 10.0)
+        }
+        val rejectedBefore = scan.rejectedCount
+        val bins = scan.filledBins()
+        assertEquals("круг набран", 8, bins)
+        // Провал −20 дБ против предсказания модели в том же бине.
+        val h0 = 3 * 45.0 + 22.5
+        scan.onHeading(t, h0)
+        scan.onPacket(t + 12_000, rssiAt(h0) - 20.0, snrDb = 10.0)
+        assertEquals("выброс отсеян outlier-гейтом", bins, scan.filledBins())
+        assertTrue("rejectedCount вырос", scan.rejectedCount > rejectedBefore)
+    }
 }

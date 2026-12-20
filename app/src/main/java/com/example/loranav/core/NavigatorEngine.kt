@@ -659,7 +659,14 @@ class NavigatorEngine {
         // Пакет → замер в сектор скана (атрибуция по heading в момент приёма,
         // интерполяция по кольцу азимута). Завершённый прогон становится лучом.
         if (scan.phase == Scan360.Phase.RUNNING) {
-            scan.onPacket(nowMs, sTrue, s.packetId)
+            // T2.2: качество замера для нормированного веса (snr/acc/ω).
+            scan.onPacket(
+                nowMs, sTrue, s.packetId,
+                snrDb = s.snr,
+                accuracyM = own?.accuracyM ?: 0f,
+                omegaDps = kotlin.math.abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                tsMs = nowMs,
+            )
             // Насыщение: сэмпл «прокалывается» (не в бин) — сам по себе не
             // abort. Непрерывно ≥ satAbortN подряд → цель в зоне насыщения,
             // прерываем с честной причиной (молоть мусор бессмысленно).
@@ -685,7 +692,14 @@ class NavigatorEngine {
                фиксации бин без координат бесполезен — не кладём).
                Именно эта привязка «пакет × курс × координаты» давала
                раньше постоянные обращения к GPS при слепом поиске. */
-            scan.onPacket(nowMs, sTrue, s.packetId)
+            // T2.2: качество замера для нормированного веса (snr/acc/ω).
+            scan.onPacket(
+                nowMs, sTrue, s.packetId,
+                snrDb = s.snr,
+                accuracyM = own?.accuracyM ?: 0f,
+                omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                tsMs = nowMs,
+            )
             /* Позиционная целостность: пассивная модель круга описывает
                картину ВОКРУГ ТОЧКИ ПРИВЯЗКИ. Тянуть якорь за пользователем
                (ранее noteWindowPosition) нельзя: бины «старой» локации
@@ -704,8 +718,16 @@ class NavigatorEngine {
                 /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
                    пространственно на 40–85 м (сглаженное «отстаёт» от текущей
                    позиции при движении). lastRawS гарантированно non-null:
-                   оно проставляется выше в том же onSample до этого блока. */
-                gradient.add(GradientTracker.Sample(pathM, lastRawS!!, e, n))
+                   оно проставляется выше в том же onSample до этого блока.
+                   T2.2: качество замера (snr/acc/ω) — для весов МНК. */
+                gradient.add(
+                    GradientTracker.Sample(
+                        pathM, lastRawS!!, e, n,
+                        snrDb = s.snr,
+                        accuracyM = o.accuracyM,
+                        omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                    ),
+                )
                 lastSamplePathM = pathM
                 // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
                 // Запрещённая полуплоскость центрирована именно на этом направлении —
@@ -912,6 +934,10 @@ class NavigatorEngine {
 
     /** Периодический пересчёт (старение фикса маяка и т.п.). */
     fun tick(nowMs: Long = System.currentTimeMillis()) {
+        // T2.2: эталонный σ_r весов скана — живой из калибровки.
+        if (scan.cfg.sigmaR != calibration.sigmaR) {
+            scan.cfg = scan.cfg.copy(sigmaR = calibration.sigmaR)
+        }
         tickScan(nowMs)
         recomputeSpatial(nowMs)
         recompute(nowMs)
