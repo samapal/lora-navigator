@@ -401,6 +401,24 @@
 
     if (s.heading != null) LN.setNativeHeading(s.heading);
 
+    /* T1.7: отдельный бейдж состояния компаса — раньше статус жил только
+       в advice/compassNote (простыня текста внизу) и на ходу его не видно.
+       Приоритеты: калибровка → курс не меняется → компас молчит. */
+    (function updateCompassBadge() {
+      var b = document.getElementById("cmpbadge");
+      if (!b) return;
+      var txt = null;
+      if (s.headingAccUnreliable || (s.compassUntrusted && !s.headingAccUnreliable && s.compassNote && s.compassNote.indexOf('НЕОТКАЛИБРОВАН') >= 0)) {
+        txt = 'КОМПАС: калибруйте (восьмёрка)';
+      } else if (s.compassNote && s.compassNote.indexOf('ЗАЛИП') >= 0) {
+        txt = 'КУРС НЕ МЕНЯЕТСЯ';
+      } else if (s.compassNote && (s.compassNote.indexOf('ОСТАНОВИЛСЯ') >= 0)) {
+        txt = 'КОМПАС МОЛЧИТ';
+      }
+      if (txt) { b.textContent = txt; b.style.display = 'block'; }
+      else { b.style.display = 'none'; }
+    })();
+
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
