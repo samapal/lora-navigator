@@ -588,4 +588,77 @@ class NavigatorEngineTest {
         // И наоборот: пакеты e2 не влияют на e1.
         assertNull("e1 не принял чужие пакеты", e1.rawS)
     }
+
+    // ── T3.3: расхождение независимых источников пеленга ─────────────────────
+
+    /**
+     * Один достоверный источник — расхождения нет по определению.
+     * (Попарная разница требует минимум ДВУХ независимых пеленгов.)
+     */
+    @Test
+    fun singleSourceHasNoDivergence() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        repeat(5) { k ->
+            e.onSample(
+                beaconSample(
+                    rssi = -100,
+                    pos = MeshPosition(
+                        lat = 45.0018, lon = 35.0, altM = 0,
+                        timeSec = nowSec, source = com.example.loranav.core.LocSource.LOCAL,
+                        sats = 10, precisionBits = 0,
+                    ),
+                ),
+                nowMs = t + k * 12_000L,
+            )
+            e.tick(nowMs = t + k * 12_000L + 1_000L)
+        }
+        val st = e.state()
+        assertFalse("один источник — расхождения нет", st.bearingDivergent)
+        assertEquals(0.0, st.bearingSpreadDeg, 1e-9)
+        assertNull(st.bearingDivergenceNote)
+    }
+
+    /**
+     * Тест на саму арифметику порога: попарная разница углов считается
+     * КРУГОВОЙ (10° против 350° — разнос 20°, а не 340°).
+     */
+    @Test
+    fun divergenceSpreadIsCircular() {
+        // 10° против 350°: круговая разница 20° — в пределах порога 45°.
+        assertEquals(20.0, Geo.angularDistance(10.0, 350.0), 1e-9)
+        // 0° против 100°: разнос 100° — превышение порога.
+        assertTrue(Geo.angularDistance(0.0, 100.0) > NavigatorEngine.SOURCE_DIVERGENCE_DEG)
+        // 179° против 181°: 2°.
+        assertEquals(2.0, Geo.angularDistance(179.0, 181.0), 1e-9)
+    }
+
+    /** Порог и счётчик устойчивости — константы T3.3 зафиксированы. */
+    @Test
+    fun divergenceConstantsMatchSpec() {
+        assertEquals(45.0, NavigatorEngine.SOURCE_DIVERGENCE_DEG, 1e-9)
+        assertEquals(3, NavigatorEngine.SOURCE_DIVERGENCE_STREAK)
+    }
+
+    /**
+     * Смена маяка сбрасывает накопленное расхождение: другой маяк —
+     * другая картина пеленгов, к старому разносу относится нечего.
+     */
+    @Test
+    fun resetForNodeClearsDivergence() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        // beginOneTap → сброс при смене узла обязан погасить сбор.
+        e.beginOneTapCalibration()
+        e.resetForNode()
+        assertFalse("однотап-сбор сброшен сменой маяка", e.oneTapCalibrating)
+        assertEquals(0, e.oneTapCollected)
+        assertFalse(e.state().bearingDivergent)
+    }
 }

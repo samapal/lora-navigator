@@ -558,6 +558,15 @@ class NavigatorEngine {
         deltaDb = null
         deltaFailStreak = 0
         wedgeBearing = null
+        /* T3.3: другой маяк — другая картина пеленгов, накопленное расхождение
+           к нему отношения не имеет. Однотап-сбор тоже сбрасываем: калибровка
+           «в 10 м от МАЯКА» после смены узла измеряла старый маяк. */
+        bearingSpreadDeg = 0.0
+        divergenceStreak = 0
+        bearingDivergent = false
+        bearingDivergenceNote = null
+        oneTap.reset()
+        oneTapCalibrating = false
         lastSamplePathM = Double.NaN
         lastSampleMs = 0L
         rssiHistory.clear()
@@ -1178,11 +1187,100 @@ class NavigatorEngine {
         // Относительный сектор (φ − курс): пересчитывается каждый тик 1 Гц и на
         // каждом пакете — при повороте на месте пакетов нет, а сектор меняется.
         updateRelative(nowMs)
+        /* T3.3: расхождение независимых источников пеленга. Считаем ДО advice —
+           расхождение обязано попасть в подсказку («повторите скан с другой
+           точки»), а не остаться только в NavState. */
+        updateBearingDivergence(fix, grad)
         // Единый писатель стрелки: гистерезис источника + сглаживание.
         publishBearing(blindRaw ?: rawBearing, nowMs)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
     }
+
+    // ── T3.3: расхождение независимых источников пеленга ─────────────────
+
+    /**
+     * T3.3: попарная разница достоверных источников пеленга и счётчик
+     * устойчивости. Источники:
+     *  - φ результата скана (gate ≥ MEDIUM, окно не устарело);
+     *  - пространственная оценка [SpatialLocator] (информативная, T3.2);
+     *  - RayFix (≥2 луча сомкнулись в решение);
+     *  - градиент (reliable, в пределах конуса достоверности).
+     *
+     * Физика: все четыре видят ОДИН и тот же маяк с ОДНОЙ точки. Разнос > 45°
+     * означает, что хотя бы один канал врёт: мультипат в скане (φ уводится
+     * отражением), ошибка калибровки/среды, разворот корпуса в момент замера.
+     * Молча выбирать «лучший» нельзя — пользователь идёт в пустое место;
+     * поэтому понижается уверенность и просится повторный скан.
+     *
+     * Устойчивость [SOURCE_DIVERGENCE_STREAK] тиков: одиночный мультипатный
+     * выброс флага не поднимает.
+     */
+    private fun updateBearingDivergence(
+        fix: BeaconTracker.BeaconFix?,
+        grad: GradientTracker.Gradient?,
+    ) {
+        val sources = ArrayList<Double>(4)
+        // 1. Результат скана: только достоверный gate и живое окно привязки.
+        scan.result
+            ?.takeIf {
+                it.gate != Scan360.Gate.LOW && !compassUntrusted &&
+                    !(it.passive && own != null && scan.windowStale(own!!.lat, own!!.lon))
+            }
+            ?.let { sources += it.bearingDeg }
+        // 2. Пространственная оценка: только информативная (guard T3.2).
+        spatialFix?.takeIf { it.informative && own != null }?.let {
+            sources += Geo.bearing(own!!.lat, own!!.lon, it.lat, it.lon)
+        }
+        // 3. RayFix: решение есть — значит ≥2 луча сомкнулись.
+        raySolution?.takeIf { own != null }?.let {
+            sources += Geo.bearing(own!!.lat, own!!.lon, it.lat, it.lon)
+        }
+        // 4. Градиент: reliable и внутри конуса достоверности.
+        grad?.takeIf { it.reliable }?.let {
+            val range = smoothedRssi?.let { s ->
+                if (s >= RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(s)
+            } ?: fix?.let { f -> own?.let { o -> Geo.distance(o.lat, o.lon, f.lat, f.lon) } }
+            if (range == null || range <= GRADIENT_CONE_M) sources += it.bearingDeg
+        }
+
+        var spread = 0.0
+        for (i in sources.indices) {
+            for (j in i + 1 until sources.size) {
+                val d = Geo.angularDistance(sources[i], sources[j])
+                if (d > spread) spread = d
+            }
+        }
+        bearingSpreadDeg = spread
+        if (sources.size < 2 || spread <= SOURCE_DIVERGENCE_DEG) {
+            divergenceStreak = 0
+            bearingDivergent = false
+            bearingDivergenceNote = null
+            return
+        }
+        divergenceStreak++
+        if (divergenceStreak < SOURCE_DIVERGENCE_STREAK) return
+        bearingDivergent = true
+        bearingDivergenceNote =
+            "ИСТОЧНИКИ ПЕЛЕНГА РАЗОШЛИСЬ НА ${"%.0f".format(spread)}° — " +
+                "повторите скан с другой точки (сдвиг 20–30 м); пеленгатор прижат к груди, " +
+                "антенна вертикально, положение крепления не менять"
+        Log.w(TAG, "divergence: разнос=${"%.0f".format(spread)}° streak=$divergenceStreak")
+    }
+
+    /** Максимум попарной разницы достоверных пеленгов, градусы (T3.3). */
+    private var bearingSpreadDeg: Double = 0.0
+
+    /** Тиков подряд с разхождением > [SOURCE_DIVERGENCE_DEG]. */
+    private var divergenceStreak = 0
+
+    /** Расхождение подтверждено (устойчиво ≥ [SOURCE_DIVERGENCE_STREAK] тиков). */
+    var bearingDivergent: Boolean = false
+        private set
+
+    /** Текст подсказки о расхождении; null — расхождения нет. */
+    var bearingDivergenceNote: String? = null
+        private set
 
     // ── T5: единый писатель стрелки ─────────────────────────────────────────
 
@@ -1474,14 +1572,18 @@ class NavigatorEngine {
                 " [КУРС ЗАЛИП: азимут не меняется — проверьте калибровку компаса]"
             else -> ""
         }
-        if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$ownNote"
+        /* T3.3: расхождение источников — highest priority после abort скана.
+           Действие пользователя важнее прочего advice: идти по стрелке сейчас
+           нельзя, ни один из разошедшихся каналов не проверен. */
+        val divergenceNote = bearingDivergenceNote?.let { " [$it]" } ?: ""
+        if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$divergenceNote$ownNote"
         /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
            GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
            по RSSI и слепых советов. */
         if (mode == NavMode.GO_TO) {
             // Явная причина блокировки GO_TO (G4): Δ-серия + протухшая позиция.
             goToBlockedReason()?.let { reason ->
-                return "GO_TO ЗАБЛОКИРОВАН: $reason — ориентируйтесь по градиенту; $abortNote"
+                return "GO_TO ЗАБЛОКИРОВАН: $reason — ориентируйтесь по градиенту; $abortNote$divergenceNote"
             }
             // G8: маяк на другом канале/PSK — координаты не расшифровать.
             if (encryptedFromTarget > 0 && fix == null) {
@@ -1513,12 +1615,12 @@ class NavigatorEngine {
                         (scanPrompt?.note ?: "Сделайте свободный оборот.")
                 else -> ""
             }
-            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$ownNote"
+            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$ownNote"
         }
         // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
         // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
         if (blindActive() && mode != NavMode.FOUND) {
-            return blindAdviceText(ownNote) + abortNote + compassNote
+            return blindAdviceText(ownNote) + abortNote + compassNote + divergenceNote
         }
         /* G2: «ОЖИДАНИЕ ПАКЕТОВ…» — только когда пакетов нет И РЕЖИМА нет.
            Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
@@ -1532,13 +1634,13 @@ class NavigatorEngine {
                     "градиент достоверен (Δ${"%.1f".format(grad.deltaDb)} дБ / ${grad.baseM.toInt()} м)"
                 else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
                 return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м. " +
-                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс.$abortNote"
+                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс.$abortNote$divergenceNote"
             }
             else -> {
                 // RayFix: «приблизительные координаты по одному сигналу»
-                rayFix.lastRejectReason?.let { return "COLD: скан $it" }
-                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м." }
-                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote"
+                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote" }
+                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote" }
+                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote"
             }
         }
     }
@@ -1627,7 +1729,11 @@ class NavigatorEngine {
         val qd = (dist ?: estM)?.let { d ->
             (1.0 - kotlin.math.log10(max(d, 6.0)) / kotlin.math.log10(250.0)).coerceIn(0.0, 1.0)
         } ?: qs
-        val quality = if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0
+        /* T3.3: расхождение источников ПОНЖАЕТ уверенность: если независимые
+           каналы пеленга разошлись > 45° устойчиво, хотя бы один из них врёт,
+           и полоска качества не имеет права показывать «всё хорошо». */
+        val divergencePenalty = if (bearingDivergent) 0.5 else 1.0
+        val quality = if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0 * divergencePenalty
         // Тренд: если градиента нет, но есть хотя бы два замера — сравниваем их между собой
         val trend2 = if (grad == null || grad.baseM < 10.0) rssiTrend() else trend
 
@@ -1715,6 +1821,10 @@ class NavigatorEngine {
             positionSource = beacon.lastPositionSource,
             lastPositionRxMs = lastPositionRxMs,
             ownCoarseUsed = bearingOwnCoarseUsed,
+            // ── T3.3: расхождение источников пеленга ──
+            bearingSpreadDeg = bearingSpreadDeg,
+            bearingDivergent = bearingDivergent,
+            bearingDivergenceNote = bearingDivergenceNote,
         )
     }
 
@@ -1809,6 +1919,20 @@ class NavigatorEngine {
 
         /** Круговой EMA сглаживания bearing: α = 0.35 за тик. */
         const val BEARING_EMA_ALPHA = 0.35
+
+        /**
+         * T3.3: порог попарного расхождения источников пеленга, градусы.
+         * 45° — один бин «стоп-и-смотри»: пеленги из независимых каналов,
+         * сходящиеся в пределах одного бина, согласованы по построению;
+         * больший разнос означает, что хотя бы один канал врёт.
+         */
+        const val SOURCE_DIVERGENCE_DEG = 45.0
+
+        /**
+         * T3.3: сколько тиков подряд расхождение должно держаться, чтобы
+         * флаг поднялся. Одиночный мультипатный выброс флага не даёт.
+         */
+        const val SOURCE_DIVERGENCE_STREAK = 3
 
         /**
          * Slew-limit сглаживания: ≥30°/с — разворот на 90° completes за ≤3 с

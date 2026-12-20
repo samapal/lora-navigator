@@ -405,6 +405,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         put("raySpread", nav.raySpreadDeg)
         put("headingAccUnreliable", nav.headingAccuracyUnreliable)
         put("bearingSource", nav.bearingSource ?: JSONObject.NULL)
+        /* T3.3: расхождение независимых источников пеленга — бейдж
+           #divbadge в bridge.js (на ходу advice не читают). */
+        put("bearingSpreadDeg", nav.bearingSpreadDeg)
+        put("bearingDivergent", nav.bearingDivergent)
         /* P6: прозрачность ведомого скана — ETA, MOVE (стрелка ползёт),
            ALIGN (несовмещение курса с центром бина). */
         put("scanEtaMs", nav.scanEtaMs)

@@ -446,6 +446,22 @@
       else { b.style.display = 'none'; }
     })();
 
+    /* T3.3: бейдж РАСХОЖДЕНИЯ источников пеленга — на ходу (хват на груди)
+       простыню advice внизу не видно, а идти по стрелке при разошедшихся
+       каналах нельзя. Разнос > 45°, устойчиво 3 тика (нативный движок). */
+    (function updateDivergenceBadge() {
+      var b = document.getElementById("divbadge");
+      if (!b) return;
+      if (s.bearingDivergent) {
+        var spread = s.bearingSpreadDeg != null ? Math.round(s.bearingSpreadDeg) : null;
+        b.textContent = 'ПЕЛЕНГИ РАЗОШЛИСЬ' + (spread != null ? ' НА ' + spread + '°' : '') +
+          ': ПОВТОРИТЕ СКАН С ДРУГОЙ ТОЧКИ';
+        b.style.display = 'block';
+      } else {
+        b.style.display = 'none';
+      }
+    })();
+
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
