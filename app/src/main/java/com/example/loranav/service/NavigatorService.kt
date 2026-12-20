@@ -296,12 +296,15 @@ class NavigatorService : Service() {
         link.disconnect()
     }
 
-    /** Выбрать маяк; запускает авто-пинги (want_response раз в 12 с). */
+    /** Выбрать маяк; запускает авто-пинги (want_response). */
     fun selectNode(nodeNum: Long?) {
         Log.d(TAG, "🎯 selectNode: $nodeNum")
         engine.selectedNode = nodeNum
         engine.resetForNode()
         link.stopPings()
+        // T2.1: смена маяка — пинг-петля стартует с текущего решения о темпе
+        // (скан не идёт → консервативные 12 с; LinkManager гейтит ускорение).
+        currentPingPeriodMs = engine.desiredPingPeriodMs()
         if (nodeNum != null) link.startPingLoop(nodeNum)
         Log.d(TAG, "🎯 selectedNode set to: ${engine.selectedNode}")
     }
@@ -603,15 +606,36 @@ class NavigatorService : Service() {
                     )
                     link.startPingLoop(sel)
                 }
-                /* Скан 360°: темп пинга НЕ учащаем — естественный PING_PERIOD_S (12 с)
-                   уже даёт ~3–4% duty cycle; 4 с ≈ 13% — за пределами разумного для
-                   EU_868. Скан сделан робастным под 12 с: свободный оборот с
-                   opportunistic-биннингом (≥2 замера на бин), abort при провале
-                   пакетов (см. Scan360). */
+                /* T2.1: темп пинга — АДАПТИВНЫЙ: во время скана движок просит
+                   8 с (desiredPingPeriodMs), вне скана — 12 с. Решение о 8 с
+                   дополнительно гейтится в LinkManager: EU_868 (869.4–869.65
+                   МГц, duty ≥ 10%) + часовой бюджет TX ≤ 0.8·лимит. Откат на
+                   12 с на всех выходах (finish/abort/cancel/resetForNode/
+                   disconnect) автоматический: фаза скана перестаёт быть
+                   RUNNING → следующий тик перезапускает петлю с 12 с. */
+                applyPingCadence(sel)
                 pushUiState()
                 delay(1000)
             }
         }
+    }
+
+    /**
+     * T2.1: применяем желаемый темп пинга движка. Если период изменился
+     * (старт/финиш/abort скана, disconnect) — перезапускаем пинг-петлю
+     * с новым решением. Решение «8 с vs 12 с» дополнительно гейтится
+     * LinkManager (регион EU_868 + часовой бюджет TX); здесь только
+     * синхронизация цикла с фазой скана.
+     */
+    private var currentPingPeriodMs = LinkManager.PING_PERIOD_S * 1000L
+
+    private fun applyPingCadence(sel: Long?) {
+        if (sel == null) return
+        val desired = engine.desiredPingPeriodMs()
+        if (desired == currentPingPeriodMs) return
+        currentPingPeriodMs = desired
+        Log.d(TAG, "ping cadence: ${desired / 1000} с (scanRunning=${engine.scanRunningNow})")
+        link.startPingLoop(sel)
     }
 
     private fun pushUiState(

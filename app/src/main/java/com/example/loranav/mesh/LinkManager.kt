@@ -14,13 +14,17 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.meshtastic.proto.AdminMessage
+import org.meshtastic.proto.Config
 import org.meshtastic.sdk.ChannelIndex
 import org.meshtastic.sdk.ConnectionState
 import org.meshtastic.sdk.InMemoryStorageProvider
+import org.meshtastic.sdk.LoRaRegionInfo
 import org.meshtastic.sdk.NodeId
 import org.meshtastic.sdk.RadioClient
 import org.meshtastic.sdk.TransportIdentity
 import org.meshtastic.sdk.RadioTransportProvider
+import org.meshtastic.sdk.getOrNull
 import org.meshtastic.sdk.requestPosition
 
 private const val TAG = "LinkManager"
@@ -83,6 +87,25 @@ class LinkManager(private val scope: CoroutineScope) {
     private val jobs = mutableListOf<Job>()
     private var pingJob: Job? = null
     private var ownNodeNum: Long? = null
+
+    /**
+     * T2.1: профиль радио (регион → частоты/duty cycle) — читается при переходе
+     * в Connected через admin.getConfig(LORA_CONFIG); при Unknown ускорение
+     * пинга запрещено (консервативный откат на 12 с).
+     */
+    private var radioProfile: RadioProfile = RadioProfile.Unknown
+
+    /** T2.1: скользящий бюджет TX (airtime наших передач за час). */
+    private val txBudget = TxBudget.Budget()
+
+    /**
+     * T2.1: профиль радио пеленгатора для адаптивного темпа пинга.
+     * Unknown — конфиг ещё не прочитан (нет линка/таймер admin): 12 с.
+     */
+    sealed interface RadioProfile {
+        data object Unknown : RadioProfile
+        data class Known(val region: LoRaRegionInfo, val freqMHz: Double) : RadioProfile
+    }
 
     /**
      * Живые приёмы нашим радио: узел → (время, rx_rssi, rx_snr, hops).
@@ -206,13 +229,26 @@ class LinkManager(private val scope: CoroutineScope) {
      * Активный опрос маяка: POSITION_APP + want_response.
      * Ответ приходит как обычный пакет (с rx_rssi на нашей стороне).
      */
-    fun startPingLoop(nodeNum: Long, channelIdx: Int = 0, periodSec: Long = PING_PERIOD_S) {
+    fun startPingLoop(nodeNum: Long, channelIdx: Int = 0) {
         stopPings()
         pingJob = scope.launch {
             while (isActive) {
                 val c = client ?: return@launch
-                runCatching { c.requestPosition(NodeId(nodeNum.toUInt().toInt()), ChannelIndex(channelIdx)) }
-                delay(periodSec * 1000)
+                /* T2.1: период пересчитывается на КАЖДОЙ итерации — решение
+                   об ускорении живёт в [effectivePingPeriodMs]: профиль радио,
+                   бюджет TX и лимит duty cycle. Откат на 12 с автоматический:
+                   stopPings/cancel/disconnect обрывают петлю, а новый прогон
+                   стартует с консервативного решения при Unknown-профиле. */
+                val periodMs = effectivePingPeriodMs()
+                val airtimeMs = TxBudget.airtimeMs(
+                    TxBudget.PING_RESPONSE_PAYLOAD_BYTES, TxBudget.LONG_FAST,
+                )
+                runCatching {
+                    // Бюджет учитывает КАЖДУЮ нашу передачу (и пинг, и массовый опрос).
+                    txBudget.addTx(System.currentTimeMillis(), airtimeMs)
+                    c.requestPosition(NodeId(nodeNum.toUInt().toInt()), ChannelIndex(channelIdx))
+                }
+                delay(periodMs)
             }
         }
     }
@@ -220,6 +256,54 @@ class LinkManager(private val scope: CoroutineScope) {
     fun stopPings() {
         pingJob?.cancel()
         pingJob = null
+    }
+
+    /**
+     * T2.1: адаптивный темп пинга (мс). Ускорение до [FAST_PING_PERIOD_S] с
+     * разрешено, только если:
+     *  - регион EU_868: частоты 869.4–869.65 МГц, duty cycle ≥ 10%;
+     *  - часовой бюджет TX: `(airtime/период + прочий TX) ≤ 0.8·лимит`.
+     * На каналах с лимитом 1% (и любом другом не-EU_868) — консервативные 12 с;
+     * при превышении бюджета — тоже 12 с.
+     */
+    fun effectivePingPeriodMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val profile = radioProfile
+        if (profile !is RadioProfile.Known) return PING_PERIOD_S * 1000L
+        val r = profile.region
+        val airtimeMs = TxBudget.airtimeMs(
+            TxBudget.PING_RESPONSE_PAYLOAD_BYTES, TxBudget.LONG_FAST,
+        )
+        val fast = TxBudget.canSpeedUpPing(
+            freqStartMhz = r.freqStartMHz.toDouble(),
+            freqEndMhz = r.freqEndMHz.toDouble(),
+            dutyCycleLimitPct = r.dutyCyclePercent.toDouble(),
+            budget = txBudget,
+            airtimeMs = airtimeMs,
+            fastPeriodMs = FAST_PING_PERIOD_S * 1000L,
+            nowMs = nowMs,
+        )
+        return if (fast) FAST_PING_PERIOD_S * 1000L else PING_PERIOD_S * 1000L
+    }
+
+    /**
+     * T2.1: прочитать конфиг радио пеленгатора (регион → частоты/duty cycle из
+     * таблицы firmware SDK). Вызывается при переходе в Connected; ошибка/таймер
+     * admin — профиль остаётся Unknown → консервативные 12 с.
+     */
+    private suspend fun refreshRadioProfile() {
+        val c = client ?: return
+        val cfg = runCatching { c.admin.getConfig(AdminMessage.ConfigType.LORA_CONFIG) }
+            .getOrNull()?.getOrNull() ?: return
+        val lora: Config.LoRaConfig = cfg.lora ?: return
+        val region = LoRaRegionInfo.forRegion(lora.region)
+        val freq = if (lora.override_frequency > 0f) lora.override_frequency.toDouble()
+        else (region.freqStartMHz + region.freqEndMHz) / 2.0
+        radioProfile = RadioProfile.Known(region, freq)
+        Log.d(
+            TAG,
+            "radioProfile: region=${region.region} ${region.freqStartMHz}-${region.freqEndMHz} МГц " +
+                "duty=${region.dutyCyclePercent}% overrideFreq=${lora.override_frequency}",
+        )
     }
 
     /**
@@ -318,6 +402,9 @@ class LinkManager(private val scope: CoroutineScope) {
         when (st) {
             is ConnectionState.Connected -> {
                 _status.value = Status.Connected(label, client?.ownNode?.value?.num?.toUInt()?.toLong())
+                /* T2.1: профиль радио читаем на каждом подключении; пинг-петля
+                   (если идёт) на следующей итерации подхватит новый период. */
+                scope.launch { refreshRadioProfile() }
             }
             is ConnectionState.Connecting -> _status.value = Status.Connecting(label)
             is ConnectionState.Configuring -> _status.value = Status.Connecting("$label (handshake)…")
@@ -376,6 +463,14 @@ class LinkManager(private val scope: CoroutineScope) {
     companion object {
         /** Темп активных пингов: 1 запрос / 12 с (duty cycle + congestion control). */
         const val PING_PERIOD_S = 12L
+
+        /**
+         * T2.1: ускоренный темп пинга — 8 с. Применяется ТОЛЬКО при EU_868
+         * (869.4–869.65 МГц, duty ≥ 10%) и непройденном часовым бюджетом;
+         * на каналах с лимитом 1% и на всех выходах (stop/disconnect/abort)
+         * действует консервативный [PING_PERIOD_S] = 12 с.
+         */
+        const val FAST_PING_PERIOD_S = 8L
 
         /**
          * Пауза между запросами при массовом опросе онлайн-узлов: ≥5 с.

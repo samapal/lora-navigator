@@ -843,6 +843,18 @@ class NavigatorEngine {
     /** Остановить скан вручную: считает по накопленному (gate может быть LOW). */
     fun stopScan360(): Scan360.Result? = scan.finish()
 
+    /**
+     * T2.1: идёт ли сейчас ведомый прогон скана — сервис по этому признаку
+     * выбирает ускоренный темп пинга (8 с, EU_868 + бюджет). На всех выходах
+     * (finish/abort/cancel/resetForNode/disconnect) фаза перестаёт быть
+     * RUNNING → [desiredPingPeriodMs] сам возвращается к 12 с.
+     */
+    val scanRunningNow: Boolean get() = scan.phase == Scan360.Phase.RUNNING
+
+    /** T2.1: желаемый период пинга, мс: 8 с во время скана, иначе 12 с. */
+    fun desiredPingPeriodMs(): Long =
+        if (scanRunningNow) SCAN_FAST_PING_PERIOD_MS else SCAN_SLOW_PING_PERIOD_MS
+
     /** Текущий Prompt скана для UI (null — скан не идёт). */
     var scanPrompt: Scan360.Prompt? = null
         private set
@@ -1559,6 +1571,10 @@ class NavigatorEngine {
 
     companion object {
         private const val TAG = "NavigatorEngine"
+
+        /** T2.1: периоды пинга (мс): 8 с ускоренный (во время скана), 12 с базовый. */
+        const val SCAN_FAST_PING_PERIOD_MS = 8_000L
+        const val SCAN_SLOW_PING_PERIOD_MS = 12_000L
 
         /** Пакеты не выбранного узла — для редкой диагностики. */
         /** Радиус, внутри которого градиент на всенаправленных ещё что-то знает. */
