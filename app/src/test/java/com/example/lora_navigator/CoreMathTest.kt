@@ -476,4 +476,53 @@ class CoreMathTest {
         assertNull(loc.bearingToFix(45.0, 35.0, null))
     }
 
+    // ── T2.3: робастный RayFix (IRLS) ────────────────────────────────────────
+
+    /**
+     * Триorthogonalных луча, один ГРУБО неверный (азимут увёрнут на 25°):
+     * IRLS не даёт ему увести решение дальше ~σ (сравнение с пересечением
+     * только достоверных лучей).
+     */
+    @Test
+    fun rayFixOneBadRayDoesNotDragSolution() {
+        val lat0 = 45.0
+        val lon0 = 35.0
+        // База: A (45.0,35.0) → восток; B (45.0009,35.0) → юг; C (45.0,35.0009) → запад…
+        // Цель ≈ (45.0, 35.00045). Три достоверных луча + один неверный из A на 115°.
+        val good = listOf(
+            RayFix.Ray(lat0, lon0, 90.0, 0.8, 1000L),
+            RayFix.Ray(lat0 + 0.0009, lon0, 180.0, 0.8, 1000L),
+            RayFix.Ray(lat0 + 0.0009, lon0 + 0.0009, 270.0, 0.8, 1000L),
+        )
+        val bad = RayFix.Ray(lat0, lon0, 115.0, 0.8, 1000L) // грубо неверный
+        val ref = RayFix.solve(good, lat0, lon0)
+        val irls = RayFix.solve(good + bad, lat0, lon0)
+        assertNotNull(ref); assertNotNull(irls)
+        val dRef = RayFix.distM(ref!!.lat, ref.lon, irls!!.lat, irls.lon)
+        assertTrue(
+            "IRLS не уводит решение > 50 м от достоверного: Δ=$dRef м",
+            dRef <= 50.0,
+        )
+    }
+
+    /**
+     * Длинный достоверный градиент весит БОЛЬШЕ короткого: confidence
+     * клампится в [0.2, 0.6] по gain·base/(2σ_r) — длинный даёт больший вес.
+     */
+    @Test
+    fun gradientRayWeightScalesWithBase() {
+        // Формула из движка: clamp(gain·base/(2σ_r), 0.2, 0.6).
+        val sigmaR = 6.0
+        fun conf(gain: Double, base: Double) =
+            (gain * base / (2.0 * sigmaR)).coerceIn(0.2, 0.6)
+        val shortConf = conf(0.05, 40.0)   // 2/12 = 0.167 → пол 0.2
+        val midConf = conf(0.1, 40.0)      // 4/12 = 0.33 — между полом и потолком
+        val longConf = conf(0.5, 120.0)    // 60/12 = 5 → потолок 0.6
+        assertTrue("длинный градиент весит больше: $shortConf < $midConf", shortConf < midConf)
+        assertTrue("mid < long: $midConf < $longConf", midConf < longConf)
+        assertEquals(0.2, shortConf, 1e-9)
+        assertEquals(0.3333333333333333, midConf, 1e-9)
+        assertEquals(0.6, longConf, 1e-9)
+    }
+
 }

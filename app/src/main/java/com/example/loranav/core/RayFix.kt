@@ -1,5 +1,6 @@
 package com.example.loranav.core
 
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -45,9 +46,12 @@ object RayFix {
     /** Разнос базы, при котором лучи ещё считают считаем независимыми. */
     const val MIN_BASE_DEG = 20.0
 
+    /** T2.3: число IRLS-итераций робастного пересечения (2–3 по плану). */
+    const val IRLS_ITERS = 3
+
     /**
-     * Взвешенное МНК-пересечение лучей. null, если лучей < 2, разнос базы
-     * < [MIN_BASE_DEG] или матрица вырождена.
+     * Взвешенное МНК-пересечение лучей + IRLS (T2.3). null, если лучей < 2,
+     * разнос базы < [MIN_BASE_DEG] или матрица вырождена.
      */
     fun solve(rays: List<Ray>, originLat: Double, originLon: Double): Solution? {
         if (rays.size < 2) return null
@@ -62,27 +66,54 @@ object RayFix {
         }
         if (minSpread < MIN_BASE_DEG) return null
 
-        // Σ w·n·nᵀ · p = Σ w·n·(n·pᵢ), p — в ENU от origin
-        var a = 0.0; var b = 0.0; var c = 0.0
-        var rhsE = 0.0; var rhsN = 0.0
-        for (r in rays) {
-            val th = Math.toRadians(r.bearingDeg)
-            val nx = cos(th)          // восток компоненты нормали
-            val ny = -sin(th)         // север
-            val w = r.confidence.coerceIn(0.05, 1.0)
-            val (pe, pn) = Geo.toENU(originLat, originLon, r.lat, r.lon)
-            val proj = nx * pe + ny * pn
-            a += w * nx * nx
-            b += w * nx * ny
-            c += w * ny * ny
-            rhsE += w * nx * proj
-            rhsN += w * ny * proj
+        // Σ w·n·nᵀ · p = Σ w·n·(n·pᵢ), p — в ENU от origin.
+        /* T2.3 IRLS: 3 итерации; невязка луча = расстояние от линии луча до
+           решения; при невязке > 3·σ_ray вес луча ×0.5 и пересчёт — один
+           грубо неверный луч (multipath-отражение) не уводит решение. */
+        val nArr = DoubleArray(rays.size)
+        val nyArr = DoubleArray(rays.size)
+        val peArr = DoubleArray(rays.size)
+        val pnArr = DoubleArray(rays.size)
+        val wArr = DoubleArray(rays.size)
+        for (i in rays.indices) {
+            val th = Math.toRadians(rays[i].bearingDeg)
+            nArr[i] = cos(th)          // восток компоненты нормали
+            nyArr[i] = -sin(th)        // север
+            val (pe, pn) = Geo.toENU(originLat, originLon, rays[i].lat, rays[i].lon)
+            peArr[i] = pe; pnArr[i] = pn
+            wArr[i] = rays[i].confidence.coerceIn(0.05, 1.0)
         }
-        val det = a * c - b * b
-        val scale = a + c
-        if (det <= 1e-9 * scale * scale) return null // лучи почти параллельны
-        val pe = (c * rhsE - b * rhsN) / det
-        val pn = (a * rhsN - b * rhsE) / det
+        // σ луча в метрах на типичной базе ~100 м: грубый, но достаточный порог.
+        val sigmaRayM = bearingSigmaDeg(rays.map { it.confidence }.average()) * 1.75
+
+        var pe = 0.0
+        var pn = 0.0
+        var det = 0.0
+        var a = 0.0; var b = 0.0; var c = 0.0
+        repeat(IRLS_ITERS) {
+            a = 0.0; b = 0.0; c = 0.0
+            var rhsE = 0.0; var rhsN = 0.0
+            for (i in rays.indices) {
+                val w = wArr[i]
+                val nx = nArr[i]; val ny = nyArr[i]
+                val proj = nx * peArr[i] + ny * pnArr[i]
+                a += w * nx * nx
+                b += w * nx * ny
+                c += w * ny * ny
+                rhsE += w * nx * proj
+                rhsN += w * ny * proj
+            }
+            det = a * c - b * b
+            val scale = a + c
+            if (det <= 1e-9 * scale * scale) return null // лучи почти параллельны
+            pe = (c * rhsE - b * rhsN) / det
+            pn = (a * rhsN - b * rhsE) / det
+            // Невязка: расстояние от линии луча до решения (проекция нормали).
+            for (i in rays.indices) {
+                val residual = abs(nArr[i] * (pe - peArr[i]) + nyArr[i] * (pn - pnArr[i]))
+                if (residual > 3.0 * sigmaRayM) wArr[i] *= 0.5
+            }
+        }
 
         // Эллипс неопределённости из обратный матрицы: covariance ∝ M⁻¹
         val invA = c / det

@@ -743,12 +743,18 @@ class NavigatorEngine {
                 val g = gradient.estimate(calibration.sigmaR)
                 if (g != null && g.reliable && nowMs - lastGradientRayMs > GRADIENT_RAY_INTERVAL_MS) {
                     lastGradientRayMs = nowMs
+                    /* T2.3: честный вес градиент-луча вместо фиксированных 0.3:
+                       confidence = clamp(gain·base/(2σ_r), 0.2, 0.6) — длинный
+                       достоверный градиент весит больше, короткий у фильтра
+                       — меньше; потолок 0.6 (скан с gate HIGH остаётся важнее). */
+                    val gradConf = (g.gainDbPerM * g.baseM / (2.0 * calibration.sigmaR))
+                        .coerceIn(GRADIENT_RAY_CONF_MIN, GRADIENT_RAY_CONF_MAX)
                     rayFix.add(
                         RayFix.Ray(
                             lat = o.lat,
                             lon = o.lon,
                             bearingDeg = g.bearingDeg,
-                            confidence = 0.3,
+                            confidence = gradConf,
                             timeSec = nowMs / 1000L,
                         ),
                     )
@@ -1638,6 +1644,10 @@ class NavigatorEngine {
 
         /** Рейт-лимит добавления градиент-луча в rayFix, мс. */
         const val GRADIENT_RAY_INTERVAL_MS = 30_000L
+
+        /** T2.3: clamp честного веса градиент-луча (gain·base/(2σ_r)). */
+        const val GRADIENT_RAY_CONF_MIN = 0.2
+        const val GRADIENT_RAY_CONF_MAX = 0.6
 
         /** Рейт-лимит пересчёта пространственной оценки (T8), мс. */
         const val SPATIAL_FIX_INTERVAL_MS = 30_000L
