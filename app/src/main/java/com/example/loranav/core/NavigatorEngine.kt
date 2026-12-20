@@ -136,6 +136,20 @@ class NavigatorEngine {
     private var spatialFix: SpatialLocator.Fix? = null
 
     /**
+     * T3.3: накопитель однотап-калибровки «Я в 10 м от маяка, лицом к нему».
+     * Активен только между [beginOneTapCalibration] и применением результата;
+     * сырые S пакетов подаются в [offerOneTapSample] из onSample.
+     */
+    private val oneTap = RssiCalibrationWizard.OneTap()
+
+    /** T3.3: идёт ли сейчас сбор пакетов для однотап-калибровки. */
+    var oneTapCalibrating: Boolean = false
+        private set
+
+    /** T3.3: сколько пакетов уже принято в однотап-калибровке (UI «2/3»). */
+    val oneTapCollected: Int get() = oneTap.usableSamples().size
+
+    /**
      * true — принудительный слепой режим: азимут ведётся по сигналу/сканам,
      * GPS-координаты маяка игнорируются (кнопка «ПОИСК БЕЗ КООРДИНАТ»).
      */
@@ -387,6 +401,61 @@ class NavigatorEngine {
         spatialFix = SpatialLocator.estimate(spatialLog.snapshot(), n = calibration.n)
     }
 
+    // ── T3.3: однотап-калибровка «Я в 10 м от маяка, лицом к нему» ──────────
+
+    /**
+     * Начать сбор пакетов для однотап-калибровки (кнопка в UI).
+     *
+     * Пользователь должен стоять в ~10 м от маяка и быть к нему развёрнут
+     * пеленгатором (хват единый — на груди, антенна вертикально). Дальше
+     * [RssiCalibrationWizard.ONE_TAP_MIN_PACKETS] пакетов копятся сами и
+     * калибровка применяется автоматически (см. [offerOneTapSample]).
+     *
+     * @return текст для UI («СТОЙТЕ В 10 М … сбор 3 пакетов…»).  
+     */
+    fun beginOneTapCalibration(): String {
+        oneTap.reset()
+        oneTapCalibrating = true
+        return "СТОЙТЕ В 10 М ОТ МАЯКА, ЛИЦОМ К НЕМУ — сбор " +
+            "${RssiCalibrationWizard.ONE_TAP_MIN_PACKETS} пакетов…"
+    }
+
+    /** Отменить сбор однотап-калибровки (кнопка «отмена» / повтор). */
+    fun cancelOneTapCalibration() {
+        oneTap.reset()
+        oneTapCalibrating = false
+    }
+
+    /**
+     * Подать сырой S пакета в накопитель однотапа (вызывается из [onSample]).
+     * При наборе [RssiCalibrationWizard.ONE_TAP_MIN_PACKETS] неприемлемых по
+     * насыщению замеров калибровка применяется автоматически:
+     * `rssi1m = S_med + 10·n·log10(10 м)`, источник —
+     * [RssiCalibration.Source.ONE_TAP].
+     *
+     * @return текст результата; null — сбор ещё идёт или не начат.
+     */
+    fun offerOneTapSample(sDb: Double): String? {
+        if (!oneTapCalibrating) return null
+        oneTap.offer(sDb)
+        if (!oneTap.ready) return null
+        /* Наклон берём из уже известной пространственной оценки, если она
+           есть: SpatialLocator v2 (T3.2) подгоняет n из данных, и это лучше
+           любого априора. Иначе — текущий n калибровки. */
+        val n = spatialFix?.n ?: calibration.n
+        val res = oneTap.result(n) ?: return null
+        calibration.rssi1m = res.rssi1m
+        calibration.isCalibrated = true
+        /* Источник ONE_TAP: Δ-тест по такой модели GO_TO НЕ блокирует —
+           наклон не измерен (см. KDoc RssiCalibration.calibrationSource). */
+        calibration.calibrationSource = RssiCalibration.Source.ONE_TAP
+        oneTapCalibrating = false
+        Log.w(TAG, "one-tap: S=${"%.1f".format(res.medianS)} дБм на 10 м → rssi1m=${"%.1f".format(res.rssi1m)} дБм (n=${"%.1f".format(res.n)})")
+        return "ОДНОТАП: S=${"%.1f".format(res.medianS)} дБм на 10 м → " +
+            "rssi1m=${"%.1f".format(res.rssi1m)} дБм (n=${"%.1f".format(res.n)}, " +
+            "пакетов=${res.usedPackets}) — сохранено"
+    }
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -625,6 +694,12 @@ class NavigatorEngine {
            используются» упирается именно сюда: сглаженное живёт минуты. */
         rawS = sTrue
         rawSAtMs = nowMs
+
+        /* T3.3: однотап-калибровка — сырой S (не smoothedRssi: сглаженное
+           отстаёт на десятки секунд и на 10 м от маяка ещё и в зоне
+           насыщения) в накопитель; при наборе-needed пакетов калибровка
+           применяется сама. */
+        if (oneTapCalibrating) offerOneTapSample(sTrue)
 
         /* T8: журнал пространственных замеров — «когда, где, курс, S».
            Только при GNSS-фиксе телефона (own): без координат точка
@@ -1053,7 +1128,14 @@ class NavigatorEngine {
         // G4: некалиброванная модель не блокирует GO_TO — пороги дБ на ней
         // систематически смещены; считаем серию отказов только по калиброванной.
         deltaFailStreak = when {
-            deltaDb == null || !calibration.isCalibrated -> 0
+            /* T3.3: блокировать GO_TO имеет право ТОЛЬКО FIELD_FIT — мастер
+               по точкам 10/30/100 м, где измерен и уровень, и наклон.
+               ONE_TAP сдвигает кривую по вертикали, но наклон n не измерен:
+               ошибочный n (лес 3.8 при принятых 3.0) даёт систематический
+               уклон Δ на всех дистанциях дальше точки калибровки, и Δ-тест
+               обвинил бы не GPS, а собственное незнание наклона.
+               DEFAULT — заглушка rssi1m = −30, Δ на ней бессмысленна вовсе. */
+            deltaDb == null || calibration.calibrationSource != RssiCalibration.Source.FIELD_FIT -> 0
             // Порог по КАЖДОМУ пересчёту (recompute идёт и на тике 1 Гц):
             // одна и та же расходящаяся позиция даёт серию отказов быстрее,
             // чем пакеты (раз в 12 с) — блокировка наступает за ~3 с.

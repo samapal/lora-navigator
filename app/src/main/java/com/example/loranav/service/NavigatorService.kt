@@ -391,7 +391,28 @@ class NavigatorService : Service() {
         engine.calibration.n = n
         // G4: модель откалибрована — Δ-тест теперь может блокировать GO_TO.
         engine.calibration.isCalibrated = true
+        /* T3.3: ручной ввод — это НЕ измеренный наклон: считаем источник
+           FIELD_FIT только если пользователь явно прошёл мастер; здесь
+           уровень задан руками, поэтому Δ-тест по такой модели не блокирует. */
+        engine.calibration.calibrationSource =
+            com.example.loranav.core.RssiCalibration.Source.ONE_TAP
     }
+
+    // ── T3.3: однотап-калибровка «Я в 10 м от маяка, лицом к нему» ──────────
+
+    /**
+     * Начать однотап-калибровку (кнопка «Я в 10 м от маяка, лицом к нему»).
+     * Пакеты копятся сами в движке; результат применяется автоматически.
+     *
+     * @return текст для UI («СТОЙТЕ В 10 М … сбор 3 пакетов…»).  
+     */
+    fun beginOneTapCalibration(): String = engine.beginOneTapCalibration()
+
+    /** Отменить сбор однотап-калибровки. */
+    fun cancelOneTapCalibration() = engine.cancelOneTapCalibration()
+
+    /** Сколько пакетов уже принято в однотап-калибровке (0 — сбор не идёт). */
+    val oneTapCollected: Int get() = engine.oneTapCollected
 
     /**
      * Мастер калибровки: замер на точке (distM, rssi). После ≥2 разных точек
@@ -420,6 +441,11 @@ class NavigatorService : Service() {
         engine.calibration.sigmaR = fit.sigmaR
         // G4: мастер калибровки завершён — Δ-тест теперь валиден.
         engine.calibration.isCalibrated = true
+        /* T3.3: единственный источник, которому Δ-тест имеет право блокировать
+           GO_TO — FIELD_FIT: здесь измерены и rssi1m, и наклон n, и σ_r
+           (регрессия по точкам 10/30/100 м). */
+        engine.calibration.calibrationSource =
+            com.example.loranav.core.RssiCalibration.Source.FIELD_FIT
         calPoints.clear()
         return "КАЛИБРОВКА: rssi1m=${"%.1f".format(fit.rssi1m)} дБм, n=${"%.2f".format(fit.n)}, σ=${"%.1f".format(fit.sigmaR)} дБ — сохранено"
     }

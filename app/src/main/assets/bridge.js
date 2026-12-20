@@ -268,6 +268,33 @@
       };
     }
 
+    /* T3.3: однотап-калибровка «Я в 10 М ОТ МАЯКА, ЛИЦОМ К НЕМУ».
+       Не «У МАЯКА»: на 1 м S ≈ −30 дБм, SX1262 уже в насыщении (≈ −40 дБм),
+       и rssi1m, снятый там, был бы мусором. 10 м — максимальная дистанция,
+       которую пользователь называет уверенно (маяк видно, меряется шагами).
+       Дальше нативный движок сам молчит 3 пакета, берёт медиану сырого S
+       (отсев при S > −45 дБм) и пишет rssi1m = S_med + 10·n·log10(10). */
+    var oneTapBtn = document.createElement('button');
+    oneTapBtn.id = 'onetap';
+    oneTapBtn.textContent = 'Я В 10 М ОТ МАЯКА';
+    oneTapBtn.style.cssText = 'width:100%;margin-top:4px';
+    var oneTapStarted = false;
+    oneTapBtn.onclick = function () {
+      if (!oneTapStarted) {
+        cmd('oneTapCalibrate');
+        oneTapStarted = true;
+        oneTapBtn.textContent = 'СБОР 3 ПАКЕТОВ… (ОТМЕНА)';
+        LN.status('ОДНОТАП-КАЛИБРОВКА: встаньте в 10 М от маяка, развернитесь к нему пеленгатором ' +
+          '(прижат к груди, антенна вертикально) и не двигайтесь ~36 с');
+      } else {
+        cmd('oneTapCalibrate', '0');
+        oneTapStarted = false;
+        oneTapBtn.textContent = 'Я В 10 М ОТ МАЯКА';
+        LN.status('ОДНОТАП-КАЛИБРОВКА: отменена');
+      }
+    };
+    row.parentNode.insertBefore(oneTapBtn, row.nextSibling);
+
     /* T1.6: «Поделиться логом» — экспорт JSONL-лога сессии
        (нативный FileProvider + ACTION_SEND через Bridge.cmd). */
     var shareLogBtn = $('sharelog');

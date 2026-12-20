@@ -561,6 +561,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             toast(msg)
                         }
                     }
+                    /* T3.3: однотап-калибровка «Я в 10 м от маяка, лицом к нему».
+                       arg пустой — начать сбор; "0"/"cancel" — отменить.
+                       Пакеты копятся в движке, результат применяется сам. */
+                    "oneTapCalibrate" -> {
+                        val svc = service
+                        if (svc != null) {
+                            val msg = if (arg == "0" || arg == "cancel") {
+                                svc.cancelOneTapCalibration()
+                                "ОДНОТАП: отменено"
+                            } else {
+                                svc.beginOneTapCalibration()
+                            }
+                            toast(msg)
+                        }
+                    }
                     // T1.6: экспорт JSONL-лога сессии (FileProvider + ACTION_SEND).
                     "shareLog" -> shareSessionLog()
                     else -> toast("Неизвестная команда: $command")

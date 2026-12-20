@@ -237,12 +237,21 @@ class GoToTest {
         assertEquals(NavMode.GO_TO, st.mode)
     }
 
-    /** Калиброванная модель + Δ>15 дБ ×3 + возраст позиции >60 с → блокировка. */
+    /**
+     * Калиброванная модель + Δ>15 дБ ×3 + возраст позиции >60 с → блокировка.
+     *
+     * T3.3: блокировать GO_TO теперь имеет право ТОЛЬКО источник FIELD_FIT
+     * (мастер по точкам 10/30/100 м — измерены и уровень, и наклон). Поэтому
+     * тест выставляет именно его, а не просто isCalibrated: однотап-калибровка
+     * (ONE_TAP) наклон не измеряет, и Δ-тест по ней блокировать не должен —
+     * это проверяется отдельным тестом [deltaNotBlockingOneTap].
+     */
     @Test
     fun deltaBlockingCalibratedStale() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
         e.calibration.isCalibrated = true
+        e.calibration.calibrationSource = com.example.loranav.core.RssiCalibration.Source.FIELD_FIT
         val nowSec = System.currentTimeMillis() / 1000L
         val t = nowSec * 1000L
         e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
@@ -343,5 +352,143 @@ class GoToTest {
         assertNotNull("distanceM для GO_TO считается от ownDisplay", st.distanceM)
         // Градиент грубым фиксом не растёт.
         assertEquals(0, st.gradientSamples)
+    }
+
+    // ── T3.3: однотап-калибровка и гейт Δ-теста по источнику ───────────────
+
+    /**
+     * однотап: медиана сырых S на 10 м → rssi1m правдоподобен, источник ONE_TAP.
+     * При n=3.0 и S_med = −62 дБм на 10 м получаем rssi1m = −62 + 30 = −32 дБм —
+     * физично (Fris для 22 dBm + 2×2 dBi даёт −5…−20 на 1 м; −32 — консервативно).
+     */
+    @Test
+    fun oneTapCalibrationGivesPlausibleRssi1m() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        val start = e.beginOneTapCalibration()
+        assertTrue("старт сообщает, где стоять", start.contains("10 М"))
+        // 3 пакета по −62 дБм (RSSI −62 → S чуть ниже из-за SNR-поправки).
+        repeat(3) { k ->
+            e.onSample(
+                beaconSample(rssi = -62, pos = beaconPos(45.0018, 35.0, nowSec)),
+                nowMs = t + k * 12_000L,
+            )
+        }
+        assertEquals(com.example.loranav.core.RssiCalibration.Source.ONE_TAP, e.calibration.calibrationSource)
+        assertTrue("модель помечена откалиброванной", e.calibration.isCalibrated)
+        assertTrue(
+            "rssi1m правдоподобен: ${e.calibration.rssi1m}",
+            e.calibration.rssi1m in -45.0..-20.0,
+        )
+    }
+
+    /** однотап: недобор пакетов — калибровка НЕ применяется. */
+    @Test
+    fun oneTapNeedsMinPackets() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        e.beginOneTapCalibration()
+        val r1 = e.calibration.rssi1m
+        e.onSample(beaconSample(rssi = -62, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t)
+        e.onSample(beaconSample(rssi = -62, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t + 12_000L)
+        assertEquals("2 пакета — калибровка не применена", r1, e.calibration.rssi1m, 0.0)
+        assertFalse(e.calibration.isCalibrated)
+        // Третий пакет добивает сбор.
+        e.onSample(beaconSample(rssi = -62, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t + 24_000L)
+        assertTrue(e.calibration.isCalibrated)
+    }
+
+    /** однотап: замер в насыщении (S > −45 дБм) в медиану не идёт. */
+    @Test
+    fun oneTapRejectsSaturatedSamples() {
+        val tap = com.example.loranav.core.RssiCalibrationWizard.OneTap()
+        // Два насыщенных — не принимаются вовсе.
+        assertFalse(tap.offer(-35.0))
+        assertFalse(tap.offer(-41.0))
+        assertEquals(0, tap.collected)
+        assertNull("медианы нет", tap.medianS())
+        assertNull("результата нет", tap.result(3.0))
+        // Один приемлемый — принят, но сборки ещё нет.
+        assertTrue(tap.offer(-62.0))
+        assertFalse(tap.ready)
+        // Граница порога: ровно −45 принимается.
+        assertTrue(tap.offer(-45.0))
+        assertEquals(2, tap.collected)
+    }
+
+    /** однотап: медиана, а не среднее — одиночный всплеск мультипата не сдвигает rssi1m. */
+    @Test
+    fun oneTapUsesMedianNotMean() {
+        val tap = com.example.loranav.core.RssiCalibrationWizard.OneTap()
+        tap.offer(-62.0)
+        tap.offer(-63.0)
+        tap.offer(-61.0)
+        tap.offer(-20.0) // всплеск в насыщении → отсёян на входе
+        tap.offer(-64.0)
+        assertEquals(4, tap.collected)
+        assertEquals(-62.5, tap.medianS()!!, 1e-9)
+        val res = tap.result(3.0)!!
+        // rssi1m = −62.5 + 10·3·log10(10) = −32.5
+        assertEquals(-32.5, res.rssi1m, 1e-6)
+        assertEquals(4, res.usedPackets)
+    }
+
+    /**
+     * T3.3: ONE_TAP НЕ блокирует GO_TO при той же расходящейся Δ.
+     * Прямая пара к [deltaBlockingCalibratedStale]: тот же сценарий, но
+     * калибровка однотапная — блокировки быть не должно (наклон не измерен).
+     */
+    @Test
+    fun deltaNotBlockingOneTap() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.calibration.isCalibrated = true
+        e.calibration.calibrationSource = com.example.loranav.core.RssiCalibration.Source.ONE_TAP
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        // Δ заведомо > порога, позиция «старая» (age 90 с) — но источник ONE_TAP.
+        repeat(4) { k ->
+            e.onSample(
+                beaconSample(rssi = -60, pos = beaconPos(45.0018, 35.0, nowSec, ageS = 90L)),
+                nowMs = t + k * 12_000L,
+            )
+            e.tick(nowMs = t + k * 12_000L + 1_000L)
+        }
+        val st = e.state()
+        assertEquals("ONE_TAP: Δ-серия обязана быть нулевой", 0, st.deltaFailStreak)
+        assertNull("ONE_TAP: блокировки GO_TO нет", st.goToBlockedReason)
+        assertEquals(NavMode.GO_TO, st.mode)
+    }
+
+    /**
+     * T3.3: FIELD_FIT блокирует GO_TO при расходящейся Δ и старой позиции —
+     * единственный источник с измеренным наклоном.
+     */
+    @Test
+    fun deltaBlockingFieldFitStale() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.calibration.isCalibrated = true
+        e.calibration.calibrationSource = com.example.loranav.core.RssiCalibration.Source.FIELD_FIT
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        repeat(4) { k ->
+            e.onSample(
+                beaconSample(rssi = -60, pos = beaconPos(45.0018, 35.0, nowSec, ageS = 90L)),
+                nowMs = t + k * 12_000L,
+            )
+            e.tick(nowMs = t + k * 12_000L + 1_000L)
+        }
+        val st = e.state()
+        assertTrue("Δ-серия обязана расти, факт ${st.deltaFailStreak}", st.deltaFailStreak >= 3)
+        assertNotNull("FIELD_FIT: блокировка обязана быть", st.goToBlockedReason)
     }
 }
