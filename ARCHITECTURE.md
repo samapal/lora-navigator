@@ -1,7 +1,8 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
-> Документ сверен с фактическим кодом репозитория (`app/src/main`, 22 файла `.kt`,
-> assets, юнит-тесты). Всё, что помечено «реализовано», существует в коде; раздел 9
+> Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты,
+> коммит fd957c9 «compass: engine-thread, sensors in service, projection axis, watchdog
+> rx-vs-change»). Всё, что помечено «реализовано», существует в коде; раздел 9
 > отдельно перечисляет спроектированное, но отсутствующее.
 
 ## 1. Назначение и стек
@@ -15,13 +16,13 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 |---|---|
 | Ядро (`core`) | чистый Kotlin, без Android (единственное исключение — `android.util.Log` для диагностики) |
 | Транспорт (`mesh`) | `org.meshtastic:sdk-bom:0.9.1` (sdk-core, sdk-transport-ble, sdk-transport-serial), protobuf из `app/src/main/proto/meshtastic` |
-| Сервис | Foreground-сервис, корутины/Flow (`kotlinx-coroutines-android:1.11.0`), `SupervisorJob + Dispatchers.Main.immediate` |
-| UI | WebView поверх assets (`lora-navigator.html` + `bridge.js`), компас — нативный `ROTATION_VECTOR` |
-| Сборка | AGP 9.5.0, Kotlin 2.5.0, JVM target 17, compileSdk 36, minSdk 26, targetSdk 35 |
+| Сервис | Foreground-сервис, корутины/Flow (`kotlinx-coroutines-android:1.11.0`), `SupervisorJob + HandlerThread("nav-engine").asCoroutineDispatcher()` — **весь движок/сенсоры/тикер/BLE на одном выделенном потоке** (см. §7) |
+| UI | WebView поверх assets (`lora-navigator.html` + `bridge.js`), компас — нативный `ROTATION_VECTOR`, слушается В СЕРВИСЕ |
+| Сборка | AGP 9.5.0, Kotlin 2.5.0, JVM target 17, compileSdk 36, minSdk 26, targetSdk 35, `buildFeatures.buildConfig = true` (диагностика `BuildConfig.DEBUG`) |
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**190 тестов зелёные** (`:app:testDebugUnitTest`).
+**208 тестов зелёные** (`:app:testDebugUnitTest`).
 
 > [!IMPORTANT]
 > **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /
@@ -37,25 +38,31 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 
 ```
 ┌─ UI ────────────────────────────────────────────────────────────────┐
-│ ui/MainActivity        сенсоры→азимут, permissions, WebView-host,    │
-│                        bridge-команды, declination (кэш)             │
+│ ui/MainActivity        permissions, WebView-host, bridge-команды,   │
+│                        коллекторы heading/uiState, диагностика      │
+│                        main-thread кадров (BuildConfig.DEBUG)       │
 │ assets/lora-navigator.html  панели 01–06, компас-canvas (#cv),       │
-│                            3D-карта (#mv), легаси-симулятор          │
-│ assets/bridge.js       native↔DOM; единый писатель стрелки/полей,    │
-│                        флаги LN.nativeNav / LN.simNodes              │
+│                            3D-карта (#mv), легаси-симулятор,        │
+│                            angDiff/raf-gap/visibility-диагностика   │
+│ assets/bridge.js       native↔DOM; единый писатель курса            │
+│                        (lastHeadingRxMs + fallback), флаги          │
+│                        LN.nativeNav / LN.simNodes, чанкованный DEM  │
 └──────────────▲──────────────────────────────────┬────────────────────┘
                │ UiState/NavState JSON (1 Гц)     │ cmd(...), heading ~15 Гц
 ┌─ Service ────┴──────────────────────────────────▼────────────────────┐
 │ service/NavigatorService  FGS(connectedDevice|location), GPS,        │
 │   ticker 1 Гц, владеет LinkManager + NavigatorEngine, BLE-autoconnect│
-│   (bonded), watchdog опроса позиции, UiState, лёгкий heading-поток   │
+│   (bonded), watchdog опроса позиции, UiState, лёгкий heading-поток;  │
+│   КОМПАС (сенсоры + склонение + AzimuthEstimator) — здесь, на       │
+│   потоке nav-engine; scope = engineHandler.asCoroutineDispatcher()   │
 └──────────────▲──────────────────────────────────┬────────────────────┘
                │ MeshSample / OwnFix / heading    │ selectNode/ping/scan/blind/calibrate
 ┌─ Domain (core) ─────────────────────────────────▼────────────────────┐
 │ NavigatorEngine  FSM + арбитраж стрелки + advice + blind + scan      │
+│   (НЕ потокобезопасен: все мутации — на engine-thread)               │
 │ Scan360  SignalMath  RssiModel(+GradientTracker)  Odometer  Geo      │
 │ BeaconTracker  RayFix  BlindLocator  SpatialLog + SpatialLocator     │
-│ AzimuthEstimator  RssiCalibrationWizard                              │
+│ AzimuthEstimator (выбор оси ПО ПРОЕКЦИЯМ)  RssiCalibrationWizard     │
 │ Models (MeshSample/MeshNode/OwnFix/NavState/NavMode/MeshPosition)    │
 └──────────────▲───────────────────────────────────────────────────────┘
                │ proto → domain
@@ -68,11 +75,12 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 
 Файлы и строки:
 
-- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 698 строк
-- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 407 строк
-- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 692 строки
-- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1014 строк
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2121 строка
+- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 782 строки
+- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 436 строк
+- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1107 строк
+- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1263 строки
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2145 строк
+- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 285 строк
 - [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1085 строк
 
 ## 3. Потоки данных
@@ -107,10 +115,10 @@ flowchart TD
   PS --> MA[MainActivity buildStateJs]
   MA --> BJ[bridge.js LN.onState] --> DOM[панели/компас]
 
-  SEN[MainActivity ROTATION_VECTOR] --> AE[AzimuthEstimator.trueAzimuthHeld]
+  SEN[NavigatorService compassListener ROTATION_VECTOR<br/>на nav-engine] --> AE[AzimuthEstimator.trueAzimuthHeld<br/>выбор оси ПО ПРОЕКЦИЯМ]
   AE --> SH[service.setHeading]
-  SH --> EH[engine.setHeading]
-  SH --> SOH[scan.onHeading: кольцо азимута]
+  SH --> EH[engine.setHeading wallClockMs<br/>headingLastRxMs: watchdog rx-vs-change]
+  SH --> SOH[scan.onHeading: кольцо азимута wall-clock]
   SH --> HF[_heading SharedFlow ~15 Гц] --> DOM
 
   GPS[LocationManager GPS + NETWORK] --> OF[engine.onOwnFix]
@@ -337,8 +345,8 @@ MEDIUM 0.55, LOW 0.25.
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
 | Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
 | Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
-| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (вертикальный «экраном к себе») с гистерезисом `FLAT_LOW = 0.65 … FLAT_HIGH = 0.75` по `|R[8]|`, состояние в `AxisHold` у вызывающего; угловой EMA `τ = 300 мс`, reset при разрыве потока `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°` |
-| Склонение | `GeomagneticField.declination` + кэш последнего значения в MainActivity |
+| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` с гистерезисом `×1.15` (`chooseFlatAxisByProjection`; свойство: max(projY,projZ) ≥ √0.5 всегда — залипание на плохо обусловленной оси невозможно, поля-офсет ~45–90° устранён). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")`. Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе |
+| Склонение | `GeomagneticField.declination` + кэш последнего значения **в NavigatorService** (engine-thread; пересчёт при смене позиции или раз в 60 с) |
 
 Робастность скана (всё проверено тестами): дедуп `packetId` в окне `dedupWindowMs`
 (не «всегда» — плановый пинг раз в 12 с несёт тот же `id`), насыщение-прокол,
@@ -348,22 +356,50 @@ outlier-гейт пассивного окна **по предсказанию �
 
 ## 7. Потоки и threading
 
-- `NavigatorService.scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)`.
-- **Ticker 1 Гц**: `engine.tick()` → `tickScan()` + `recomputeSpatial()` + `recompute()`;
+> [!IMPORTANT]
+> **Таблица часов (сквозной инвариант; смешение — источник багов компаса).**
+>
+> | Поле/вызов | Часы | Имя параметра |
+> |---|---|---|
+> | `AxisHold.lastMs`, gap-watchdog, `onRotationMatrix`/`smoothAzimuth` `nowMs` | монотонные (`event.timestamp/1e6`, elapsedRealtime) | `*ElapsedMs` |
+> | `engine.setHeading`, `headingLastChangeMs`, `headingLastRxMs`, watchdog `HEADING_*` | wall (`System.currentTimeMillis()`) | `wallClockMs` |
+> | `engine.scanOnHeading`, кольцо Scan360, `rxLatencyOffsetMs` | wall (корреляция с приёмом пакетов) | `tsMs`/`wallClockMs` |
+> | SessionLog, `rawSAtMs`, `lastPositionRxMs`, mount-watchdog | wall (не менять) | — |
+
+- **Engine-thread (корень фикса компаса):**
+  `NavigatorService.scope = CoroutineScope(SupervisorJob() + HandlerThread("nav-engine").asCoroutineDispatcher())`.
+  `NavigatorEngine` НЕ потокобезопасен: все мутации и чтения его состояния — на ОДНОМ потоке
+  (движок, сенсоры, тикер, BLE-парсинг). Чтение `StateFlow`/`SharedFlow` из других потоков разрешено.
+  `onDestroy()`: unregister сенсора → `scope.cancel()` → `engineThread.quitSafely()`.
+  Публичные команды из Activity (main), трогающие engine/link (`selectNode`, `pingNow`,
+  `startScan360`/`stopScan360`, `pingAllNodes`, `setCalibration`, `calibratePoint`,
+  `begin/cancelOneTapCalibration`, `setGripOverride`, `toggleBlindMode`), обёрнуты в
+  `scope.launch { … }`; результат калибровок — fire-and-forget через `toast()` (post на main-looper).
+- **Ticker 1 Гц** (на nav-engine): `engine.tick()` → `tickScan()` + `recomputeSpatial()` + `recompute()`;
   затем watchdog опроса позиции (`POSITION_WATCHDOG_MS = 45 с` → перезапуск пинг-петли);
-  затем `pushUiState()`.
-- **Flow-обвязка** (`wireFlows()`): `link.samples → engine.onSample + pushUiState`;
+  затем `updateSonifier()` + `pushUiState()`.
+- **Flow-обвязка** (`wireFlows()`): `link.samples → engine.onSample` + **коалесцированный**
+  `pushUiState` (пакет выбранного маяка — сразу, остальные ≤1 раз в `UI_PUSH_MIN_INTERVAL_MS = 500 мс`;
+  в сети ~80 узлов — полный onState на каждый пакет-grузил main/JS);
   `link.onlineNodes → pushUiState(nodes)`; `link.allNodes → pushUiState(nodesTotal)`;
   `link.ownNode → ownNodeName/ble.synced`; `link.status → connection + BleConn + перезапуск
-  пинг-петли при reconнекте` (G7).
-- **Heading**: сенсор `SENSOR_DELAY_UI` → `AzimuthEstimator.trueAzimuthHeld` →
-  `service.setHeading` (рейт-лимит `HEADING_MIN_INTERVAL_MS = 66 мс`, ~15 Гц) →
-  `engine.setHeading` + `engine.scanOnHeading` + `_heading.tryEmit` → WebView
-  `LN.setNativeHeading`. Отдельный `SharedFlow(extraBufferCapacity = 8)` — стрелка
-  не дёргается, тяжёлый `onState` с JSON узлов идёт 1 Гц.
-- **GPS**: `GPS_PROVIDER` 1 с / 0 м и `NETWORK_PROVIDER` 2 с / 10 м, подписки по отдельности
-  с логом; мгновенный `getLastKnownLocation` из кэша; retry-цикл `GPS_RETRY_MS = 5 с`,
-  пока разрешение не выдано или провайдер недоступен (`gpsStarted` не «лечится» флагом).
+  пинг-петли при reconнекте` (G7). BLE GATT-колбэки SDK (binder-потоки) только эмитают в flow
+  (`_samples.tryEmit` — thread-safe).
+- **Компас в сервисе:** сенсор `ROTATION_VECTOR` (`SENSOR_DELAY_UI`) регистрируется с
+  `engineHandler` — события приходят на nav-engine, курс живёт пока жив сервис (экран выключен /
+  Activity на паузе — `engine.headingDeg` продолжает обновляться, scan-бины копятся,
+  сонификация слышна). Кадр: матрица → склонение (`GeomagneticField` по `engine.own`, кэш с
+  пересчётом при смене позиции или раз в 60 с) → рейт-лимит `HEADING_MIN_INTERVAL_MS = 66 мс` →
+  `AzimuthEstimator.trueAzimuthHeld` (монотонное `nowMs`) → `setHeading` (wall-clock) →
+  `engine.setHeading` + `scanOnHeading` + `_heading.tryEmit` → WebView `LN.setNativeHeading`.
+  Диагностика (BuildConfig.DEBUG): `compass:` каждые 2 с (az, absR8, **projY/projZ**, flat),
+  `compass-gap` при зазоре событий >500 мс, `heading:` в движке. `SharedFlow(extraBufferCapacity = 8)`.
+- **Watchdog курса (rx vs change):** `headingSilent` — от последнего ПРИЁМА (`headingLastRxMs`,
+  >3 с); `headingStale` — от последнего ИЗМЕНЕНИЯ (>8 с) и подавлен silent. Раньше оба считались
+  от изменения — ложный «КОМПАС МОЛЧИТ» при честном стоянии на месте.
+- **GPS**: `GPS_PROVIDER` 1 с / 0 м и `NETWORK_PROVIDER` 2 с / 10 м, колбэки на
+  `engineHandler.looper` (движок на nav-engine); мгновенный `getLastKnownLocation` из кэша;
+  retry-цикл `GPS_RETRY_MS = 5 с`, пока разрешение не выдано или провайдер недоступен.
 - **BLE**: `autoConnectBonded()` — забондированные станции: сначала кэш рекламных пакетов
   (`CACHE_TTL_MS = 60 с`), иначе скан-окно `BONDED_SCAN_WINDOW_MS = 12 с`; паузы 10/15 с;
   после ручного `disconnect()` автоподключение останавливается. `connect/disconnect`
@@ -372,16 +408,29 @@ outlier-гейт пассивного окна **по предсказанию �
   `startForeground()` **из `onStartCommand`** (Android 14+), extras `EXTRA_FGS_BT` /
   `EXTRA_FGS_LOCATION` от MainActivity, `START_STICKY`. Старт сервиса — только из колбэка
   `permissionLauncher` (иначе `ForegroundServiceDidNotStartInTimeException`).
-- **MainActivity**: `uiState.collectLatest` + `heading.collect` внутри
-  `repeatOnLifecycle(STARTED)`; все `evaluateJavascript` — через `runOnUiThread`.
+- **MainActivity** (без сенсоров): `uiState.collectLatest` + `heading.collect` внутри
+  `repeatOnLifecycle(STARTED)`; все `evaluateJavascript` — через `runOnUiThread`;
+  инъекция курса — `setNativeHeading($deg)` (Kotlin `Double.toString`, локаль-безопасно —
+  `"%.1f".format` на ru-локали давал `287,3` и квантовал курс); диагностика main-thread
+  кадров (`frames: skips`, BuildConfig.DEBUG); `window.LN_DEBUG` инжектится в onPageFinished
+  (JS: `raf-gap` >200 мс, `visibility`).
+- **JS-контракт курса (bridge.js):** единый писатель — 15-Гц `LN.setNativeHeading`
+  (`lastHeadingRxMs = performance.now()`); 1-Гц путь `onState.heading` — только fallback
+  (>1.5 с тишины, bootstrap); бейдж `#cmpbadge`: высший приоритет «КОМПАС: НЕТ ДАННЫХ»
+  при тишине rx >1.5 с. `buildRegionCache` (офлайн-DEM) чанкуется полосами ≤64 строк
+  с `await setTimeout(0)` — renderer-thread не блокируется (раньше до ~1.6M px синхронно —
+  весь JS вставал, компас замирал).
 
 ## 8. Реализовано vs спроектировано
 
 **Реализовано (есть в коде):** всё из [project_map.md](file:///Users/user/lora-navigator/project_map.md),
 включая ведомый скан MOVE→ALIGN→HOLD (P3/P6), единый писатель стрелки с гистерезисом
 источника (T5), позиционную целостность пассивного окна (T3), слепой арбитраж с σ-гейтом
-лучей (T4), immediateness RUNNING-стрелки, компас-гистерезис и угловой EMA азимута,
-кэш склонения, `onAccuracyChanged`, watchdog курса (`headingStale`/`headingSilent`),
+лучей (T4), immediateness RUNNING-стрелки, проекционный выбор оси хвата и угловой EMA
+азимута на монотонном времени, кэш склонения (в сервисе), `onAccuracyChanged`,
+watchdog курса rx-vs-change (`headingSilent`/`headingLastRxMs`), engine-thread сервиса
+(сенсоры + движок + BLE на одном потоке), единый писатель курса в JS с fallback и
+чанкованный офлайн-DEM, коалесцированный pushUiState,
 пространственный оценщик из журнала ходьбы (`SpatialLog` + `SpatialLocator`, T8),
 полный набор диагностики GO_TO (G0–G9), а также **Этап 3 целиком**:
 SpatialLog v2 с децимацией по сектору курса и prune при вставке (T3.1),
@@ -440,16 +489,16 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
   в списке маяков висит узел с `hexId` до первого `NODEINFO`.
 - `pingAllNodes()` опрашивает только онлайн-узлы с паузой 5 с — при 80 узлах это ~7 минут
   и ~8% duty cycle; UI-обратной связи о прогрессе нет.
-- ~~Нет watchdog «курс не меняется» на уровне UI~~ **Закрыто (T1.7):** бейдж `#cmpbadge`;
-  дополнительно T3.3.2 добавил `#divbadge` (расхождение источников) и T3.3.4 `#mountbadge`
-  (крепление) — все три в панели 04, потому что на ходу advice не читают.
+- Магнитная помеха платы пеленгатора (T114) у корпуса телефона — код не лечит: нужен
+  разнос телефон/плата 20–30 см; на vayu в логах стабильно `acc=3` (LOW) — обязательна
+  калибровка «восьмёрка».
 
 Уже закрыто (было в прошлом тех-долге, теперь исправлено — не повторять):
 
 | Было | Стало |
 |---|---|
-| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | `trueAzimuthHeld()` + `AxisHold` с гистерезисом `0.65…0.75` и угловым EMA; состояние у вызывающего |
-| Склонение обнуляется при пропадании GPS (прыжок ~11°) | `cachedDeclination` в MainActivity |
+| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | v1: `trueAzimuthHeld()` + гистерезис `0.65…0.75`; **v2 (компас-фикс): проекционный выбор оси `chooseFlatAxisByProjection` (гистерезис ×1.15) + `gripOverride`; legacy — @Deprecated** |
+| Склонение обнуляется при пропадании GPS (прыжок ~11°) | кэш склонения (v1: MainActivity → v2: NavigatorService, пересчёт при смене позиции / 60 с) |
 | `onAccuracyChanged` — заглушка | точность доходит до движка и участвует в `compassUntrusted` |
 | EMA поштучная α = 0.35 (задержка 70–110 с) | `α = 1 − exp(−Δt/τ)`, `τ = 15 с` |
 | `rawS` нет в NavState | `rawS` + `rawSAgeMs` + `relativeBearingDeg`/`relativeSector` |
@@ -460,15 +509,30 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 | `SpatialLog` — «наивное» кольцо FIFO | v2 (T3.1): децимация по клетке × сектору курса с вытеснением худшего по качеству + prune при вставке |
 | Δ-тест блокировал GO_TO по любому `isCalibrated` | блокировка только при `calibrationSource == FIELD_FIT` (T3.3.1) |
 
+### Закрыто компас-фиксом (fd957c9) — не повторять:
+
+| Было | Стало |
+|---|---|
+| Всё (`engine`, BLE, тикер, сенсоры, WebView) на `Dispatchers.Main.immediate` — под нагрузкой пакетов main застревал, компас «глючил» во время поиска | Выделенный `HandlerThread("nav-engine")`; публичные команды через `scope.launch` |
+| Сенсоры в `MainActivity.onResume/onPause` — курс умирал при выключенном экране | `SensorEventListener` в сервисе на `engineHandler`; курс живёт пока жив FGS |
+| Выбор оси по `|R[8]|` 0.65–0.75 — залипание при наклоне ~45° → полевой офсет 45–90° | Проекционный chooser (max(projY,projZ) ≥ √0.5) + `gripOverride` |
+| `headingSilent`/`headingStale` оба от «изменения» — ложный «КОМПАС МОЛЧИТ» при стоянии | Silent от приёма (`headingLastRxMs`), stale подавлен silent (T8–T10) |
+| `"%.1f".format(deg)` в JS-инъекции — ru-локаль квантовала курс | `setNativeHeading($deg)` (Double.toString) |
+| Двойной EMA курса (нативный τ=300 мс + JS .25/кадр) — лаг зависел от FPS | `heading = sh`; в JS только симулятор |
+| Стрелка: `(((tg-arrow)+540)%360)-180` ломалась при разнице <−540 | `angDiff(a,b)` |
+| Два писателя курса (15 Гц + 1 Гц onState) без таймаута приёма | Единый писатель; onState — fallback >1.5 с; бейдж «КОМПАС: НЕТ ДАННЫХ» |
+| `buildRegionCache` — синхронные проходы до ~1.6M px блокировали JS/rAF | Полосы ≤64 строк + `setTimeout(0)`; `cacheCanvas` публикуется целиком |
+| `pushUiState` на КАЖДЫЙ пакет (~80 узлов) | Коалесцирование: маяк сразу, остальные ≤500 мс |
+
 ## 10. Тесты и сборка
 
 | Файл | Что покрывает |
 |---|---|
-| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, гистерезис `chooseFlatAxis`, `smoothAzimuth`, `trueAzimuthHeld`, `AxisHold.reset`), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
+| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
 | [Scan360Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/Scan360Test.kt) | знак фазы (не антипод), неравномерное покрытие, `weightCap`, дедуп по `packetId` при Cadence пинга, `carryover` после abort, счётчики `noHeading`/`rejected`/`saturated`, `solve3`, gate, пассивное окно |
 | [SignalMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SignalMathTest.kt) | `trueSignalDbm` ниже пола, ≈RSSI при высоком SNR, `noiseFloorDbm`, кламп SNR |
 | [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |
-| [NavigatorEngineTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/NavigatorEngineTest.kt) | градиент получает сырые S, `rawS` не сглажен, сброс пассивной модели при уходе > 20 м и выживание при короткой ходьбе, приоритеты слепого арбитража (лучи vs φ vs вырожденные лучи), wedge-гейт, immediateness RUNNING-стрелки, `SOURCE_SWITCH_STREAK`, slew-limit |
+| [NavigatorEngineTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/NavigatorEngineTest.kt) | градиент получает сырые S, `rawS` не сглажен, сброс пассивной модели при уходе > 20 м и выживание при короткой ходьбе, приоритеты слепого арбитража (лучи vs φ vs вырожденные лучи), wedge-гейт, immediateness RUNNING-стрелки, `SOURCE_SWITCH_STREAK`, slew-limit, **watchdog курса T8–T10 (rx-vs-change: стояние 30 с → silent=false; тишина 4 с → silent=true, stale подавлен; стояние 5 с — тихо)** |
 | [SpatialLocatorTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorTest.kt) | гейты (≥20 точек, база ≥50 м), восстановление цели ≤50 м при тихом шуме, ≤100 м при 2 дБ, вытеснение кольца |
 | [SpatialLocatorV2Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorV2Test.kt) | T3.2: восстановление ≤50 м в лесу (`n = 3.8`) и поле (`n = 2.2`), `b > 0` при данных с тенью и `b ≈ 0` без неё, ridge к `b → 0` без курсового разнообразия, совет вдоль большой оси, флаг зеркальной неоднозначности, облако ≥15 / ≤300 гипотез, guard неинформативности |
 | [SpatialLogTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLogTest.kt) | T3.1: 25 пакетов с 8 курсами → все 8 секторов сохранены, 25 пакетов с одним курсом → `MAX_PER_KEY`; лучший сэмпл выживает при децимации; prune по возрасту и по дистанции; `decimate = false` = прежнее кольцо; хронология `snapshot()` |
@@ -478,7 +542,7 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 190 тестов, JVM, без устройства
+./gradlew :app:testDebugUnitTest     # 208 тестов, JVM, без устройства
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```
