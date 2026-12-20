@@ -971,20 +971,41 @@ class NavigatorEngine {
      * Рейт-лимит 30 с: сетка МНК тяжёлая, а журнал меняется медленно
      * (пакет маяка раз в 12 с). Гейт (≥20 точек, база ≥50 м) внутри
      * [SpatialLocator] — при недоборе spatialFix гаснет.
+     *
+     * T3.2: `n` больше НЕ задаётся снаружи — оценщик подгоняет показатель
+     * затухания сам (лес 3.8 против поля 2.2 — разница в остатке десятки дБ)
+     * с предохранителем по разнообразию дистанций; `calibration.n` остаётся
+     * только как априор/запасной путь. `sigmaR` передаётся для нормированных
+     * весов `w = (σ_r/σ_i)²` (конвенция T2.2) — иначе шумный замер в подлеске
+     * весил бы как чистый.
      */
     private fun recomputeSpatial(nowMs: Long) {
         if (nowMs - lastSpatialFixMs < SPATIAL_FIX_INTERVAL_MS) return
         lastSpatialFixMs = nowMs
         val prev = spatialFix
-        spatialFix = SpatialLocator.estimate(spatialLog.snapshot(), n = calibration.n)
+        spatialFix = SpatialLocator.estimate(
+            spatialLog.snapshot(),
+            n = calibration.n,
+            sigmaR = calibration.sigmaR,
+        )
         if (spatialFix != null && prev == null) {
+            val f = spatialFix!!
             val o3 = own
-            val brg = o3?.let { Geo.bearing(it.lat, it.lon, spatialFix!!.lat, spatialFix!!.lon) }
+            val brg = o3?.let { Geo.bearing(it.lat, it.lon, f.lat, f.lon) }
             Log.w(
                 TAG,
                 "spatial-fix: φ=${brg?.let { "%.0f".format(it) } ?: "—"}° " +
-                    "σ=${"%.0f".format(spatialFix!!.sigmaM)} м " +
-                    "(точек=${spatialFix!!.usedPoints} база=${"%.0f".format(spatialFix!!.baseSpreadM)} м)",
+                    "σ=${"%.0f".format(f.sigmaM)} м " +
+                    "(точек=${f.usedPoints} база=${"%.0f".format(f.baseSpreadM)} м " +
+                    // T3.2: n и теневой член подогнаны из данных; эллипс —
+                    // полуоси + азимут большой оси (по ней идёт совет маршрута).
+                    "n=${"%.1f".format(f.n)} b=${"%.1f".format(f.shadowDb)} дБ " +
+                    "эллипс=${"%.0f".format(f.majorAxisM)}×${"%.0f".format(f.minorAxisM)} м " +
+                    "азимут=${if (f.majorAxisBearingDeg.isNaN()) "—" else "%.0f".format(f.majorAxisBearingDeg)}° " +
+                    "облако=${f.cloudSize}" +
+                    if (!f.informative) " НЕИНФОРМАТИВНО" else "" +
+                    if (f.bimodal) " ЗЕРКАЛО" else "" +
+                    ")",
             )
         }
     }
