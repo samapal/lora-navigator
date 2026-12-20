@@ -75,6 +75,9 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
 
+    // Офлайн-карты (Block 05): CoroutineWorker + FGS dataSync для докачки Terrarium DEM
+    implementation(libs.androidx.work.runtime.ktx)
+
     // Meshtastic SDK: PhoneAPI поверх BLE / USB-serial, protobuf из org.meshtastic:protobufs
     implementation(platform(libs.meshtastic.sdk.bom))
     implementation(libs.meshtastic.sdk.core)

@@ -44,7 +44,18 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <div class="read"><div><div class="mid" id="dbm">—</div><div class="lab">СИГНАЛ, дБм</div></div><div><div class="mid" id="est">—</div><div class="lab">ПО СИГНАЛУ, М</div></div></div>
 <div id="sc"><div id="scb"><div id="scd"></div><i id="scm"></i></div><div class="sl"><span>ДАЛЕКО · СЛАБЫЙ</span><span id="sct">—</span><span>БЛИЗКО · СИЛЬНЫЙ</span></div></div>
 <div id="ag"></div><div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
-<section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3><canvas id="mv"></canvas><div id="info"></div>
+<section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3>
+<!-- Офлайн-карты (Block 05): панель управления TERRARIUM DEM; вне Android-моста скрыта (bridge.js) -->
+<div id="mapsPanel" style="display:none;width:100%;flex-direction:column;gap:6px">
+<!-- Стили ТОЛЬКО внутри #mapsPanel: основной CSS (flex:1 у input/select, clip-path у button)
+     не меняем — иначе ломается вёрстка блоков 01–04/06. Здесь: перенос строк и
+     shrink-friendly кнопки, чтобы ничего не уезжало за край узкого экрана. -->
+<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mflag" style="flex:0 1 auto;min-width:110px">КАРТЫ: ВЫКЛ</button><button id="mmap" style="flex:0 1 auto;min-width:130px">Карты на карте</button></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><input id="mlatlon" value="47.4877, 40.0806" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><button id="mdownload" style="flex:0 1 auto;min-width:130px">⬇ Скачать район</button></div>
+<div class="row" style="gap:6px"><span id="mprog" class="dim" style="font-size:11px;flex:1 1 100%;text-align:center">прогресс: —</span></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><select id="mregion" style="flex:1 1 120px;min-width:100px"><option value="">регион…</option></select><button id="mdelete" style="flex:0 1 auto;min-width:100px">✕ Удалить</button></div>
+</div>
+<canvas id="mv"></canvas><div id="info"></div>
 <div class="row"><button data-k="left">⟲</button><button data-k="fwd">▲</button><button data-k="back">▼</button><button data-k="right">⟳</button><button id="cam" class="on">Авто-кадр</button><button id="zi">＋</button><button id="zo">－</button></div></section>
 <section class="box"><h3>06 · РЕЖИМ ПОЛЁТА — КАРТА ЗАРАНЕЕ</h3><div class="row"><select id="rg"><option value="0">3×3 км</option><option value="1" selected>9×9 км</option><option value="2">15×15 км</option></select><button id="pre">⬇ Скачать район</button></div><div class="row" id="saved"></div></section>
 <p class="hint">WASD/стрелки — движение (симуляция) · карта: тяните — поворот и наклон, щипок или колесо — масштаб<br>Данные: OpenStreetMap (объекты) + карты высот Terrarium (рельеф). Режим полёта: заранее скачайте район, сохраните этот файл на телефон и открывайте его оттуда — карта берётся из памяти.</p>
@@ -364,7 +375,7 @@ function frame(t){requestAnimationFrame(frame);if(document.hidden||t-lf<33)retur
   if(auto&&A&&ab2!=null&&!geoMode){var df=((ab2-heading+540)%360)-180;rot=Math.max(-1,Math.min(1,df/25));fw=Math.abs(df)<50&&(!tgt||tgt.x==null||Math.hypot(tgt.x-me.x,tgt.y-me.y)>6)?1:0}
   if(compassOn)heading=(heading+((((sh-heading)+540)%360)-180)*.25+360)%360;else heading=(heading+rot*100*dt+360)%360;
   if(A&&!geoMode){var s=60*dt*fw,h=heading*Math.PI/180;me.x=Math.max(-R,Math.min(R,me.x+Math.sin(h)*s));me.y=Math.max(-R,Math.min(R,me.y+Math.cos(h)*s));tr+=Math.abs(s);if(tr>12){tr=0;trail.push([me.x,me.y]);if(trail.length>250)trail.shift()}}
-  drawCompass();if(t-lm>66){lm=t;drawMap()}}
+  drawCompass();if(t-lm>66){lm=t;/* Офлайн-рельеф (LN.maps): изолированный хук — при выключенном флаге renderFrame() возвращает false и drawMap() рисуется как раньше. drawMap не переопределяется, только пропускается при успехе. */if(!(window.LN&&LN.maps&&LN.maps.renderFrame&&LN.maps.renderFrame(A?A.lat0:null,A?A.lon0:null,zoom)))drawMap()}}
 requestAnimationFrame(frame);listSaved();
 setInterval(function(){$('clk').textContent=new Date().toLocaleTimeString('ru-RU');$('hd').textContent=String(Math.round(heading)%360).padStart(3,'0')+'°';$('brg').textContent=lastAb==null?'---':String(Math.round((lastAb+360)%360)%360).padStart(3,'0')+'°'},500);
 

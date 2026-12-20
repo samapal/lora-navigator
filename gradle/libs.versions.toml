@@ -18,6 +18,7 @@ androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "j
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version = "2.8.7" }
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version = "2.12.0" }
 meshtastic-sdk-bom = { group = "org.meshtastic", name = "sdk-bom", version.ref = "meshtasticSdk" }
 meshtastic-sdk-core = { group = "org.meshtastic", name = "sdk-core" }
 meshtastic-sdk-transport-ble = { group = "org.meshtastic", name = "sdk-transport-ble" }

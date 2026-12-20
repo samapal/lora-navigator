@@ -691,3 +691,364 @@
     });
   };
 })();
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * LN.maps — изолированный модуль офлайн-карт (Block 05, Вариант B).
+ * НИЧЕГО из кода блоков 01–04 не переопределяется: ни onState, ни selectNode,
+ * ни setScale, ни drawMap. При port === 0 управление <canvas id="mv"> остаётся
+ * у штатной drawMap() (lora-navigator.html).
+ *
+ * Рендер: DEM-тайлы Terrarium (z12–z14) с локального 127.0.0.1-сервера →
+ * hillshade + горизонтали в скрытый offscreen-canvas. Кэш строится ПОД ТЕКУЩИЙ
+ * ЗУМ страницы (переменная zoom): при ＋/−/щипке буфер перестраивается из
+ * тайлов z13/z14 — приближение поднимает РЕАЛЬНОЕ разрешение (z14 ≈ 9.5 м/px),
+ * а не растягивает старый кэш. На кадрах — кроп центральной части буфера.
+ * Регион подбирается АВТОМАТИЧЕСКИ по координатам участка (nearestRegion):
+ * выбор из списка не нужен; список/удаление — только для управления памятью.
+ * ═══════════════════════════════════════════════════════════════════════ */
+(function () {
+  if (!window.Android || !window.LN) return; // только Android WebView
+
+  /* Весь модуль обёрнут в try/catch: любая ошибка DOM/Canvas показывается
+     в статус-строке вместо «молча ничего не происходит». */
+  try {
+
+  var PORT = 0;            // 0 = выключено
+  var cacheCanvas = null;  // offscreen-буфер DEM под текущий зум
+  var cacheZoom = 0;       // зум, для которого построен кэш
+  var cacheKey = null;
+  var building = false;
+  var regionList = [];
+  /* «КАРТЫ НА КАРТЕ»: рисуем ли офлайн-рельеф в блоке 05 (см. renderFrame) */
+  var onMap = false;
+
+  function cmd(c, a) { try { Android.cmd(c, a || ''); } catch (e) { /* мост не готов */ } }
+  function $(id) { return document.getElementById(id); }
+  function st(t) { try { LN.status(t); } catch (e) {} }
+  /* Диагностика: видим любую ошибку модуля в статус-строке (logcat на MIUI режет). */
+  function bootError(e) {
+    try { LN.status('LN.maps ОШИБКА: ' + (e && e.message ? e.message : e)); } catch (x) {}
+  }
+
+  /* ── Активация/деактивация ────────────────────────────────────────────── */
+
+  /* Панель #mapsPanel видна ВСЕГДА внутри Android-моста (иначе «курица и яйцо»:
+     кнопка «КАРТЫ: ВКЛ» сама лежит в панели — спрятанная панель невозможна
+     к включению). При PORT == 0 гасим только действия (скачать/удалить/на карту),
+     сам переключатель флага остаётся рабочим. */
+  function paintPanel() {
+    var panel = $('mapsPanel');
+    if (panel) panel.style.display = 'flex';
+    var flag = $('mflag');
+    if (flag) {
+      flag.textContent = 'КАРТЫ: ' + (PORT > 0 ? 'ВКЛ' : 'ВЫКЛ');
+      flag.classList.toggle('on', PORT > 0);
+    }
+    var dl = $('mdownload'), del = $('mdelete'), mp = $('mmap');
+    if (dl) dl.disabled = PORT <= 0;
+    if (del) del.disabled = PORT <= 0;
+    if (mp && PORT <= 0) { mp.classList.remove('on'); onMap = false; }
+    var sel = $('mregion');
+    if (sel) sel.disabled = PORT <= 0;
+  }
+
+  function activate(port) {
+    PORT = port | 0;
+    paintPanel();
+    if (PORT > 0) {
+      cmd('regionList');
+      st('ОФЛАЙН-КАРТЫ: ВКЛ — «КАРТЫ НА КАРТЕ» включает рельеф в блоке 05');
+    } else {
+      cacheCanvas = null; cacheKey = null;
+      st('ОФЛАЙН-КАРТЫ: ВЫКЛ');
+    }
+  }
+
+  /* Публичный API модуля (вызывается из Kotlin через evaluateJavascript). */
+  LN.maps = {
+    setPort: function (p) { activate(p); },
+    onToggle: function (s) {
+      var on = !!(s && s.enabled);
+      activate(on ? (s.port | 0) : 0);
+      if (on) cmd('regionList');
+    },
+    onRegionList: function (list) {
+      regionList = Array.isArray(list) ? list : [];
+      var sel = $('mregion');
+      if (!sel) return;
+      sel.innerHTML = '';
+      var o = document.createElement('option');
+      o.value = '';
+      o.textContent = regionList.length ? 'регион…' : 'регионов нет';
+      sel.appendChild(o);
+      regionList.forEach(function (r) {
+        var op = document.createElement('option');
+        op.value = r.key;
+        op.textContent = r.key + (r.ready ? ' ✓' : '');
+        sel.appendChild(op);
+      });
+    },
+    port: function () { return PORT; },
+  };
+
+  /* Прогресс докачки региона (WorkManager → MainActivity → LN.onDownloadProgress). */
+  LN.onDownloadProgress = function (p) {
+    var el = $('mprog');
+    if (el) el.textContent = p >= 100 ? 'РЕГИОН ГОТОВ ✓' : 'прогресс: ' + (p | 0) + '%';
+    if (p >= 100) {
+      cmd('regionList');
+      cacheCanvas = null; cacheKey = null; // регион свежий — перерисовать
+    }
+  };
+
+  /* ── Панель управления (только секция 05) ─────────────────────────────── */
+
+  var flagBtn = $('mflag');
+  if (flagBtn) flagBtn.onclick = function () { cmd('mapsToggle'); };
+
+  /* «Карты на карте» — СТАТИЧНАЯ кнопка #mmap в разметке секции 05 (панель
+     #mapsPanel). Здесь только обработчик: DOM-кнопку не создаём и никуда не
+     переносим — ряд управления камерой ([data-k]) остаётся нетронутым. */
+  var mapBtn = $('mmap');
+  if (mapBtn) mapBtn.onclick = function () {
+    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    onMap = !onMap;
+    mapBtn.classList.toggle('on', onMap);
+    st(onMap ? 'ОФЛАЙН-РЕЛЬЕФ: ВКЛ — ＋/− приближает (перестроит из z13/z14)' : 'ОФЛАЙН-РЕЛЬЕФ: ВЫКЛ');
+  };
+
+  var dlBtn = $('mdownload');
+  if (dlBtn) dlBtn.onclick = function () {
+    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    var m = (($('mlatlon') || {}).value || '').match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);
+    var lat = m ? m[1] : '47.4877', lon = m ? m[2] : '40.0806';
+    cmd('downloadRegion', lat + ',' + lon + ',9');
+    st('СКАЧИВАНИЕ РАЙОНА ' + lat + ', ' + lon + ' (9×9 км)…');
+    var el = $('mprog');
+    if (el) el.textContent = 'прогресс: 0%';
+  };
+
+  var delBtn = $('mdelete');
+  if (delBtn) delBtn.onclick = function () {
+    var sel = $('mregion');
+    if (!sel || !sel.value) return;
+    cmd('regionDelete', sel.value);
+    st('РЕГИОН УДАЛЯЕТСЯ: ' + sel.value);
+  };
+
+  /* ── Кэширующий рендер DEM в offscreen-canvas (z12–z14) ───────────────── */
+
+  var SIZE_KM = 9;
+
+  /* Зум Terrarium под масштаб страницы zoom (0.6–4): далеко — z12 (≈38 м/px),
+     ближе — z13 (≈19 м/px), максимум — z14 (≈9.5 м/px). Кэш перестраивается
+     при смене зума: приближение даёт РЕАЛЬНОЕ разрешение. z13/z14 могут быть
+     не скачаны (предохранитель 250 тайлов покрывает z0–12) — пропуски
+     заполняются интерполяцией, картинка не рвётся. */
+  function zoomFor(pageZoom) {
+    if (pageZoom >= 2.4) return 14;
+    if (pageZoom >= 1.3) return 13;
+    return 12;
+  }
+
+  function terrariumH(d, p) {
+    // h = R*256 + G + B/256 - 32768; sentinel <= -32000 → NaN
+    var h = d[p] * 256 + d[p + 1] + d[p + 2] / 256 - 32768;
+    return h <= -32000 ? NaN : h;
+  }
+
+  /* Целочисленная проекция Web Mercator (номер тайла x,y при зуме z). */
+  function tileXY(lat, lon, z) {
+    var n = Math.pow(2, z);
+    var r = lat * Math.PI / 180;
+    return [
+      Math.floor((lon + 180) / 360 * n),
+      Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n),
+    ];
+  }
+
+  /* АВТОПОДБОР региона: скачанный и готовый ближайший к центру участка.
+     Ручной выбор из списка не нужен — список только для удаления. */
+  function nearestRegion(lat0, lon0) {
+    var best = null, bd = 1e9;
+    regionList.forEach(function (r) {
+      if (!r.ready) return;
+      var d = Math.hypot(r.lat0 - lat0, r.lon0 - lon0); // градусы, ~111 км/°
+      if (d < bd && d < 0.25) { bd = d; best = r; }    // в пределах ~25 км
+    });
+    return best;
+  }
+
+  function buildRegionCache(region, zoom) {
+    if (building) return;
+    building = true;
+    var lat = region.lat0, lon = region.lon0, key = region.key;
+    var t0 = tileXY(lat, lon, zoom);
+    var mPerPx = 156543.03392 * Math.cos(lat * Math.PI / 180) / Math.pow(2, zoom);
+    var halfPx = (SIZE_KM * 1000 / 2) / mPerPx;
+    var span = Math.max(1, Math.ceil(halfPx / 256));
+    var W = (span * 2 + 1) * 256, H = W;
+    var cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    var c = cv.getContext('2d');
+    var jobs = [];
+    for (var dx = -span; dx <= span; dx++) {
+      for (var dy = -span; dy <= span; dy++) {
+        (function (tx, ty) {
+          jobs.push(new Promise(function (ok) {
+            var im = new Image();
+            im.crossOrigin = 'anonymous';
+            im.onload = function () {
+              try { c.drawImage(im, (tx - t0[0] + span) * 256, (ty - t0[1] + span) * 256); } catch (e) {}
+              ok();
+            };
+            im.onerror = ok; // 404 (не скачан этот зум / нет покрытия) — пропускаем
+            im.src = 'http://127.0.0.1:' + PORT + '/dem/' + key + '/' + zoom + '/' + tx + '/' + ty + '.png';
+          }));
+        })(t0[0] + dx, t0[1] + dy);
+      }
+    }
+    Promise.all(jobs).then(function () {
+      building = false;
+      var D;
+      try { D = c.getImageData(0, 0, W, H).data; } catch (e) { cacheCanvas = null; return; }
+      // 1) Матрица высот; непрозрачный альфа-канал = тайл реально загружен
+      var Z = new Float32Array(W * H);
+      var zmin = 1e9, zmax = -1e9, any = false;
+      for (var i = 0; i < W * H; i++) {
+        if (D[i * 4 + 3] === 0) continue; // тайл не загружен — останется NaN
+        var h = terrariumH(D, i * 4);
+        Z[i] = h;
+        if (h === h) { any = true; if (h < zmin) zmin = h; if (h > zmax) zmax = h; }
+      }
+      if (!any || zmax <= zmin) {
+        cacheCanvas = null; cacheKey = null;
+        st('DEM ПУСТ: ' + key + ' z' + zoom + ' — нет покрытия');
+        return;
+      }
+      // 2) Заполнение пропусков (не скачанные z13/z14): diffusion 2 прохода
+      for (var pass = 0; pass < 2; pass++) {
+        for (var j = 1; j < H - 1; j++) for (var ii = 1; ii < W - 1; ii++) {
+          var k = j * W + ii;
+          if (Z[k] === Z[k]) continue;
+          var s = 0, n = 0;
+          if (Z[k - 1] === Z[k - 1]) { s += Z[k - 1]; n++; }
+          if (Z[k + 1] === Z[k + 1]) { s += Z[k + 1]; n++; }
+          if (Z[k - W] === Z[k - W]) { s += Z[k - W]; n++; }
+          if (Z[k + W] === Z[k + W]) { s += Z[k + W]; n++; }
+          if (n) Z[k] = s / n;
+        }
+      }
+      // 3) Hillshade + горизонтали в один буферный canvas
+      var out = document.createElement('canvas');
+      out.width = W; out.height = H;
+      var o = out.getContext('2d');
+      var img = o.createImageData(W, H), OD = img.data;
+      var ivl = 10; // горизонтали каждые 10 м
+      for (var jj = 0; jj < H; jj++) {
+        for (var iii = 0; iii < W; iii++) {
+          var kk = jj * W + iii;
+          var hz = Z[kk];
+          if (hz !== hz) { OD[kk * 4 + 3] = 0; continue; }
+          var hr = Z[iii < W - 1 ? kk + 1 : kk];
+          var hd = Z[jj < H - 1 ? kk + W : kk];
+          var sh = Math.max(0.55, Math.min(1.45, 1 + ((hr - hz) - (hd - hz)) * 0.012));
+          var t = (hz - zmin) / (zmax - zmin);
+          OD[kk * 4] = Math.min(255, (22 + t * 150) * sh);
+          OD[kk * 4 + 1] = Math.min(255, (58 + t * 118) * sh);
+          OD[kk * 4 + 2] = Math.min(255, (26 + t * 78) * sh);
+          OD[kk * 4 + 3] = 255;
+          if ((Math.floor(hz / ivl) !== Math.floor(hr / ivl)) ||
+              (Math.floor(hz / ivl) !== Math.floor(hd / ivl))) {
+            OD[kk * 4] = 217; OD[kk * 4 + 1] = 161; OD[kk * 4 + 2] = 59;
+          }
+        }
+      }
+      o.putImageData(img, 0, 0);
+      cacheCanvas = out;
+      cacheZoom = zoom;
+      cacheKey = key;
+      st('РЕЛЬЕФ ГОТОВ: ' + key + ' · z' + zoom + ' · ' +
+         (Math.round(mPerPx * 10) / 10) + ' м/px · горизонтали 10 м');
+    }).catch(function () {
+      building = false;
+      cacheCanvas = null;
+      cacheKey = null;
+    });
+  }
+
+  /* Кадровый хук страницы (вызывается из frame() в lora-navigator.html):
+     рисует офлайн-рельеф при включённом «КАРТЫ НА КАРТЕ». Возвращает true,
+     если нарисовали сами — страница пропускает drawMap(). drawMap не правится.
+     pageZoom — текущий масштаб страницы; по нему выбирается зум DEM. */
+  LN.maps.renderFrame = function (lat0, lon0, pageZoom) {
+    if (PORT <= 0 || !onMap) return false;
+    var mv = $('mv');
+    if (!mv) return false;
+    var zoom = zoomFor(pageZoom || 1);
+    var region = nearestRegion(lat0, lon0);
+    if (!region) {
+      var info = $('info');
+      if (info && info.textContent.indexOf('ОФЛАЙН-РЕЛЬЕФ') < 0) {
+        info.textContent = 'ОФЛАЙН-РЕЛЬЕФ: рядом нет скачанного региона — ' +
+          'введите координаты в панель выше и нажмите «⬇ Скачать район»';
+      }
+      return false;
+    }
+    var key = region.key;
+    /* Сменился регион или зум — перестроить кэш под новое разрешение */
+    if (cacheKey !== key || cacheZoom !== zoom) {
+      cacheCanvas = null; cacheKey = key; cacheZoom = 0;
+      if (!building) buildRegionCache(region, zoom);
+      return false;
+    }
+    if (!cacheCanvas) {
+      if (!building) buildRegionCache(region, zoom);
+      return false;
+    }
+    var dpr = window.devicePixelRatio || 1;
+    var r = mv.getBoundingClientRect();
+    var w = Math.round(r.width * dpr), h = Math.round(r.height * dpr);
+    if (w <= 0 || h <= 0) return false;
+    if (mv.width !== w || mv.height !== h) { mv.width = w; mv.height = h; }
+    var mx = mv.getContext('2d');
+    mx.setTransform(1, 0, 0, 1, 0, 0);
+    mx.fillStyle = '#0b0d0a';
+    mx.fillRect(0, 0, w, h);
+    /* Масштаб = 1 px буфера : 1 CSS-px × dpr; при pageZoom увеличиваем
+       масштаб и КРОПМАЕМ центральную часть (не растягиваем весь буфер):
+       детали рельефа реально становятся крупнее. */
+    var base = Math.min(w, h) / (cacheCanvas.width * 0.62); // весь регион в кадр
+    var scale = base * Math.max(1, pageZoom);
+    var viewW = w / scale, viewH = h / scale;
+    var sx = (cacheCanvas.width - viewW) / 2, sy = (cacheCanvas.height - viewH) / 2;
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    if (viewW > cacheCanvas.width) viewW = cacheCanvas.width;
+    if (viewH > cacheCanvas.height) viewH = cacheCanvas.height;
+    mx.imageSmoothingEnabled = true;
+    mx.imageSmoothingQuality = 'high';
+    mx.drawImage(cacheCanvas, sx, sy, viewW, viewH, 0, 0, w, h);
+    mx.textAlign = 'left';
+    mx.font = 'bold ' + (11 * dpr) + 'px monospace';
+    mx.lineWidth = 3 * dpr;
+    mx.strokeStyle = '#0b0d0a';
+    mx.fillStyle = '#9a9a72';
+    var hud = 'OFFLINE DEM z' + cacheZoom + ' · ' + key + ' · горизонтали 10 м';
+    mx.strokeText(hud, 14 * dpr, 22 * dpr);
+    mx.fillText(hud, 14 * dpr, 22 * dpr);
+    return true;
+  };
+
+  /* ── Инициализация без гонок: спрашиваем порт у Kotlin сами ───────────── */
+  /* Панель показываем СРАЗУ (до ответа mapsPort): кнопка «КАРТЫ: ВЫКЛ» —
+     точка входа, без неё флаг включить невозможно (display:none в HTML —
+     только для браузерного режима, где Android-моста нет). */
+  var panel0 = $('mapsPanel');
+  if (panel0) panel0.style.display = 'flex';
+  paintPanel();
+  cmd('mapsPort');
+
+  } catch (bootErr) { bootError(bootErr); }
+})();

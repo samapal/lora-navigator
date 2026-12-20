@@ -29,10 +29,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.loranav.core.NavState
+import com.example.loranav.maps.MapDownloader
+import com.example.loranav.maps.MapsFeature
+import com.example.loranav.maps.TileFileServer
+import com.example.loranav.maps.TileStore
 import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 
 import com.example.loranav.service.NavigatorService
+import androidx.work.WorkManager
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -61,6 +66,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      */
     private var fusionSensorIsGame = false
     private var lastSentHeadingMs = 0L
+
+    /* ── Офлайн-карты (Block 05): изолированный модуль maps ──
+       Логика блоков 01–04 не зависит от этих полей. */
+    private var tileServer: TileFileServer? = null
+    private var mapsWorkObserved = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -109,6 +119,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions { startNavigationService() }
+
+        /* Офлайн-карты: при включённом флаге сервер тайлов поднимается
+           СИНХРОННО до загрузки WebView (порт уходит в JS через mapsPort).
+           При выключенном — сервер не создаётся, порт = 0. */
+        startTileServerIfEnabled()
 
         web = WebView(this)
         web.settings.javaScriptEnabled = true
@@ -178,6 +193,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        /* Офлайн-карты: гасим сервер и отменяем задачи докачки. */
+        runCatching { tileServer?.stop() }
+        tileServer = null
+        runCatching { MapDownloader.cancelAll(this) }
         if (bound) {
             runCatching { unbindService(connection) }
             bound = false
@@ -599,8 +618,108 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     // T1.6: экспорт JSONL-лога сессии (FileProvider + ACTION_SEND).
                     "shareLog" -> shareSessionLog()
+                    /* ── Офлайн-карты (Block 05): изолированные команды моста ──
+                       Блоки 01–04 этих веток не касаются. */
+                    "mapsPort" -> postToWeb("LN.maps.setPort(${tileServer?.localPort ?: 0})")
+                    "mapsToggle" -> toggleMapsFeature()
+                    "downloadRegion" -> downloadRegion(arg)
+                    "regionList" -> postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    "regionDelete" -> {
+                        TileStore(this@MainActivity).deleteRegion(arg)
+                        postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    }
                     else -> toast("Неизвестная команда: $command")
                 }
+            }
+        }
+    }
+
+    // ── Офлайн-карты (Block 05): изолированные хелперы ──────────────────────────────
+
+    /** Старт TileFileServer при включённом флаге (до загрузки WebView). */
+    private fun startTileServerIfEnabled() {
+        MapDownloader.init(this)
+        if (!MapsFeature.isEnabled(this)) return
+        runCatching {
+            val server = TileFileServer(TileStore(this))
+            server.start()
+            tileServer = server
+            Log.i(TAG, "maps: сервер тайлов на порту ${server.localPort}")
+        }.onFailure {
+            Log.w(TAG, "maps: сервер не запущен: ${it.message}")
+        }
+        observeMapsWork()
+    }
+
+    /**
+     * Переключение флага: ВКЛ — старт сервера + подписка на прогресс;
+     * ВЫКЛ — стоп сервера + отмена всех задач WorkManager + port=0 в JS.
+     */
+    private fun toggleMapsFeature() {
+        val on = MapsFeature.toggle(this)
+        if (on) {
+            startTileServerIfEnabled()
+            observeMapsWork()
+        } else {
+            runCatching { tileServer?.stop() }
+            tileServer = null
+            runCatching { MapDownloader.cancelAll(this) }
+        }
+        val port = tileServer?.localPort ?: 0
+        val json = JSONObject().apply {
+            put("enabled", on)
+            put("port", port)
+        }
+        postToWeb("LN.maps.onToggle($json)")
+    }
+
+    /** Скачивание региона: arg = "lat,lon,sizeKm" (дефолт — Новочеркасск 9×9 км). */
+    private fun downloadRegion(arg: String) {
+        if (!MapsFeature.isEnabled(this)) {
+            toast("Офлайн-карты выключены")
+            return
+        }
+        val parts = arg.split(",")
+        val lat = parts.getOrNull(0)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_LAT
+        val lon = parts.getOrNull(1)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_LON
+        val size = parts.getOrNull(2)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_SIZE_KM
+        val key = TileStore.Region.makeKey(lat, lon, size)
+        MapDownloader.enqueue(this, key, lat, lon, size)
+        observeMapsWork()
+        toast("Скачивание региона $key запущено")
+    }
+
+    /** Список скачанных регионов для JS (команда regionList). */
+    private fun regionsJson(): String {
+        val arr = JSONArray()
+        TileStore(this).listRegions().forEach { r ->
+            arr.put(JSONObject().apply {
+                put("key", r.key)
+                put("lat0", r.lat0)
+                put("lon0", r.lon0)
+                put("sizeKm", r.sizeKm)
+                put("ready", r.ready)
+            })
+        }
+        return arr.toString()
+    }
+
+    /** Прогресс докачки: WorkInfo → LN.onDownloadProgress(p) (0..100). */
+    private fun observeMapsWork() {
+        if (mapsWorkObserved) return
+        mapsWorkObserved = true
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WorkManager.getInstance(this@MainActivity)
+                    .getWorkInfosForUniqueWorkFlow(MapDownloader.workName(TileStore.Region.makeKey(
+                        MapDownloader.DEFAULT_LAT, MapDownloader.DEFAULT_LON, MapDownloader.DEFAULT_SIZE_KM
+                    )))
+                    .collectLatest { infos ->
+                        infos.forEach { info ->
+                            val pct = info.progress.getInt("pct", 0)
+                            postToWeb("LN.onDownloadProgress($pct)")
+                        }
+                    }
             }
         }
     }
