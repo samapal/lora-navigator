@@ -295,6 +295,25 @@
     };
     row.parentNode.insertBefore(oneTapBtn, row.nextSibling);
 
+    /* T3.3.3: выключение сонификации кнопкой. По умолчанию ВКЛЮЧЕНА
+       (ТЗ: приоритет повышен, экран на груди не виден — тон/вибро основной
+       канал). Кнопка-переключатель «ЗВУК ВКЛ/ВЫКЛ», по образцу
+       «Я В 10 М ОТ МАЯКА»: нативный код + cmd(...) в сервис. */
+    var sonifierBtn = document.createElement('button');
+    sonifierBtn.id = 'sonifierBtn';
+    sonifierBtn.textContent = 'ЗВУК ВКЛ';
+    sonifierBtn.classList.add('on');
+    sonifierBtn.onclick = function () {
+      cmd('sonifierToggle');
+      /* Сервис вернёт актуальное состояние в toast; визуальный
+         переключатель инвертируем локально — состояние toggle. */
+      var on = !sonifierBtn.classList.contains('on');
+      if (on) { sonifierBtn.classList.add('on'); sonifierBtn.textContent = 'ЗВУК ВКЛ'; }
+      else { sonifierBtn.classList.remove('on'); sonifierBtn.textContent = 'ЗВУК ВЫКЛ'; }
+      LN.status(on ? 'СОНИФИКАЦИЯ ВКЛ — тон/вибро по сигналу' : 'СОНИФИКАЦИЯ ВЫКЛ');
+    };
+    row.parentNode.insertBefore(sonifierBtn, oneTapBtn.nextSibling);
+
     /* T1.6: «Поделиться логом» — экспорт JSONL-лога сессии
        (нативный FileProvider + ACTION_SEND через Bridge.cmd). */
     var shareLogBtn = $('sharelog');

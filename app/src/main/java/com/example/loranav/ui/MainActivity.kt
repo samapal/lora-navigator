@@ -580,6 +580,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             toast(msg)
                         }
                     }
+                    /* T3.3.3: сонификация — выключение/включение кнопкой.
+                       arg пустой — toggle; "1"/"0" — явная установка.
+                       По умолчанию включена (ТЗ: приоритет повышен). */
+                    "sonifierToggle" -> {
+                        val svc = service
+                        if (svc != null) {
+                            val on = when (arg) {
+                                "1", "true" -> { svc.setSonifier(true); true }
+                                "0", "false" -> { svc.setSonifier(false); false }
+                                else -> svc.toggleSonifier()
+                            }
+                            toast(if (on) "Сонификация: ВКЛ" else "Сонификация: ВЫКЛ")
+                        }
+                    }
                     // T1.6: экспорт JSONL-лога сессии (FileProvider + ACTION_SEND).
                     "shareLog" -> shareSessionLog()
                     else -> toast("Неизвестная команда: $command")

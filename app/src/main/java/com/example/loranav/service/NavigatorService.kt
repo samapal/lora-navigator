@@ -11,9 +11,14 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.ServiceCompat
@@ -29,6 +34,7 @@ import com.example.loranav.mesh.RadioTransports
 import com.example.loranav.core.AzimuthEstimator
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
+import com.example.loranav.core.Sonifier
 import java.io.File
 import java.io.FileWriter
 import java.text.SimpleDateFormat
@@ -128,6 +134,73 @@ class NavigatorService : Service() {
     /** Пользователь отключился вручную — автоподключение не навязываем. */
     private var autoConnectStopped = false
 
+    /* ── T3.3.3: сонификация + wake-lock ─────────────────────────────────────
+       ТЗ: «экран на груди не виден на ходу» — тон/вибро основной канал.
+       По умолчанию ВКЛЮЧЕНО (приоритет повышен), выключается кнопкой
+       «ЗВУК ВКЛ» через Bridge.cmd("sonifierToggle"). */
+    private var sonifierEnabled = true
+
+    /**
+     * Wake-lock сессии: PARTIAL_WAKE_LOCK, экран НЕ держим.
+     * Почему не FLAG_KEEP_SCREEN_ON: на груди экран всё равно не виден,
+     * а разряжать его всю сессию — вред; PARTIAL_WAKE_LOCK держит CPU
+     * (radio-поток + тикер + звук) при выключенном экране — на агрессивных
+     * прошивках foreground-сервис сам по себе этого не гарантирует.
+     * Разрешение WAKE_LOCK уже объявлено в AndroidManifest.xml.
+     */
+    private var sessionWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * ToneGenerator: STREAM_NOTIFICATION (медиа-поток на бегу обычно заглушен
+     * медиа-ручкой/DND, а уведомительный слышно), громкость на полную —
+     * улица/ветер. Тип тона задаётся при playTone (см. ниже).
+     */
+    private val toneGen: ToneGenerator? = runCatching {
+        ToneGenerator(AudioManager.STREAM_NOTIFICATION, TONE_VOLUME_PERCENT)
+    }.getOrNull()
+
+    /** Вибро: API 31+ — VibratorManager, иначе контекст как Vibrator. */
+    @Suppress("DEPRECATION")
+    private val vibrator: Vibrator? = runCatching { getSystemService(Vibrator::class.java) }.getOrNull()
+
+    /** Идентификатор последнего проигранного состояния — смена требует перезапуска паттерна. */
+    private var lastPlayedState: String? = null
+
+    /** Момент последнего «подхода» паттерна, мс (тик 1 Гц — интервалы кратны 1 с). */
+    private var lastPlayMs = 0L
+
+    /**
+     * Позиция паттерна внутри серии repeats (0..): каждый repeat играем одним
+     * тиковым отрезком (~1 с: durationMs гудка + пауза) — интервалы в
+     * core/Sonifier подобраны кратными 1 с, точность тикера достаточна.
+     */
+    private var patternStep = 0
+
+    /** Включена ли сонификация (для UI-кнопки). */
+    val sonifierOn: Boolean get() = sonifierEnabled
+
+    /**
+     * T3.3.3 «выключение кнопкой»: переключатель сонификации
+     * (кнопка «ЗВУК ВКЛ/ВЫКЛ» в bridge.js → Bridge.cmd("sonifierToggle")).
+     * @return актуальное состояние после переключения.
+     */
+    fun toggleSonifier(): Boolean {
+        sonifierEnabled = !sonifierEnabled
+        if (!sonifierEnabled) {
+            // Выключили посреди серии — сброс и приглушить текущий гудок.
+            lastPlayedState = null
+            patternStep = 0
+            runCatching { toneGen?.stopTone() }
+            vibrator?.cancel()
+        }
+        return sonifierEnabled
+    }
+
+    /** Явная установка состояния сонификации (cmd-аргументы "1"/"0"). */
+    fun setSonifier(on: Boolean) {
+        if (on != sonifierEnabled) toggleSonifier()
+    }
+
     /** Колбэки для UI: список BLE-станций в эфире и найденные USB-порты. */
     var onBleResults: ((List<BleCandidate>) -> Unit)? = null
     var onUsbPorts: ((List<String>) -> Unit)? = null
@@ -147,6 +220,15 @@ class NavigatorService : Service() {
         startTicker()
         startGps()
         autoConnectBonded()
+        /* T3.3.3: wake-lock на сессию: PARTIAL_WAKE_LOCK (экран НЕ держим —
+           телефон на груди, экран не виден; держим только CPU, чтобы
+           сонификация и radio-поток продолжали работать при выключенном
+           экране). Release — в onDestroy(). */
+        runCatching {
+            sessionWakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lora-navigator::session")
+                .apply { acquire() }
+        }.onFailure { Log.w(TAG, "T3.3.3: wake-lock не взят: ${it.message}") }
         // Сервис стартует в foreground из MainActivity ПОСЛЕ runtime-разрешений
         // (иначе на Android 14+ SecurityException при типе connectedDevice).
     }
@@ -226,6 +308,14 @@ class NavigatorService : Service() {
         axisHold.reset()
         rotationAccuracy = null
         lastRotationFrameMs = 0L
+        /* T3.3.3: освободить ресурсы сонификации и wake-lock вместе с сервисом:
+           unacquired release бросает исключение — поэтому isHeld. */
+        runCatching {
+            sessionWakeLock?.takeIf { it.isHeld }?.release()
+            sessionWakeLock = null
+        }
+        runCatching { toneGen?.release() }
+        runCatching { vibrator?.cancel() }
         // BLE должен закрыться даже при отмене scope: disconnect в NonCancellable
         // (иначе scope.cancel() убивал корутину до client.disconnect()).
         runCatching {
@@ -640,6 +730,10 @@ class NavigatorService : Service() {
                    disconnect) автоматический: фаза скана перестаёт быть
                    RUNNING → следующий тик перезапускает петлю с 12 с. */
                 applyPingCadence(sel)
+                /* T3.3.3: сонификация — дёргаем из ТЕМ ЖЕ тика 1 Гц (второй
+                   таймер не заводим): выбор паттерна и частоты — чистый
+                   core/Sonifier, здесь только исполнение. */
+                updateSonifier()
                 pushUiState()
                 delay(1000)
             }
@@ -662,6 +756,66 @@ class NavigatorService : Service() {
         currentPingPeriodMs = desired
         Log.d(TAG, "ping cadence: ${desired / 1000} с (scanRunning=${engine.scanRunningNow})")
         link.startPingLoop(sel)
+    }
+
+    /* ── T3.3.3: исполнение сонификации (тонкая прослойка над core/Sonifier) ──
+       Вся логика «какой паттерн/частота» — в чистом Sonifier; здесь только
+       озвучка. Вызывается из тикера 1 Гц (startTicker), отдельного таймера нет. */
+    private fun updateSonifier() {
+        if (!sonifierEnabled) return
+        val nav = engine.state()
+        /* Вход: сглаженный S (NavState.rssiDb = smoothedRssi). Для сонификации
+           сглаженное УМЕСТНО — тон обязан быть плавным, тремор пакетного
+           уровня звучал бы как треск. Запрет ТЗ на smoothedRssi касается
+           градиента/Δ-теста/кросс-валидации — сонификация туда не входит. */
+        val sDb = nav.rssiDb
+        // «Добраны ли бины»: покрывает ли окно скана ≥ bootstrapMinBins (5/8).
+        val binsFilled = nav.scanFilledBins
+        val binsTotal = if (nav.scanBinsTotal > 0) nav.scanBinsTotal else 8
+        val key = Sonifier.stateKey(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal)
+        val now = System.currentTimeMillis()
+        if (key != lastPlayedState) {
+            // Состояние сменилось — паттерн начинается с нуля.
+            lastPlayedState = key
+            patternStep = 0
+            lastPlayMs = 0L
+            return
+        }
+        val pattern = Sonifier.patternFor(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal)
+        if (pattern.repeats <= 0) {
+            // Треккинг (repeats=0): непрерывный тон с частотой ∝ S.
+            val hz = sDb?.let { Sonifier.frequencyHz(it) } ?: return
+            runCatching { toneGen?.startTone(hz, pattern.durationMs.toInt()) }
+            lastPlayMs = now
+            return
+        }
+        // Паттерны с серией: шаг ≈ 1 тик (тик 1 Гц, интервалы кратны 1 с).
+        val slotMs = if (pattern.intervalMs >= 1000L) pattern.intervalMs else 1000L
+        if (now - lastPlayMs < slotMs) return
+        if (patternStep >= pattern.repeats) {
+            // Серия отыграна — ждём интервал и повторяем цикл.
+            lastPlayMs = now
+            patternStep = 0
+            return
+        }
+        val hz = sDb?.let { Sonifier.frequencyHz(it) } ?: 440
+        runCatching {
+            toneGen?.startTone(hz, pattern.durationMs.toInt())
+            if (pattern.vibrate) {
+                vibrator?.let { v ->
+                    if (v.hasVibrator()) {
+                        v.vibrate(
+                            VibrationEffect.createOneShot(
+                                pattern.durationMs,
+                                VibrationEffect.DEFAULT_AMPLITUDE,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        patternStep++
+        lastPlayMs = now
     }
 
     private fun pushUiState(
@@ -854,5 +1008,8 @@ class NavigatorService : Service() {
 
         /** G7: позиция маяка молчит дольше — перезапуск пинг-петли. */
         private const val POSITION_WATCHDOG_MS = 45_000L
+
+        /** T3.3.3: громкость тонов 0..100 — улица/ветер, нужна максимальная слышимость. */
+        private const val TONE_VOLUME_PERCENT = 100
     }
 }
