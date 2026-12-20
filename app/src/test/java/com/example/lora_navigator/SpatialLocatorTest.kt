@@ -89,10 +89,10 @@ class SpatialLocatorTest {
         assertTrue("ошибка при шуме 2 дБ: ${err} м", err <= 100.0)
     }
 
-    /** Кольцо журнала вытесняет старые записи. */
+    /** Кольцо журнала вытесняет старые записи (T3.1: без децимации — прежнее поведение). */
     @Test
     fun ringEvictsOldEntries() {
-        val log = SpatialLog(maxPoints = 10)
+        val log = SpatialLog(maxPoints = 10, decimate = false)
         repeat(25) { log.add(SpatialLog.Entry(it.toLong(), 45.0, 35.0, 0.0, -100.0)) }
         assertEquals(10, log.size)
         assertEquals(15L, log.snapshot().first().tMs)

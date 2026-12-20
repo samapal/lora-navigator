@@ -628,10 +628,22 @@ class NavigatorEngine {
 
         /* T8: журнал пространственных замеров — «когда, где, курс, S».
            Только при GNSS-фиксе телефона (own): без координат точка
-           бесполезна для МНК. Пересчёт оценки — в tick (рейт-лимит). */
+           бесполезна для МНК. Пересчёт оценки — в tick (рейт-лимит).
+           T3.1: качество замера (точность GNSS, |ω| курса, SNR) — SpatialLog
+           децимирует по ключу (клетка × сектор курса) и оставляет в нём
+           ЛУЧШИЕ записи, а SpatialLocator строит из них веса 1/σ². */
         own?.let { o3 ->
             spatialLog.add(
-                SpatialLog.Entry(nowMs, o3.lat, o3.lon, headingDeg, sTrue),
+                SpatialLog.Entry(
+                    tMs = nowMs,
+                    lat = o3.lat,
+                    lon = o3.lon,
+                    headingDeg = headingDeg,
+                    sDb = sTrue,
+                    accuracyM = o3.accuracyM,
+                    omegaDegPerSec = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                    snrDb = s.snr,
+                ),
             )
         }
 
