@@ -481,6 +481,20 @@
       }
     })();
 
+    /* T3.3.4: бейдж КРЕПЛЕНИЯ — скачок уровня > 6 дБ без смены позиции (<2 м)
+       и курса (<10°) при едином хвате физически невозможен: пеленгатор
+       расшатался (крючок, антенна легла на тело). Подтверждено 2 замерами. */
+    (function updateMountBadge() {
+      var b = document.getElementById("mountbadge");
+      if (!b) return;
+      if (s.mountSuspect) {
+        b.textContent = 'ПРОВЕРЬТЕ КРЕПЛЕНИЕ ПЕЛЕНГАТОРА';
+        b.style.display = 'block';
+      } else {
+        b.style.display = 'none';
+      }
+    })();
+
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);

@@ -409,6 +409,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
            #divbadge в bridge.js (на ходу advice не читают). */
         put("bearingSpreadDeg", nav.bearingSpreadDeg)
         put("bearingDivergent", nav.bearingDivergent)
+        /* T3.3.4: расшатанное крепление пеленгатора — тот же класс «действия
+           пользователя», бейдж #mountbadge в bridge.js. */
+        put("mountSuspect", nav.mountSuspect)
         /* P6: прозрачность ведомого скана — ETA, MOVE (стрелка ползёт),
            ALIGN (несовмещение курса с центром бина). */
         put("scanEtaMs", nav.scanEtaMs)

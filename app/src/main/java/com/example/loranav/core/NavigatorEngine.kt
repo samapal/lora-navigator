@@ -456,6 +456,135 @@ class NavigatorEngine {
             "пакетов=${res.usedPackets}) — сохранено"
     }
 
+    // ── T3.3.4: watchdog крепления пеленгатора ────────────────────────
+
+    /**
+     * T3.3.4: «скачок уровня БЕЗ движения» — признак того, что пеленгатор
+     * перестал стоять там, где стоял (крючок расстегнулся, антенна легла на
+     * тело, рука закрыла штырь). При едином хвате (пеленгатор прижат к груди,
+     * положение крепления не меняется весь сеанс) такое изменение уровня
+     * физически невозможно объяснить ни расстоянием, ни курсом:
+     *  - позиция не сменилась (< [MOUNT_STILL_M] м);
+     *  - курс не сменился (< [MOUNT_STILL_HEADING_DEG]°);
+     *  - а медиана уровня скакнула > [MOUNT_JUMP_DB].
+     * Остальные объяснения (мультипат, смена поляризации) реже и короче по
+     * времени, поэтому требуется подтверждение [MOUNT_JUMP_STREAK] замеров
+     * подряд — одиночный всплеск флага не поднимает.
+     *
+     * Диагностика, не блокировка: движение по-прежнему разрешено, но advice
+     * просит проверить крепление — иначе пользователь будет «искать» цель,
+     * которой рядом нет, по уровню, больше не связанному с расстоянием.
+     */
+    private fun updateMountWatchdog(sDb: Double, nowMs: Long) {
+        // Собственное медианное окно watchdog (НЕ переиспользуем rawWindow шкалы:
+        // оно чистится в blind-режиме и в нём лежит уже отфильтрованный уровень).
+        mountWindow.addLast(sDb)
+        while (mountWindow.size > MOUNT_WINDOW) mountWindow.removeFirst()
+        val median = mountWindow.sorted()[mountWindow.size / 2]
+
+        val prevPos = mountRefPos
+        val prevHeading = mountRefHeading
+        val prevMedian = mountRefMedianMs
+        if (prevPos == null || prevHeading == null || prevMedian == null) {
+            /* Якорь ставим на СПОКОЙНУЮ картину, а не на первый замер сеанса:
+               первый замер мог приходиться ровно на расшатанный пеленгатор, и
+               тогда «скачок» сравнивался бы сам с собой и никогда не копился.
+               Пока окно не заполнено и медиана ещё плавает — ждём; когда два
+               подряд замера дают разницу ≤ MOUNT_JUMP_DB, картина успокоилась
+               и с неё имеет смысл мерить будущие скачки. */
+            val o0 = own
+            val h0 = headingDeg
+            if (o0 != null && h0 != null && mountWindow.size >= MOUNT_WINDOW &&
+                abs(median - prevMedianInWindow()) <= MOUNT_JUMP_DB
+            ) {
+                mountRefPos = o0.lat to o0.lon
+                mountRefHeading = h0
+                mountRefMedianMs = median
+                mountRefMs = nowMs
+            }
+            mountJumpStreak = 0
+            mountNote = null
+            return
+        }
+
+        /* Позиция и курс — якоря сравнения. Без GNSS-фикса или без курса
+           «скачок» неотличим от ходьбы/разворота — гейт молчит. */
+        val o = own ?: return
+        val hd = headingDeg ?: return
+        val movedM = Geo.distance(prevPos.first, prevPos.second, o.lat, o.lon)
+        val turnedDeg = Geo.angularDistance(prevHeading, hd)
+
+        if (movedM < MOUNT_STILL_M && turnedDeg < MOUNT_STILL_HEADING_DEG &&
+            abs(median - prevMedian) > MOUNT_JUMP_DB
+        ) {
+            /* СКАЧОК на месте. Якорь позиции/курса НЕ обновляем: сравнение
+               обязано оставаться к тому же «спокойному» состоянию, иначе
+               второй подряд скачок никогда не накопит streak (каждый замер
+               сравнивался бы с уже «скакнувшим» уровнем и выглядел бы нормой).
+               Обновление якоря происходит ТОЛЬКО в ветке нормального
+               поведения — то есть после того, как картина стабилизировалась. */
+            mountJumpStreak++
+            if (mountJumpStreak >= MOUNT_JUMP_STREAK) {
+                mountSuspect = true
+                mountNote =
+                    "УРОВЕНЬ СКАКНУЛ НА ${"%.0f".format(abs(median - prevMedian))} дБ БЕЗ СМЕЩЕНИЯ " +
+                        "(${"%.1f".format(movedM)} м, курс ${"%.0f".format(turnedDeg)}°) — " +
+                        "ПРОВЕРЬТЕ КРЕПЛЕНИЕ ПЕЛЕНГАТОРА: он должен быть прижат к груди весь сеанс, " +
+                        "антенна вертикально"
+                Log.w(TAG, "mount-watchdog: jump=${"%.1f".format(median - prevMedian)} dB, " +
+                    "shift=${"%.1f".format(movedM)} m, turn=${"%.0f".format(turnedDeg)} deg, streak=$mountJumpStreak")
+            }
+        } else {
+            // Нормальное поведение: якорь переносим на текущее состояние и
+            // гасим подозрение — картина стабилизировалась.
+            mountJumpStreak = 0
+            mountSuspect = false
+            mountNote = null
+            mountRefPos = o.lat to o.lon
+            mountRefHeading = hd
+            mountRefMedianMs = median
+        }
+        mountRefMs = nowMs
+    }
+
+    /**
+     * Медиана окна watchdog БЕЗ нового замера — для гейта «картина успокоилась»
+     * при установке якоря: сравниваем текущее окно с его же составом без
+     * последнего элемента (иначе сравнение было бы «медиана против себя»).
+     */
+    private fun prevMedianInWindow(): Double {
+        if (mountWindow.size < 2) return mountWindow.sorted()[mountWindow.size / 2]
+        val without = mountWindow.toList().dropLast(1)
+        val sorted = without.sorted()
+        return sorted[sorted.size / 2]
+    }
+
+    /** T3.3.4: подозрительное расшатывание крепления (устойчивый скачок уровня). */
+    var mountSuspect: Boolean = false
+        private set
+
+    /** T3.3.4: подсказка «проверьте крепление»; null — подозрений нет. */
+    var mountNote: String? = null
+        private set
+
+    /** T3.3.4: медианное окно watchdog (сырые S). */
+    private val mountWindow = ArrayDeque<Double>()
+
+    /** T3.3.4: якорь позиции сравнения (lat, lon). */
+    private var mountRefPos: Pair<Double, Double>? = null
+
+    /** T3.3.4: якорь курса сравнения, градусы. */
+    private var mountRefHeading: Double? = null
+
+    /** T3.3.4: якорь медианы уровня, дБм. */
+    private var mountRefMedianMs: Double? = null
+
+    /** T3.3.4: момент последнего обновления якоря, мс. */
+    private var mountRefMs: Long = 0L
+
+    /** T3.3.4: замеров подряд со скачком уровня (устойчивость). */
+    private var mountJumpStreak = 0
+
     /**
      * Азимут телефона, градусы (0 = север).
      *
@@ -567,6 +696,15 @@ class NavigatorEngine {
         bearingDivergenceNote = null
         oneTap.reset()
         oneTapCalibrating = false
+        // T3.3.4: якоря watchdog крепления — другой маяк, другой сеанс хвата.
+        mountWindow.clear()
+        mountRefPos = null
+        mountRefHeading = null
+        mountRefMedianMs = null
+        mountRefMs = 0L
+        mountJumpStreak = 0
+        mountSuspect = false
+        mountNote = null
         lastSamplePathM = Double.NaN
         lastSampleMs = 0L
         rssiHistory.clear()
@@ -703,6 +841,11 @@ class NavigatorEngine {
            используются» упирается именно сюда: сглаженное живёт минуты. */
         rawS = sTrue
         rawSAtMs = nowMs
+
+        /* T3.3.4: watchdog крепления — на КАЖДОМ прямом пакете (hops=0):
+           ретрансляция проходит по другому пути, и «скачок» там — смена
+           ретранслятора, а не расшатанный пеленгатор. */
+        if (s.hops == 0) updateMountWatchdog(sTrue, nowMs)
 
         /* T3.3: однотап-калибровка — сырой S (не smoothedRssi: сглаженное
            отстаёт на десятки секунд и на 10 м от маяка ещё и в зоне
@@ -1576,7 +1719,12 @@ class NavigatorEngine {
            Действие пользователя важнее прочего advice: идти по стрелке сейчас
            нельзя, ни один из разошедшихся каналов не проверен. */
         val divergenceNote = bearingDivergenceNote?.let { " [$it]" } ?: ""
-        if (mode == NavMode.FOUND) return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$divergenceNote$ownNote"
+        /* T3.3.4: расшатанное крепление — тоже действие пользователя, но мягче:
+           пеленг может быть верен, просто уровень больше не связан с расстоянием. */
+        val mountNoteUi = mountNote?.let { " [$it]" } ?: ""
+        if (mode == NavMode.FOUND) {
+            return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote"
+        }
         /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
            GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
            по RSSI и слепых советов. */
@@ -1615,12 +1763,12 @@ class NavigatorEngine {
                         (scanPrompt?.note ?: "Сделайте свободный оборот.")
                 else -> ""
             }
-            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$ownNote"
+            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$mountNoteUi$ownNote"
         }
         // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
         // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
         if (blindActive() && mode != NavMode.FOUND) {
-            return blindAdviceText(ownNote) + abortNote + compassNote + divergenceNote
+            return blindAdviceText(ownNote) + abortNote + compassNote + divergenceNote + mountNoteUi
         }
         /* G2: «ОЖИДАНИЕ ПАКЕТОВ…» — только когда пакетов нет И РЕЖИМА нет.
            Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
@@ -1634,13 +1782,13 @@ class NavigatorEngine {
                     "градиент достоверен (Δ${"%.1f".format(grad.deltaDb)} дБ / ${grad.baseM.toInt()} м)"
                 else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
                 return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м. " +
-                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс.$abortNote$divergenceNote"
+                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс.$abortNote$divergenceNote$mountNoteUi"
             }
             else -> {
                 // RayFix: «приблизительные координаты по одному сигналу»
-                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote" }
-                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote" }
-                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote"
+                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote$mountNoteUi" }
+                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote$mountNoteUi" }
+                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote$mountNoteUi"
             }
         }
     }
@@ -1825,6 +1973,9 @@ class NavigatorEngine {
             bearingSpreadDeg = bearingSpreadDeg,
             bearingDivergent = bearingDivergent,
             bearingDivergenceNote = bearingDivergenceNote,
+            // ── T3.3.4: watchdog крепления ──
+            mountSuspect = mountSuspect,
+            mountNote = mountNote,
         )
     }
 
@@ -1933,6 +2084,31 @@ class NavigatorEngine {
          * флаг поднялся. Одиночный мультипатный выброс флага не даёт.
          */
         const val SOURCE_DIVERGENCE_STREAK = 3
+
+        // ── T3.3.4: watchdog крепления ───────────────────────────────────────
+
+        /**
+         * T3.3.4: окно медианы watchdog, замеров. 5 сырых S ≈ минута при пакете
+         * раз в 12 с: короче — шум одного мультипата выглядит как скачок;
+         * дольше — реакция на расшатанное крепление запаздывает.
+         */
+        const val MOUNT_WINDOW = 5
+
+        /**
+         * T3.3.4: скачок медианы уровня, дБ, после которого подозрение включается.
+         * 6 дБ ≈ вдвое по мощности: столько уровень меняется при переходе
+         * антенны «в себя / в сторону» — то есть при смене хвата, а не при ходьбе.
+         */
+        const val MOUNT_JUMP_DB = 6.0
+
+        /** T3.3.4: сдвиг позиции, при котором скачок объясняется ходьбой, м. */
+        const val MOUNT_STILL_M = 2.0
+
+        /** T3.3.4: разворот курса, при котором скачок объясняется тенью тела, °. */
+        const val MOUNT_STILL_HEADING_DEG = 10.0
+
+        /** T3.3.4: замеров подряд со скачком — подтверждение подозрения. */
+        const val MOUNT_JUMP_STREAK = 2
 
         /**
          * Slew-limit сглаживания: ≥30°/с — разворот на 90° completes за ≤3 с

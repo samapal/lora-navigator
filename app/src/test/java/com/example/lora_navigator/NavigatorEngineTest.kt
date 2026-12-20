@@ -10,6 +10,7 @@ import com.example.loranav.core.RayFix
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -660,5 +661,115 @@ class NavigatorEngineTest {
         assertFalse("однотап-сбор сброшен сменой маяка", e.oneTapCalibrating)
         assertEquals(0, e.oneTapCollected)
         assertFalse(e.state().bearingDivergent)
+    }
+
+    // ── T3.3.4: watchdog крепления пеленгатора ─────────────────────────
+
+    /**
+     * Скачок медианы > 6 дБ БЕЗ смены позиции и курса → подозрение.
+     * При едином хвате (пеленгатор прижат к груди весь сеанс) такое изменение
+     * уровня невозможно объяснитьсяdistance или тенью тела.
+     */
+    @Test
+    fun mountWatchdogFlagsJumpWithoutMovement() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        e.setHeading(90.0)
+        /* Сначала СПОКОЙНАЯ картина: watchdog ставит якорь только на неё
+           (первый замер сеанса мог приходиться ровно на расшатанный
+           пеленгатор, и сравнение было бы «медиана против себя»). */
+        repeat(NavigatorEngine.MOUNT_WINDOW) { k ->
+            e.onSample(beaconSample(rssi = -100), nowMs = t + k * 12_000L)
+        }
+        assertFalse("стабильная картина — подозрений нет", e.mountSuspect)
+        // Позиция и курс НЕ меняются; уровень падает на ~10 дБ (−100 → −110).
+        repeat(NavigatorEngine.MOUNT_WINDOW * 2) { k ->
+            e.onSample(beaconSample(rssi = -110), nowMs = t + (NavigatorEngine.MOUNT_WINDOW + k) * 12_000L)
+        }
+        assertTrue("скачок уровня на месте обязан поднять подозрение", e.mountSuspect)
+        assertNotNull("подсказка про крепление есть", e.mountNote)
+        assertTrue(e.mountNote!!.contains("КРЕПЛЕНИЕ"))
+        assertTrue(e.state().mountSuspect)
+    }
+
+    /** Ходьба (> 2 м) объясняет изменение уровня — подозрения нет. */
+    @Test
+    fun mountWatchdogSilentWhenMoving() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.setHeading(90.0)
+        // Каждый пакет — сдвиг ~10 м на север (дальше MOUNT_STILL_M = 2 м).
+        repeat(NavigatorEngine.MOUNT_WINDOW * 2) { k ->
+            e.onOwnFix(fix(45.0 + k * 10.0 / 110540.0, 35.0, t - 10_000L + k * 12_000L))
+            e.onSample(beaconSample(rssi = -100 - k * 5), nowMs = t + k * 12_000L)
+        }
+        assertFalse("ходьба объясняет изменение уровня", e.mountSuspect)
+        assertNull(e.mountNote)
+    }
+
+    /** Разворот курса (> 10°) объясняет изменение уровня тенью тела — подозрения нет. */
+    @Test
+    fun mountWatchdogSilentWhenTurning() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        // Позиция та же, курс уходит на 45° за пакет (дальше MOUNT_STILL_HEADING_DEG = 10°).
+        repeat(NavigatorEngine.MOUNT_WINDOW * 2) { k ->
+            e.setHeading(k * 45.0)
+            e.onSample(beaconSample(rssi = -100 - k * 5), nowMs = t + k * 12_000L)
+        }
+        assertFalse("разворот объясняет изменение уровня тенью", e.mountSuspect)
+    }
+
+    /** Стабильный уровень на месте — подозрений нет никогда. */
+    @Test
+    fun mountWatchdogSilentOnStableLevel() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        e.setHeading(90.0)
+        repeat(NavigatorEngine.MOUNT_WINDOW * 3) { k ->
+            e.onSample(beaconSample(rssi = -100), nowMs = t + k * 12_000L)
+        }
+        assertFalse("стабильный уровень — чисто", e.mountSuspect)
+        assertNull(e.mountNote)
+    }
+
+    /** Смена маяка сбрасывает якоря watchdog. */
+    @Test
+    fun resetForNodeClearsMountWatchdog() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = 1_700_000_000L
+        val t = nowSec * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t - 10_000L))
+        e.setHeading(90.0)
+        repeat(NavigatorEngine.MOUNT_WINDOW) { k ->
+            e.onSample(beaconSample(rssi = -100), nowMs = t + k * 12_000L)
+        }
+        repeat(NavigatorEngine.MOUNT_WINDOW * 2) { k ->
+            e.onSample(beaconSample(rssi = -110), nowMs = t + (NavigatorEngine.MOUNT_WINDOW + k) * 12_000L)
+        }
+        assertTrue("скачок поднят", e.mountSuspect)
+        e.resetForNode()
+        assertFalse("якоря сброшены сменой маяка", e.mountSuspect)
+        assertNull(e.mountNote)
+    }
+
+    /** Константы watchdog固定ны спецификацией T3.3.4. */
+    @Test
+    fun mountWatchdogConstantsMatchSpec() {
+        assertEquals(6.0, NavigatorEngine.MOUNT_JUMP_DB, 1e-9)
+        assertEquals(2.0, NavigatorEngine.MOUNT_STILL_M, 1e-9)
+        assertEquals(10.0, NavigatorEngine.MOUNT_STILL_HEADING_DEG, 1e-9)
     }
 }
