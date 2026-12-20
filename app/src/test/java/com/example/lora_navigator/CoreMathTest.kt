@@ -525,4 +525,81 @@ class CoreMathTest {
         assertEquals(0.6, longConf, 1e-9)
     }
 
+    // ── T2.4: градиент с теневым членом (единый хват) ─────────────────────
+
+    /**
+     * Синтетика «прямой участок + разворот 90° + змейка» при D=10 дБ:
+     * уровень = пространственный градиент (цель на севере) + тень
+     * D·cos(θ−φ) с φ = 30°. Теневой член гасит модуляцию курса —
+     * пеленг в пределах 15° от 0° (север).
+     */
+    @Test
+    fun gradientShadowTermRecoversBearing() {
+        val g = com.example.loranav.core.GradientTracker(minBaseM = 25.0, maxAgeSamples = 1000)
+        val shadowBrg = 30.0
+        val d = 10.0
+        var pathM = 0.0
+        // 12 сэмплов: 4 прямых (курс 0°), разворот, 4 змейка (курсы 45/90/135/180).
+        val headings = listOf(0.0, 0.0, 0.0, 0.0, 30.0, 90.0, 45.0, 90.0, 135.0, 180.0, 135.0, 90.0)
+        for (i in headings.indices) {
+            pathM += 12.0
+            val e = if (i % 2 == 0) -8.0 else 8.0
+            val nPos = pathM
+            // Пространственный градиент: цель на севере, 0.15 дБ/м.
+            val spatial = 0.15 * nPos
+            // Тень хвата: D·cos(θ−φ) в дБ.
+            val shadow = d * cos(Math.toRadians(headings[i] - shadowBrg))
+            g.add(
+                com.example.loranav.core.GradientTracker.Sample(
+                    pathM, spatial + shadow, e, nPos, headingDeg = headings[i],
+                ),
+            )
+        }
+        val est = g.estimate(sigmaR = 6.0)
+        assertNotNull(est)
+        assertTrue("теневая модель включена", est!!.shadowModel)
+        val err = com.example.loranav.core.Geo.angularDistance(est.bearingDeg, 0.0)
+        assertTrue("пеленг ≈ север (0°), ошибка $err° ≤ 15°", err <= 15.0)
+    }
+
+    /**
+     * Прямой участок с постоянным курсом: cos/sin вырождены в интерцепт —
+     * теневой член НЕ включается (разнос курса 0 < 45°), результат как прежде
+     * (плоская модель, shadowModel=false).
+     */
+    @Test
+    fun gradientStraightPathKeepsLegacyModel() {
+        val g = com.example.loranav.core.GradientTracker(minBaseM = 25.0, maxAgeSamples = 1000)
+        for (i in 0..9) {
+            val e = if (i % 2 == 0) -20.0 else 20.0
+            g.add(
+                com.example.loranav.core.GradientTracker.Sample(
+                    i * 10.0, 4.0 * i + e, e, 6.0 * i, headingDeg = 0.0,
+                ),
+            )
+        }
+        val est = g.estimate(sigmaR = 0.5)
+        assertNotNull(est)
+        assertFalse("прямой участок — fallback на 3 параметра", est!!.shadowModel)
+        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est.bearingDeg, 0.0), 5.0)
+    }
+
+    /**
+     * wedge не срабатывает на РАЗВОРОТЕ: падение уровня между точками с
+     * разницей курса ≥ 30° — теневая модуляция, а не клин (T2.4).
+     */
+    @Test
+    fun wedgeNotTriggeredByTurn() {
+        val g = com.example.loranav.core.GradientTracker()
+        // Два замера на базе 20 м, курс изменился на 90°, уровень упал на 8 дБ.
+        g.add(com.example.loranav.core.GradientTracker.Sample(0.0, -80.0, 0.0, 0.0, headingDeg = 0.0))
+        g.add(com.example.loranav.core.GradientTracker.Sample(20.0, -88.0, 0.0, 20.0, headingDeg = 90.0))
+        assertNull("разворот 90° — не клин", g.detectShadowDrop(dropDb = 3.0, dropBaseM = 15.0))
+        // Без изменения курса — клин определяется как прежде.
+        val g2 = com.example.loranav.core.GradientTracker()
+        g2.add(com.example.loranav.core.GradientTracker.Sample(0.0, -80.0, 0.0, 0.0, headingDeg = 0.0))
+        g2.add(com.example.loranav.core.GradientTracker.Sample(20.0, -88.0, 0.0, 20.0, headingDeg = 5.0))
+        assertNotNull("падение без разворота — клин", g2.detectShadowDrop(dropDb = 3.0, dropBaseM = 15.0))
+    }
+
 }

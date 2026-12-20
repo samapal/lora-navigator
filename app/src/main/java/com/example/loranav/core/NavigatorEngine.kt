@@ -726,6 +726,8 @@ class NavigatorEngine {
                         snrDb = s.snr,
                         accuracyM = o.accuracyM,
                         omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                        // T2.4: курс для теневого члена и shadow-drop гейта.
+                        headingDeg = headingDeg,
                     ),
                 )
                 lastSamplePathM = pathM

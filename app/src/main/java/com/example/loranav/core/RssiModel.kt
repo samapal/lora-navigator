@@ -2,11 +2,13 @@ package com.example.loranav.core
 
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.sin
 
 /**
  * Модель пути «лог-дистанция»:  RSSI(d) = rssi1m − 10·n·log10(d).
@@ -120,6 +122,17 @@ class GradientTracker(
     private val maxBaseM: Double = 120.0,
 ) {
 
+    companion object {
+        /** T2.4: минимум сэмплов с курсом для теневого члена. */
+        const val SHADOW_MIN_SAMPLES = 6
+
+        /** T2.4: минимальный разнос курса, °, для включения теневого члена. */
+        const val SHADOW_MIN_HEADING_SPREAD_DEG = 45.0
+
+        /** T2.4: максимальная разница курса для shadow-drop («не разворот»). */
+        const val SHADOW_DROP_MAX_HEADING_DELTA_DEG = 30.0
+    }
+
     /**
      * T2.2: сэмпл градиента с качеством. [snrDb], [accuracyM], [omegaDps]
      * со значениями по умолчанию — старые вызовы дают w_norm = 1 (идеал),
@@ -133,6 +146,11 @@ class GradientTracker(
         val snrDb: Double? = null,
         val accuracyM: Float = 0f,
         val omegaDps: Double = 0.0,
+        /**
+         * T2.4: курс пользователя в момент замера, градусы (0 = север).
+         * null — курс неизвестен (сэмпл не участвует в курсовом разнообразии).
+         */
+        val headingDeg: Double? = null,
     ) {
         /** Нормированный вес (σ_r/σ_i)² при эталонном σ_r; σ_r ≤ 0 → 1.0. */
         fun weightNorm(sigmaR: Double): Double {
@@ -180,6 +198,12 @@ class GradientTracker(
         val deltaDb: Double,
         /** |∇|·база ≥ 2σ_r — направлению можно верить. */
         val reliable: Boolean,
+        /**
+         * T2.4: включён ли теневой член (дизайн [1, e, n, cosθ, sinθ]).
+         * false — fallback на плоскость 3 параметра (пеленг из тех же
+         * пространственных коэффициентов [b, c]).
+         */
+        val shadowModel: Boolean = false,
     )
 
     fun estimate(sigmaR: Double): Gradient? {
@@ -188,6 +212,16 @@ class GradientTracker(
         val last = samples.last()
         val base = last.pathM - first.pathM
         if (base < minBaseM) return null
+
+        /* T2.4: теневой член (единый хват, пеленгатор на груди): уровень
+           модулируется курсом +D·cos(θ−φ) = D·(cosφ·cosθ + sinφ·sinθ).
+           Включаем ТОЛЬКО при разнообразии курса ≥ 45° и ≥ 6 сэмплах
+           (на прямом участке cos/sin вырождены в интерцепт); иначе —
+           fallback на плоскость 3 параметра. Контроль обусловленности
+           (det/cond) — тоже fallback. */
+        if (shadowEligible()) {
+            estimateShadow(sigmaR, first, last, base)?.let { return it }
+        }
 
         // Нормальные уравнения МНК для rssi = a + b·e + c·n.
         // T2.2: взвешенные по w_norm = (σ_r/σ_i)²; при идеальных сэмплах
@@ -216,7 +250,99 @@ class GradientTracker(
             baseM = base,
             deltaDb = delta,
             reliable = gain * base >= 2.0 * sigmaR,
+            shadowModel = false,
         )
+    }
+
+    /**
+     * T2.4: достаточно ли курсового разнообразия для теневого члена:
+     * ≥ [SHADOW_MIN_SAMPLES] сэмплов и разнос курса ≥ [SHADOW_MIN_HEADING_SPREAD_DEG].
+     */
+    private fun shadowEligible(): Boolean {
+        if (samples.size < SHADOW_MIN_SAMPLES) return false
+        val headings = samples.mapNotNull { it.headingDeg }
+        if (headings.size < SHADOW_MIN_SAMPLES) return false
+        return headingSpreadDeg(headings) >= SHADOW_MIN_HEADING_SPREAD_DEG
+    }
+
+    /**
+     * T2.4: МНК 5×5 по дизайну [1, e, n, cosθ, sinθ]:
+     * rssi = a + b·e + c·n + d·cosθ + f·sinθ. Пеленг — из ПРОСТРАНСТВЕННЫХ
+     * коэффициентов atan2(b, c); косинусные (d, f) — только компенсация
+     * теневой модуляции. null — система вырождена (обусловленность).
+     */
+    private fun estimateShadow(
+        sigmaR: Double,
+        first: Sample,
+        last: Sample,
+        base: Double,
+    ): Gradient? {
+        val k = 5
+        // Нормальные уравнения: A = XᵀWX (5×5), rhs = XᵀWy
+        val A = Array(k) { DoubleArray(k) }
+        val rhs = DoubleArray(k)
+        for (s in samples) {
+            val hd = s.headingDeg ?: continue
+            val th = Math.toRadians(hd)
+            val row = doubleArrayOf(1.0, s.east, s.north, cos(th), sin(th))
+            val w = s.weightNorm(sigmaR)
+            for (i in 0 until k) {
+                rhs[i] += w * row[i] * s.rssi
+                for (j in 0 until k) A[i][j] += w * row[i] * row[j]
+            }
+        }
+        val sol = solveGeneral(A, rhs) ?: return null
+        val (b, c) = Pair(sol[1], sol[2])
+        val gain = hypot(b, c)
+        val bearing = (Math.toDegrees(atan2(b, c)) + 360.0) % 360.0
+        val delta = b * (last.east - first.east) + c * (last.north - first.north)
+        return Gradient(
+            bearingDeg = bearing,
+            gainDbPerM = gain,
+            baseM = base,
+            deltaDb = delta,
+            reliable = gain * base >= 2.0 * sigmaR,
+            shadowModel = true,
+        )
+    }
+
+    /**
+     * Разнос курса списка, градусы: максимум попарной угловой дистанции
+     * (грубо, но достаточный для гейта ≥45°/≥60°).
+     */
+    private fun headingSpreadDeg(headings: List<Double>): Double {
+        if (headings.size < 2) return 0.0
+        var m = 0.0
+        for (i in headings.indices) {
+            for (j in i + 1 until headings.size) {
+                var d = abs(headings[i] - headings[j]) % 360.0
+                if (d > 180.0) d = 360.0 - d
+                if (d > m) m = d
+            }
+        }
+        return m
+    }
+
+    /**
+     * T2.4: решение общего M·x = rhs (Гаусс с partial pivoting), k×k.
+     * Обусловленность: pivot < 1e-9·maxPivot → null (fallback на 3 параметра).
+     */
+    private fun solveGeneral(m0: Array<DoubleArray>, rhs0: DoubleArray): DoubleArray? {
+        val k = rhs0.size
+        val m = Array(k) { i -> DoubleArray(k + 1) { j -> if (j < k) m0[i][j] else rhs0[i] } }
+        for (col in 0 until k) {
+            var piv = col
+            for (r in col + 1 until k) if (abs(m[r][col]) > abs(m[piv][col])) piv = r
+            val maxPiv = (0 until k).maxOf { abs(m[it][col]) }
+            if (abs(m[piv][col]) < 1e-9 * maxOf(maxPiv, 1.0)) return null
+            val t = m[col]; m[col] = m[piv]; m[piv] = t
+            for (r in 0 until k) {
+                if (r == col) continue
+                val f = m[r][col] / m[col][col]
+                for (j in col..k) m[r][j] -= f * m[col][j]
+            }
+        }
+        return DoubleArray(k) { m[it][k] / m[it][it] }
     }
 
     /**
@@ -224,10 +350,23 @@ class GradientTracker(
      * цель лежит в полуплоскости, противоположной направлению движения.
      * Возвращает азимут движения, после которого сигнал упал (клин «за спиной» цели),
      * либо null.
+     *
+     * T2.4: падение считается ТОЛЬКО между сэмплами с разницей курса
+     * < [SHADOW_DROP_MAX_HEADING_DELTA_DEG]: иначе «падение» — разворот
+     * корпуса (теневая модуляция хвата), а не теневой клин пути.
+     * Без курсов в сэмплах — поведение прежнее (гейт молчит).
      */
     fun detectShadowDrop(dropDb: Double = 3.0, dropBaseM: Double = 15.0): Double? {
         val last = samples.lastOrNull() ?: return null
         val ref = samples.firstOrNull { last.pathM - it.pathM in dropBaseM..(dropBaseM * 3) } ?: return null
+        // T2.4: разворот корпуса — не клин.
+        val hLast = last.headingDeg
+        val hRef = ref.headingDeg
+        if (hLast != null && hRef != null) {
+            var dh = abs(hLast - hRef) % 360.0
+            if (dh > 180.0) dh = 360.0 - dh
+            if (dh >= SHADOW_DROP_MAX_HEADING_DELTA_DEG) return null
+        }
         if (last.rssi - ref.rssi > -dropDb) return null
         // Направление движения между этими точками (в системе ENU: atan2(Δeast, Δnorth))
         val brg = (Math.toDegrees(atan2(last.east - ref.east, last.north - ref.north)) + 360.0) % 360.0
