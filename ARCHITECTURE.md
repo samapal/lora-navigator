@@ -21,7 +21,17 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**94 теста зелёные** (`:app:testDebugUnitTest`).
+**190 тестов зелёные** (`:app:testDebugUnitTest`).
+
+> [!IMPORTANT]
+> **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /
+> солнечному сплетению, антенна **вертикально**, экран к себе (ось −Z в `AzimuthEstimator`
+> поддерживается). Положение и высота крепления **не меняются весь сеанс**. Тень тела
+> присутствует во ВСЕХ режимах, поэтому модели учитывают её явно (свободный теневой член),
+> а не рассчитывают на её отсутствие: теневой член в градиенте (T2.4) и в SpatialLocator (T3.2),
+> децимация журнала по сектору курса (T3.1), watchdog крепления (T3.3.4), сонификация как
+> основной канал обратной связи, когда экран на груди не виден (T3.3.3).
+> Ни одна подсказка нигде не содержит «вытянутая рука» / «горизонтально».
 
 ## 2. Слои
 
@@ -58,12 +68,12 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 
 Файлы и строки:
 
-- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 644 строки
-- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 408 строк
-- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 592 строки
-- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 655 строк
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 1571 строка
-- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 878 строк
+- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 698 строк
+- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 407 строк
+- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 692 строки
+- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1014 строк
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2121 строка
+- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1085 строк
 
 ## 3. Потоки данных
 
@@ -293,11 +303,19 @@ MEDIUM 0.55, LOW 0.25.
   `arrowSlewDegPerSec = 18`, `alignTolDeg = 20`, `holdTimeoutMs = 60 000`,
   `direction = +1`, `pingPeriodMs = 12 000`.
 
-### SpatialLog.Entry / SpatialLocator.Fix
+### SpatialLog.Entry / SpatialLocator.Fix (T3.1 / T3.2)
 
-- `Entry(tMs, lat, lon, headingDeg?, sDb)`, кольцо ≤ `MAX_POINTS = 500`.
-- `Fix(lat, lon, sigmaM, usedPoints, baseSpreadM)`; гейты `MIN_POINTS = 20`,
-  `MIN_BASE_M = 50`, `DEFAULT_N = 3.0`.
+- `Entry(tMs, lat, lon, headingDeg?, sDb, accuracyM, omegaDegPerSec, snrDb?)`.
+  `sigmaEstimate(sigmaR)` — тот же `σ_i`, что в `Scan360`/`GradientTracker` (T2.2);
+  `headingBin45` — сектор курса 0..7 (`-1` без курса).
+  Журнал: децимация по ключу `(cell10м E, cell10м N, сектор курса 45°)` в ENU от origin,
+  ≤ `MAX_PER_KEY = 3` на ключ (переполнение → вытесняется ХУДШАЯ по `σ_i`, если новая лучше);
+  prune при вставке — старше 30 мин или дальше 500 м от позиции новой записи;
+  `snapshot()` отдаёт хронологию. `decimate = false` — прежнее кольцо ≤ `MAX_POINTS = 500`.
+- `Fix(lat, lon, sigmaM, usedPoints, baseSpreadM)` — контракт v1 сохранён (читается движком и
+  гейтом `sigmaM`); v2 добавил `n, shadowDb, majorAxisM, minorAxisM, majorAxisBearingDeg,
+  cloudSize, bimodal, adviceM, adviceBearingDeg, adviceText, informative`.
+  Гейты `MIN_POINTS = 20`, `MIN_BASE_M = 50`.
 
 ## 6. RF и математика
 
@@ -306,14 +324,19 @@ MEDIUM 0.55, LOW 0.25.
 | Истинная мощность | `S = RSSI − 10·log10(1 + 10^(−SNR/10))`, `SNR` клампится лимитом пресета (`LONG_FAST = 250 кГц / −17.5 дБ`). Непрерывна на кроссовере сигнал≈шум — пол не нужен |
 | Пол / чувствительность | `noiseFloorDbm(BW, NF=6) = −174 + 10·log10(BW) + NF`; `sensitivity = пол + snrLimit` |
 | Сглаживание | медиана-3 (`RAW_WINDOW`) → EMA **по времени** `α = 1 − exp(−Δt/τ)`, `τ = TIME_BASED_TAU_MS = 15 с`, потолок `maxAlpha = 0.8`. В blind-режиме медиана отключена (медиана-1) |
-| Модель пути | `RSSI(d) = rssi1m − 10·n·log10(d)`; по умолчанию `rssi1m = −30 дБм`, `n = 3.0`, `σ_r = 6 дБ`; `isCalibrated` до полевой калибровки — Δ-тест не блокирует GO_TO |
+| Модель пути | `RSSI(d) = rssi1m − 10·n·log10(d)`; по умолчанию `rssi1m = −30 дБм`, `n = 3.0`, `σ_r = 6 дБ`. `calibrationSource` (T3.3.1): `DEFAULT` / `ONE_TAP` / `FIELD_FIT` — **Δ-тест блокирует GO_TO только при `FIELD_FIT`** (однотап сдвигает кривую по вертикали, наклон `n` не измеряет) |
+| Однотап-калибровка (T3.3.1) | «Я в 10 м от маяка, лицом к нему»: ≥ 3 пакета, **медиана** сырого S, отсев при `S > −45 дБм`, `rssi1m = S_med + 10·n·log10(10)`. Не «у маяка»: на 1 м `S ≈ −30 дБм` — насыщение SX1262, калибровка была бы мусорной |
 | Градиент | МНК-плоскость `S = a + b·e + c·n` по **метрам одометрии**; окно `maxAgeSamples = 40` и **пространственное** окно `maxBaseM = 120 м`; `reliable` при `|∇|·база ≥ 2σ_r`; `minBaseM = 25` |
-| Теневой клин | `detectShadowDrop(dropDb = 3, dropBaseM = 15)`: падение ≥3 дБ за 15–45 м пути → `wedgeBearing` = направление движения (цель не в этой полуплоскости) |
+| Теневой клин | `detectShadowDrop(dropDb = 3, dropBaseM = 15)`: падение ≥3 дБ за 15–45 м пути → `wedgeBearing` = направление движения (цель не в этой полуплоскости). Падение считается **только** между сэмплами с разницей курса `< 30°` (T2.4): иначе «падение» — разворот корпуса, а не клин |
+| Теневой член градиента (T2.4) | единый хват: уровень модулируется курсом `+D·cos(θ−φ)`. Дизайн `[1, e, n, cosθ, sinθ]`, взвешенный МНК 5×5 (Гаусс с pivoting, контроль обусловленности); пеленг — из **пространственных** коэффициентов `atan2(b, c)`, косинусные — только компенсация. Включаем при разносе курса ≥45° и ≥6 сэмплах, иначе fallback на плоскость 3 параметра |
 | Scan360 | взвешенный МНК 3×3 косинусоиды `m = a + A·cosθ + B·sinθ`, `w = min(n_i, weightCap)`, `solve3` с partial pivoting (det≈0 → null, φ не считаем); `φ = atan2(B, A)` (знак **+**), `depth = hypot(A, B)` |
 | RayFix | взвешенное пересечение лучей: `Σ w·n·nᵀ·p = Σ w·n·(n·pᵢ)` в ENU, `w = confidence.clamp(0.05, 1)`; вырожденность при разносе базы `< MIN_BASE_DEG = 20°`; эллипс из `M⁻¹`, масштаб 150 м; `Tracker`: ≤ 6 лучей, возраст ≤ 3600 с |
-| SpatialLocator | перебор сетки гипотез цели вокруг centroid журнала (шаг 20 м, радиус 400 м), для каждой — МНК по `S1m` и остаток; `σ = √остатка` в `5…300 м` |
+| SpatialLocator (v2, T3.2) | для гипотезы `d_i = max(hypot(e_i−x, n_i−y), 5)`, `x_i = −10·log10(d_i)`, `φ_i = atan2(x−e_i, y−n_i)`, `c_i = cos(θ_i − φ_i)`; строка `[1, x_i, c_i]` → взвешенный МНК 3×3 → `[a, n, b]`, `R = Σw·(S−pred)²/Σw`. `n` свободен при `max_d/min_d ≥ 1.5` (иначе 3.0, 2 параметра), `n ∈ [1.5, 6]`, слабый ridge к 3.0; `b` включён **всегда** (хват один, гейта по хвату нет), `b ∈ [0, 15]` дБ, жёсткий ridge к 0 без курсового разнообразия ≥60°. Сетка: грубая 50 м / 400 м → top-3 → уточнение 10 м / 60 м; облако `R ≤ max(R_min·1.15, R_min + Δ²·(1−e^(−Δ²/2σ²)))`, затем top-15…300; ковариация → собственные числа 2×2 аналитически → полуоси + азимут большой оси; guard `major ≥ 0.75·радиус` → `informative = false`, `σ = 300 м` (стрелку не ведём); 2-means (разнос > 2·minor, массы ≥ 0.25) → флаг «зеркальная неоднозначность»; совет — идти **вдоль** большой оси на `clamp(0.5·major, 30, 100)` м |
 | Nасыщение | SX1262 ≈ `SATURATION_DBM = −40 дБм`: выше — дистанция не считается, сэмпл «прокалывается», `CLOSE_DBM = −55` |
-| Пинг | `PING_PERIOD_S = 12 с` для маяка; `PING_ALL_GAP_MS = 5 с` для массового опроса онлайн-узлов (duty cycle EU_868 — лимит **10%**, не 1%) |
+| Пинг | `PING_PERIOD_S = 12 с` для маяка; `PING_ALL_GAP_MS = 5 с` для массового опроса онлайн-узлов (duty cycle EU_868 — лимит **10%**, не 1%). T2.1: ускорение до 8 с только при EU_868 (869.4–869.65 МГц, `duty ≥ 10%`) и часовой бюджет TX `≤ 0.8·лимит`; откат на 12 с на всех выходах |
+| Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
+| Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
+| Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
 | Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (вертикальный «экраном к себе») с гистерезисом `FLAT_LOW = 0.65 … FLAT_HIGH = 0.75` по `|R[8]|`, состояние в `AxisHold` у вызывающего; угловой EMA `τ = 300 мс`, reset при разрыве потока `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°` |
 | Склонение | `GeomagneticField.declination` + кэш последнего значения в MainActivity |
 
@@ -360,7 +383,21 @@ outlier-гейт пассивного окна **по предсказанию �
 лучей (T4), immediateness RUNNING-стрелки, компас-гистерезис и угловой EMA азимута,
 кэш склонения, `onAccuracyChanged`, watchdog курса (`headingStale`/`headingSilent`),
 пространственный оценщик из журнала ходьбы (`SpatialLog` + `SpatialLocator`, T8),
-полный набор诊断 GO_TO (G0–G9).
+полный набор диагностики GO_TO (G0–G9), а также **Этап 3 целиком**:
+SpatialLog v2 с децимацией по сектору курса и prune при вставке (T3.1),
+SpatialLocator v2 — двухпроходная сетка, подгонка `n` из данных, теневой член,
+эллипс облака с guard'ом неинформативности и советом вдоль большой оси (T3.2),
+однотап-калибровка с источником `calibrationSource` и гейтом Δ-теста по `FIELD_FIT` (T3.3.1),
+детектор расхождения независимых источников пеленга (T3.3.2), сонификация с wake-lock (T3.3.3)
+и watchdog крепления (T3.3.4).
+
+**Уже закрыто — не переделывать:** единый хват во ВСЕХ подсказках (T1.1: «вытянутая рука» /
+«горизонтально» в тексте не встречаются; grep по подсказкам пуст); шаг одометрии от последней
+**принятой** точки с учётом точности GNSS (T1.2); динамический порог дрейфа пассивного окна
+`max(20, acc·1.5)` (T1.3); компенсация задержки rx + ω-гейт пассивного сбора (T1.4); чистота ядра
+и состояние компаса в сервисе (T1.5); JSONL-логгер сессии с экспортом (T1.6); UI-бейдж компаса (T1.7);
+адаптивный пинг 8 с с бюджетом и откатом (T2.1); нормированные веса `(σ_r/σ_i)²` во всех фитах (T2.2);
+робастный RayFix IRLS (T2.3); теневой член градиента (T2.4).
 
 **Спроектировано, кода нет:** офлайн-карты v1 (TileStore / PmTilesReader / MapDownloader /
 TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass + тайлы Terrarium
@@ -368,34 +405,44 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 
 ## 9. Тех-долг / известные проблемы
 
-Актуально на текущий код:
+Актуально на текущий код (закрытые пункты помечены и вынесены в §8 «Уже закрыто»):
 
-- `SpatialLocator.estimate()` — перебор сетки `O(k² · N)` на каждом пересчёте; рейт-лимит
-  30 с спасает, но при 500 точках и радиусе 400 м / шаге 20 м это 1681 гипотеза × 500 точек.
-  Кандидат: двухпроходная схема (грубая сетка → уточнение вокруг минимума).
-- `SpatialLog` наполняется **только** при `own != null` и на каждом пакете маяка; фильтра по
-  «давности» точки внутри `estimate()` нет — журнал за 1.7 ч ходьбы может смешать разные
-  локации (в отличие от `GradientTracker` с окном `maxBaseM`).
+- ~~`SpatialLocator.estimate()` — перебор сетки `O(k² · N)`…~~ **Закрыто (T3.2):** двухпроходная
+  схема — грубая сетка 50 м / радиус 400 м → top-3 → уточнение 10 м / радиус 60 м вокруг каждой.
+- ~~`SpatialLog` … фильтра по «давности» точки нет — журнал может смешать разные локации~~
+  **Закрыто (T3.1):** prune при вставке — старше 30 мин или дальше 500 м от позиции новой записи,
+  плюс децимация по клетке 10 м × сектору курса 45° (≤3 на ключ).
+- `Scan360.noteWindowPosition()` вызывается только из тестов/легаси-пути: боевой путь
+  **не** тянет якорь окна за пользователем, а сбрасывает окно при уходе > порога
+  `max(PASSIVE_DRIFT_M, acc·1.5)` (T1.3) — это осознанное решение (систематический сдвиг φ),
+  но при обходе парка пассивная модель гаснет чаще, чем хотелось бы.
+- `Scan360.fitStable()`, `buildPrompt()`, `topupTarget()`, `isReadyAround()` мертвы в боевом
+  (paced) пути — живут ради `paced = false` в тестах, помечены `@VisibleForTesting` (T1.5).
+- ~~`NavState.rssiHistory`/`trend2`: `state()` пересчитывает тренд заново при каждом вызове~~
+  **Закрыто (T1.5):** `rssiHistory` пополняется только в `onSample()`; `state()` — чистая функция
+  (покрыто тестом «двойной `state()` не меняет trend»).
 - `Scan360.noteWindowPosition()` вызывается только из тестов/легаси-пути: боевой путь
   **не** тянет якорь окна за пользователем, а сбрасывает окно при уходе > 20 м
   (`PASSIVE_DRIFT_M`) — это осознанное решение (систематический сдвиг φ), но при обходе
   парка пассивная модель гаснет чаще, чем хотелось бы.
 - `Scan360.fitStable()`, `buildPrompt()`, `topupTarget()`, `isReadyAround()` мертвы в боевом
   (paced) пути — живут ради `paced = false` в тестах. Держить или удалить — на решение.
-- `NavState.scanProgressDeg` — мёртвое поле, всегда `0.0`; `scanRunPhase` — `"PACED"` или
-  `null` (прогона COARSE/REFINE больше нет).
-- `NavState.rssiHistory`/`trend2`: `state()` пересчитывает тренд заново при каждом вызове
-  (`rssiTrend()` мутирует `rssiHistory`) — вызов `state()` дважды за тик сдвигает окно.
-- `NavigatorEngine.offNodePackets` — `private var` внутри `companion object`, счётчик общий
-  на все экземпляры движка (в тестах и в проде).
-- `MainActivity` держит `rotationAccuracy` и `axisHold` в Activity: при повороте экрана
-  (declared `configChanges`, но не при process death) состояние гистерезиса теряется.
+- ~~`NavState.scanProgressDeg` — мёртвое поле~~ **Закрыто (T1.5):** поле удалено.
+- ~~`NavigatorEngine.offNodePackets` — счётчик общий на все экземпляры~~ **Закрыто (T1.5):**
+  перенесён в поле экземпляра (покрыто тестом «два экземпляра не делят счётчик»).
+- ~~`MainActivity` держит `rotationAccuracy` и `axisHold`~~ **Закрыто (T1.5):** состояние
+  компаса переехало в `NavigatorService` (`onRotationMatrix`, сброс в `onDestroy()` и при
+  разрыве потока сенсора > 1500 мс).
+- ~~Нет watchdog «курс не меняется» на уровне UI~~ **Закрыто (T1.7):** отдельный бейдж
+  `#cmpbadge` в bridge.js по `compassUntrusted` / `headingStale` / `headingSilent` /
+  `headingAccuracyUnreliable`.
 - `LinkManager.upsertFromSample()` создаёт запись узла без имени; если `Snapshot` не пришёл,
   в списке маяков висит узел с `hexId` до первого `NODEINFO`.
 - `pingAllNodes()` опрашивает только онлайн-узлы с паузой 5 с — при 80 узлах это ~7 минут
   и ~8% duty cycle; UI-обратной связи о прогрессе нет.
-- Нет watchdog «курс не меняется» на уровне UI: `headingStale`/`headingSilent` вычисляются
-  в движке и попадают в `advice`/`compassNote`, но отдельного индикатора в bridge.js нет.
+- ~~Нет watchdog «курс не меняется» на уровне UI~~ **Закрыто (T1.7):** бейдж `#cmpbadge`;
+  дополнительно T3.3.2 добавил `#divbadge` (расхождение источников) и T3.3.4 `#mountbadge`
+  (крепление) — все три в панели 04, потому что на ходу advice не читают.
 
 Уже закрыто (было в прошлом тех-долге, теперь исправлено — не повторять):
 
@@ -409,6 +456,9 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 | `scanRunPhase` — мёртвый контракт | `"PACED"` во время ведомого обхода |
 | Градиент получал сглаженный уровень | `GradientTracker` получает `lastRawS` (тест `gradientReceivesRawSignalLevels`) |
 | Приложенный Scan360 (dwellMs/refineConfig) | устарел; мастер = ведомый обход + МНК `quickFit` |
+| Пространственный оценщик v1: `n` задавался снаружи, один минимум на карте | v2 (T3.2): `n` подгоняется из данных, теневой член `b`, эллипс облака, guard неинформативности, совет вдоль большой оси |
+| `SpatialLog` — «наивное» кольцо FIFO | v2 (T3.1): децимация по клетке × сектору курса с вытеснением худшего по качеству + prune при вставке |
+| Δ-тест блокировал GO_TO по любому `isCalibrated` | блокировка только при `calibrationSource == FIELD_FIT` (T3.3.1) |
 
 ## 10. Тесты и сборка
 
@@ -420,12 +470,15 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 | [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |
 | [NavigatorEngineTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/NavigatorEngineTest.kt) | градиент получает сырые S, `rawS` не сглажен, сброс пассивной модели при уходе > 20 м и выживание при короткой ходьбе, приоритеты слепого арбитража (лучи vs φ vs вырожденные лучи), wedge-гейт, immediateness RUNNING-стрелки, `SOURCE_SWITCH_STREAK`, slew-limit |
 | [SpatialLocatorTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorTest.kt) | гейты (≥20 точек, база ≥50 м), восстановление цели ≤50 м при тихом шуме, ≤100 м при 2 дБ, вытеснение кольца |
+| [SpatialLocatorV2Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorV2Test.kt) | T3.2: восстановление ≤50 м в лесу (`n = 3.8`) и поле (`n = 2.2`), `b > 0` при данных с тенью и `b ≈ 0` без неё, ridge к `b → 0` без курсового разнообразия, совет вдоль большой оси, флаг зеркальной неоднозначности, облако ≥15 / ≤300 гипотез, guard неинформативности |
+| [SpatialLogTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLogTest.kt) | T3.1: 25 пакетов с 8 курсами → все 8 секторов сохранены, 25 пакетов с одним курсом → `MAX_PER_KEY`; лучший сэмпл выживает при децимации; prune по возрасту и по дистанции; `decimate = false` = прежнее кольцо; хронология `snapshot()` |
+| [SonifierTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SonifierTest.kt) | T3.3.3: монотонность S → частота, клампы диапазона, границы нормировки, выбор паттернов (молчание / нет сигнала / добор / цель рядом / треккинг), антидребезг `stateKey` |
 | ExampleUnitTest.kt | шаблонный тест (удалить при первом реальном тест-плане) |
 
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 94 теста, JVM, без устройства
+./gradlew :app:testDebugUnitTest     # 190 тестов, JVM, без устройства
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```
