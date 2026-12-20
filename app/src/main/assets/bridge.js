@@ -12,6 +12,8 @@
 
   function cmd(c, a) { try { Android.cmd(c, a || ''); } catch (e) { /* мост ещё не готов */ } }
   function $(id) { return document.getElementById(id); }
+  /* A4: монотонные часы (performance не везде определён — browser-fallback). */
+  function nowMs() { return (typeof performance !== 'undefined' ? performance.now() : Date.now()); }
 
   /* Список online-узлов показываем только по явному нажатию «ИСКАТЬ». */
   var listShown = false;
@@ -47,9 +49,14 @@
   /* Последний азимут компаса: приходит лёгким потоком LN.setNativeHeading (15 Гц),
      нужен для команды «повернитесь / замерьте» в Скан-360°. */
   var lastHeadingDeg = null;
+  /* A4: момент последнего приёма курса от 15-Гц потока (performance.now(), мс).
+     null — ещё не приходил ни одного кадра. Нужен для fallback (1-Гц onState)
+     и бейджа «КОМПАС: НЕТ ДАННЫХ». */
+  var lastHeadingRxMs = null;
   var origSetNativeHeading = LN.setNativeHeading;
   LN.setNativeHeading = function (h) {
     lastHeadingDeg = h;
+    lastHeadingRxMs = nowMs();
     if (origSetNativeHeading) origSetNativeHeading(h);
   };
   /** 57 → «057» — единый формат углов в подсказках. */
@@ -445,7 +452,16 @@
     /* Кнопка BLE и строка «Подключен к …» под панелью 03 */
     updateBle(s);
 
-    if (s.heading != null) LN.setNativeHeading(s.heading);
+    /* A4: 1-Гц путь onState — bootstrap/fallback, а не основной писатель.
+       Основной — 15-Гц LN.setNativeHeading из Kotlin-коллектора _heading
+       (локаль-безопасен: Double.toString). JSON-числа сами по себе
+       локаль-безопасны, но дублировать курс каждую секунду не нужно: если
+       лёгкий поток жив (< 1.5 с назад), состояние из onState игнорируем —
+       иначе роза дёргается между двумя писателями. */
+    if (s.heading != null &&
+        (lastHeadingRxMs == null || nowMs() - lastHeadingRxMs > 1500)) {
+      LN.setNativeHeading(s.heading);
+    }
 
     /* T1.7: отдельный бейдж состояния компаса — раньше статус жил только
        в advice/compassNote (простыня текста внизу) и на ходу его не видно.
@@ -454,7 +470,12 @@
       var b = document.getElementById("cmpbadge");
       if (!b) return;
       var txt = null;
-      if (s.headingAccUnreliable || (s.compassUntrusted && !s.headingAccUnreliable && s.compassNote && s.compassNote.indexOf('НЕОТКАЛИБРОВАН') >= 0)) {
+      /* A4: высший приоритет — поток курса реально молчит (живой бейдж,
+         не зависящий от 1-Гц onState): если роза застыла, нативный курс
+         уже другой, и это видно сразу. */
+      if (lastHeadingRxMs != null && nowMs() - lastHeadingRxMs > 1500) {
+        txt = 'КОМПАС: НЕТ ДАННЫХ';
+      } else if (s.headingAccUnreliable || (s.compassUntrusted && !s.headingAccUnreliable && s.compassNote && s.compassNote.indexOf('НЕОТКАЛИБРОВАН') >= 0)) {
         txt = 'КОМПАС: калибруйте (восьмёрка)';
       } else if (s.compassNote && s.compassNote.indexOf('ЗАЛИП') >= 0) {
         txt = 'КУРС НЕ МЕНЯЕТСЯ';
@@ -909,11 +930,21 @@
         })(t0[0] + dx, t0[1] + dy);
       }
     }
-    Promise.all(jobs).then(function () {
-      building = false;
+    Promise.all(jobs).then(async function () {
+      /* A5: синхронные per-pixel проходы (до ~1.6M px на z14) блокировали
+         renderer-thread на сотни мс — весь JS вставал, включая применение
+         курса и rAF: компас замирал при построении кэша (регрессия
+         «offline maps try»). Теперь: полосы ≤64 строк, между полосами
+         yield в event loop; building=true до полного завершения;
+         cacheCanvas присваивается ТОЛЬКО в конце. renderFrame не менялся. */
+      var BAND = 64; // строк в полосе: ≤50 мс задачи на SD732G
+      var yieldNow = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
+      var tBuild = nowMs(), worst = 0;
       var D;
-      try { D = c.getImageData(0, 0, W, H).data; } catch (e) { cacheCanvas = null; return; }
-      // 1) Матрица высот; непрозрачный альфа-канал = тайл реально загружен
+      try { D = c.getImageData(0, 0, W, H).data; } catch (e) { building = false; cacheCanvas = null; return; }
+      // 1) Матрица высот; непрозрачный альфа-канал = тайл реально загружен.
+      // getImageData+heights — атомарная задача (не рвётся): меряем за LN_DEBUG.
+      var tPix = nowMs();
       var Z = new Float32Array(W * H);
       var zmin = 1e9, zmax = -1e9, any = false;
       for (var i = 0; i < W * H; i++) {
@@ -922,53 +953,75 @@
         Z[i] = h;
         if (h === h) { any = true; if (h < zmin) zmin = h; if (h > zmax) zmax = h; }
       }
+      if (window.LN_DEBUG) console.warn('dem: heights ' + Math.round(nowMs() - tPix) + ' мс');
       if (!any || zmax <= zmin) {
+        building = false;
         cacheCanvas = null; cacheKey = null;
         st('DEM ПУСТ: ' + key + ' z' + zoom + ' — нет покрытия');
         return;
       }
-      // 2) Заполнение пропусков (не скачанные z13/z14): diffusion 2 прохода
+      // 2) Заполнение пропусков (не скачанные z13/z14): diffusion 2 прохода.
+      // Полосы по 64 строки: значение строки j зависит только от j−1 и j+1,
+      // поэтому граница полосы «свежая» — результат идентичен одному проходу.
       for (var pass = 0; pass < 2; pass++) {
-        for (var j = 1; j < H - 1; j++) for (var ii = 1; ii < W - 1; ii++) {
-          var k = j * W + ii;
-          if (Z[k] === Z[k]) continue;
-          var s = 0, n = 0;
-          if (Z[k - 1] === Z[k - 1]) { s += Z[k - 1]; n++; }
-          if (Z[k + 1] === Z[k + 1]) { s += Z[k + 1]; n++; }
-          if (Z[k - W] === Z[k - W]) { s += Z[k - W]; n++; }
-          if (Z[k + W] === Z[k + W]) { s += Z[k + W]; n++; }
-          if (n) Z[k] = s / n;
+        for (var j0 = 1; j0 < H - 1; j0 += BAND) {
+          var j1 = Math.min(j0 + BAND, H - 1);
+          var tB = nowMs();
+          for (var j = j0; j < j1; j++) for (var ii = 1; ii < W - 1; ii++) {
+            var k = j * W + ii;
+            if (Z[k] === Z[k]) continue;
+            var s = 0, n = 0;
+            if (Z[k - 1] === Z[k - 1]) { s += Z[k - 1]; n++; }
+            if (Z[k + 1] === Z[k + 1]) { s += Z[k + 1]; n++; }
+            if (Z[k - W] === Z[k - W]) { s += Z[k - W]; n++; }
+            if (Z[k + W] === Z[k + W]) { s += Z[k + W]; n++; }
+            if (n) Z[k] = s / n;
+          }
+          if (nowMs() - tB > worst) worst = nowMs() - tB;
+          await yieldNow();
         }
       }
-      // 3) Hillshade + горизонтали в один буферный canvas
+      // 3) Hillshade + горизонтали в один буферный canvas (построчно —
+      // пиксель jj читает только Z, состояние не несёт: чанковка безопасна)
       var out = document.createElement('canvas');
       out.width = W; out.height = H;
       var o = out.getContext('2d');
       var img = o.createImageData(W, H), OD = img.data;
       var ivl = 10; // горизонтали каждые 10 м
-      for (var jj = 0; jj < H; jj++) {
-        for (var iii = 0; iii < W; iii++) {
-          var kk = jj * W + iii;
-          var hz = Z[kk];
-          if (hz !== hz) { OD[kk * 4 + 3] = 0; continue; }
-          var hr = Z[iii < W - 1 ? kk + 1 : kk];
-          var hd = Z[jj < H - 1 ? kk + W : kk];
-          var sh = Math.max(0.55, Math.min(1.45, 1 + ((hr - hz) - (hd - hz)) * 0.012));
-          var t = (hz - zmin) / (zmax - zmin);
-          OD[kk * 4] = Math.min(255, (22 + t * 150) * sh);
-          OD[kk * 4 + 1] = Math.min(255, (58 + t * 118) * sh);
-          OD[kk * 4 + 2] = Math.min(255, (26 + t * 78) * sh);
-          OD[kk * 4 + 3] = 255;
-          if ((Math.floor(hz / ivl) !== Math.floor(hr / ivl)) ||
-              (Math.floor(hz / ivl) !== Math.floor(hd / ivl))) {
-            OD[kk * 4] = 217; OD[kk * 4 + 1] = 161; OD[kk * 4 + 2] = 59;
+      for (var jj0 = 0; jj0 < H; jj0 += BAND) {
+        var jj1 = Math.min(jj0 + BAND, H);
+        var tC = nowMs();
+        for (var jj = jj0; jj < jj1; jj++) {
+          for (var iii = 0; iii < W; iii++) {
+            var kk = jj * W + iii;
+            var hz = Z[kk];
+            if (hz !== hz) { OD[kk * 4 + 3] = 0; continue; }
+            var hr = Z[iii < W - 1 ? kk + 1 : kk];
+            var hd = Z[jj < H - 1 ? kk + W : kk];
+            var sh = Math.max(0.55, Math.min(1.45, 1 + ((hr - hz) - (hd - hz)) * 0.012));
+            var t = (hz - zmin) / (zmax - zmin);
+            OD[kk * 4] = Math.min(255, (22 + t * 150) * sh);
+            OD[kk * 4 + 1] = Math.min(255, (58 + t * 118) * sh);
+            OD[kk * 4 + 2] = Math.min(255, (26 + t * 78) * sh);
+            OD[kk * 4 + 3] = 255;
+            if ((Math.floor(hz / ivl) !== Math.floor(hr / ivl)) ||
+                (Math.floor(hz / ivl) !== Math.floor(hd / ivl))) {
+              OD[kk * 4] = 217; OD[kk * 4 + 1] = 161; OD[kk * 4 + 2] = 59;
+            }
           }
         }
+        if (nowMs() - tC > worst) worst = nowMs() - tC;
+        await yieldNow();
       }
       o.putImageData(img, 0, 0);
+      /* Кэш виден рендеру только ЦЕЛИКОМ и в конце — renderFrame никогда
+         не прочитает半成品-состояние. building снимаем после публикации. */
       cacheCanvas = out;
       cacheZoom = zoom;
       cacheKey = key;
+      building = false;
+      if (window.LN_DEBUG) console.warn('dem: построено ' + Math.round(nowMs() - tBuild) +
+        ' мс, худшая задача ' + Math.round(worst) + ' мс');
       st('РЕЛЬЕФ ГОТОВ: ' + key + ' · z' + zoom + ' · ' +
          (Math.round(mPerPx * 10) / 10) + ' м/px · горизонтали 10 м');
     }).catch(function () {

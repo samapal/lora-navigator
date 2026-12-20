@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -67,7 +68,17 @@ private const val TAG = "NavigatorService"
  */
 class NavigatorService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /* C1: выделенный engine-thread. ВСЕ мутации NavigatorEngine (не
+       потокобезопасен), сенсорные события, тикер и BLE-парсинг живут на ОДНОМ
+       потоке: под нагрузкой пакетов main-тред больше не застревает — сенсоры
+       и rAF WebView не тормозят вместе с движком (корень «залипания компаса
+       во время поиска»).
+       Таблица часов: sensor event.timestamp — МONOТОННОЕ время (B4);
+       wall-clock остаётся у scanOnHeading/SessionLog/watchdog'ов. */
+    private val engineThread = android.os.HandlerThread("nav-engine").apply { start() }
+    private val engineHandler = android.os.Handler(engineThread.looper)
+    private val engineDispatcher = engineHandler.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + engineDispatcher)
 
     val link = LinkManager(scope)
     val engine = NavigatorEngine()
@@ -229,6 +240,10 @@ class NavigatorService : Service() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lora-navigator::session")
                 .apply { acquire() }
         }.onFailure { Log.w(TAG, "T3.3.3: wake-lock не взят: ${it.message}") }
+        // C2: компас живёт В СЕРВИСЕ — курс не умирает при паузе Activity /
+        // выключенном экране, хотя сервис (FGS) жив: engine.headingDeg
+        // продолжает обновляться, бины скана копятся, сонификация слышна.
+        startCompass()
         // Сервис стартует в foreground из MainActivity ПОСЛЕ runtime-разрешений
         // (иначе на Android 14+ SecurityException при типе connectedDevice).
     }
@@ -302,12 +317,15 @@ class NavigatorService : Service() {
     }
 
     override fun onDestroy() {
+        // C2: снимаем сенсорный листенер ДО отмены scope и остановки потока —
+        // иначе кадр может прийти в мёртвый Handler.
+        runCatching { rotationSensor?.let { sensorManager?.unregisterListener(compassListener) } }
         tickerJob?.cancel()
         stopGps()
         // T1.5: состояние компаса сбрасывается вместе с сервисом.
         axisHold.reset()
         rotationAccuracy = null
-        lastRotationFrameMs = 0L
+        lastRotationFrameElapsedMs = 0L
         /* T3.3.3: освободить ресурсы сонификации и wake-lock вместе с сервисом:
            unacquired release бросает исключение — поэтому isHeld. */
         runCatching {
@@ -324,6 +342,8 @@ class NavigatorService : Service() {
             }
         }
         scope.cancel()
+        // C1: поток движка гасим последним — все задачи scope уже отменены.
+        engineThread.quitSafely()
         super.onDestroy()
     }
 
@@ -386,33 +406,46 @@ class NavigatorService : Service() {
         link.disconnect()
     }
 
+    /* C3: публичные команды приходят из Activity (main-поток), а движок живёт
+       на engine-thread. ВСЕ мутации engine/link — через scope.launch, иначе
+       гонки состояния. Чтение StateFlow (link.allNodes.value и т.п.)
+       thread-safe и остаётся как есть. */
+
     /** Выбрать маяк; запускает авто-пинги (want_response). */
     fun selectNode(nodeNum: Long?) {
-        Log.d(TAG, "🎯 selectNode: $nodeNum")
-        engine.selectedNode = nodeNum
-        engine.resetForNode()
-        link.stopPings()
-        // T2.1: смена маяка — пинг-петля стартует с текущего решения о темпе
-        // (скан не идёт → консервативные 12 с; LinkManager гейтит ускорение).
-        currentPingPeriodMs = engine.desiredPingPeriodMs()
-        if (nodeNum != null) link.startPingLoop(nodeNum)
-        Log.d(TAG, "🎯 selectedNode set to: ${engine.selectedNode}")
+        scope.launch {
+            Log.d(TAG, "🎯 selectNode: $nodeNum")
+            engine.selectedNode = nodeNum
+            engine.resetForNode()
+            link.stopPings()
+            // T2.1: смена маяка — пинг-петля стартует с текущего решения о темпе
+            // (скан не идёт → консервативные 12 с; LinkManager гейтит ускорение).
+            currentPingPeriodMs = engine.desiredPingPeriodMs()
+            if (nodeNum != null) link.startPingLoop(nodeNum)
+            Log.d(TAG, "🎯 selectedNode set to: ${engine.selectedNode}")
+        }
     }
 
     fun pingNow() {
-        engine.selectedNode?.let { link.startPingLoop(it) }
+        scope.launch { engine.selectedNode?.let { link.startPingLoop(it) } }
     }
 
     /** Запустить прогон скана (8 бинов × 45°, свободный оборот + МНК-фит). */
-    fun startScan360() = engine.startScan360()
+    fun startScan360() {
+        scope.launch { engine.startScan360() }
+    }
 
     /** Остановить скан вручную: результат по накопленному (gate может быть LOW). */
-    fun stopScan360() = engine.stopScan360()
+    fun stopScan360() {
+        scope.launch { engine.stopScan360() }
+    }
 
     /** Освежить список активным опросом онлайн-узлов (не всей node-db). */
     fun pingAllNodes() {
-        Log.d(TAG, "📡 pingAllNodes: online ${link.onlineNodes.value.size} of ${link.allNodes.value.size}")
-        link.pingAllNodes()
+        scope.launch {
+            Log.d(TAG, "📡 pingAllNodes: online ${link.onlineNodes.value.size} of ${link.allNodes.value.size}")
+            link.pingAllNodes()
+        }
     }
 
     /**
@@ -434,27 +467,58 @@ class NavigatorService : Service() {
     private var rotationAccuracy: Int? = null
     private var rotationFusionIsGame = false
 
-    /** Момент последнего кадра сенсора — watchdog разрыва потока (> RESET_GAP_MS). */
-    private var lastRotationFrameMs = 0L
+    /**
+     * Момент последнего кадра сенсора — watchdog разрыва потока (> RESET_GAP_MS).
+     * B4: МONOТОННОЕ время (elapsedRealtime из event.timestamp) — зазоры
+     * между событиями сенсора корректно мерить только им.
+     */
+    private var lastRotationFrameElapsedMs = 0L
 
     /**
      * Кадр rotation-вектора от Activity: сервис сам считает истинный азимут
      * ([AzimuthEstimator.trueAzimuthHeld]) и зовёт [setHeading].
      *
      * @param matrix     9 элементов SensorManager.getRotationMatrixFromVector
-     * @param absR8      |R[8]| — косинус наклона (выбор оси хвата)
+     * @param absR8      |R[8]| — косинус наклона (ТОЛЬКО диагностика; B1:
+     *   выбор оси — по горизонтальным проекциям внутри trueAzimuthHeld)
      * @param declination магнитное склонение (Activity считает по GeomagneticField)
-     * @param nowMs      время кадра, мс
+     * @param nowMs      МONOТОННОЕ время кадра, мс (event.timestamp/1_000_000,
+     *   elapsedRealtime). Таблица часов проекта: AxisHold/EMA живут на
+     *   монотонных часах; wall-clock (setHeading/scan) подмешивается внутри.
      */
     fun onRotationMatrix(matrix: FloatArray, absR8: Float, declination: Double, nowMs: Long) {
         // Разрыв потока > RESET_GAP_MS: AxisHold сбрасывает EMA внутри
         // smoothAzimuth, но выбор оси должен начать заново с дефолта.
-        if (lastRotationFrameMs != 0L && nowMs - lastRotationFrameMs > AzimuthEstimator.RESET_GAP_MS) {
+        // gripOverride (B2) при разрыве НЕ сбрасываем — это решение
+        // пользователя, а не состояние потока.
+        if (lastRotationFrameElapsedMs != 0L && nowMs - lastRotationFrameElapsedMs > AzimuthEstimator.RESET_GAP_MS) {
+            val grip = axisHold.gripOverride
             axisHold.reset()
+            axisHold.gripOverride = grip
         }
-        lastRotationFrameMs = nowMs
+        lastRotationFrameElapsedMs = nowMs
         val deg = AzimuthEstimator.trueAzimuthHeld(matrix, absR8, declination, axisHold, nowMs)
         setHeading(deg, rotationFusionIsGame, rotationAccuracy)
+    }
+
+    /**
+     * B2: ручной override хвата для выбора оси азимута.
+     * @param mode "auto" — авто-выбор по проекциям; "flat" — плоский хват (ось +Y);
+     *   "chest" — хват у груди (ось −Z). Команда Bridge.cmd("grip", mode).
+     */
+    fun setGripOverride(mode: String) {
+        axisHold.gripOverride = when (mode.lowercase()) {
+            "flat" -> true
+            "chest" -> false
+            else -> null
+        }
+        toast(
+            when (mode.lowercase()) {
+                "flat" -> "ХВАТ: плоский (ось +Y)"
+                "chest" -> "ХВАТ: у груди (ось −Z)"
+                else -> "ХВАТ: авто"
+            },
+        )
     }
 
     /** Точность fusion-датчика (SENSOR_STATUS_*) — форвардит MainActivity. */
@@ -462,30 +526,145 @@ class NavigatorService : Service() {
         rotationAccuracy = accuracy
     }
 
-    /** Тип fusion-сенсора: true — GAME_ROTATION_VECTOR (нет магнитометра). */
+    /** Тип fusion-сенсора: true — GAME_ROTATION_VECTOR (нет магнитометра).
+     * C2: если сервис уже стартовал — применяем сразу; иначе дождётся
+     * startCompass() (fusionIsGameHint). */
     fun setRotationFusionIsGame(isGame: Boolean) {
         rotationFusionIsGame = isGame
+        fusionIsGameHint = isGame
     }
 
     fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
         engine.setHeading(deg, fusionIsGame, accuracy)
         // Кольцо азимута для скана: пакет атрибутируется по heading в момент
         // приёма (интерполяция), поэтому компас должен литься в scan непрерывно.
+        // WALL-CLOCK намеренно (кольцо коррелирует с временем приёма пакетов).
         engine.scanOnHeading(System.currentTimeMillis(), deg)
         // Лёгкий поток азимута: 10–20 Гц напрямую в WebView без полного onState
         _heading.tryEmit(deg)
     }
 
+    // ── C2: компас в сервисе (раньше — MainActivity.onResume/onPause) ──────
+    // Курс живёт, пока жив сервис: экран выключен / Activity на паузе —
+    // engine.headingDeg продолжает обновляться, scan-бины копятся, сонификация
+    // работает. События сенсора доставляются НА engineHandler (не main):
+    // сенсорный поток и движок на ОДНОМ потоке — состояние компаса не
+    // требует синхронизации.
+
+    private var sensorManager: android.hardware.SensorManager? = null
+    private var rotationSensor: android.hardware.Sensor? = null
+
+    /** Тип сенсораизвестен до bind: MainActivity передаёт заранее (legacy-API). */
+    @Volatile
+    private var fusionIsGameHint: Boolean? = null
+
+    private val compassListener = object : android.hardware.SensorEventListener {
+        private val matrix = FloatArray(9)
+
+        override fun onSensorChanged(event: android.hardware.SensorEvent) {
+            if (event.sensor.type != android.hardware.Sensor.TYPE_ROTATION_VECTOR &&
+                event.sensor.type != android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR
+            ) return
+            android.hardware.SensorManager.getRotationMatrixFromVector(matrix, event.values)
+            /* C2: склонение считаем ЗДЕСЬ (engine-thread) по engine.own и
+               КЭШИРУЕМ: пропал GPS-фикс — продолжаем по последней (прыжок
+               ~11° на «моргающем» GPS был известным по полевым логам).
+               Пересчёт — при смене позиции или раз в 60 с. */
+            val declination = compassDeclination()
+            val absR8 = kotlin.math.abs(matrix[8])
+            val nowWall = System.currentTimeMillis()
+            if (nowWall - lastCompassFeedMs < HEADING_MIN_INTERVAL_MS) return
+            lastCompassFeedMs = nowWall
+            /* Таблица часов: frameElapsed — МONOТОННОЕ (event.timestamp),
+               идёт в AxisHold/EMA/gap-watchdog. Рейт-лимит и логи — wall. */
+            val frameElapsed = event.timestamp / 1_000_000
+            if (lastFrameElapsedForGap != 0L &&
+                frameElapsed - lastFrameElapsedForGap > COMPASS_GAP_LOG_MS
+            ) {
+                Log.w(TAG, "compass-gap: ${frameElapsed - lastFrameElapsedForGap} мс без событий сенсора")
+            }
+            lastFrameElapsedForGap = frameElapsed
+            onRotationMatrix(matrix.copyOf(), absR8, declination, frameElapsed)
+            if (nowWall - lastCompassLogMs >= COMPASS_LOG_INTERVAL_MS) {
+                lastCompassLogMs = nowWall
+                Log.w(
+                    TAG,
+                    "compass: az=${"%.1f".format(engine.headingDeg ?: Double.NaN)} " +
+                        "absR8=${"%.2f".format(absR8)} " +
+                        "projY=${"%.2f".format(axisHold.projY)} projZ=${"%.2f".format(axisHold.projZ)} " +
+                        "flat=${axisHold.flatAxis} game=$rotationFusionIsGame " +
+                        "acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)}",
+                )
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {
+            if (sensor?.type != android.hardware.Sensor.TYPE_ROTATION_VECTOR &&
+                sensor?.type != android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR
+            ) return
+            rotationAccuracy = accuracy
+            Log.w(TAG, "compass accuracy: $accuracy")
+        }
+    }
+
+    private fun startCompass() {
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager ?: return
+        val rv = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ROTATION_VECTOR)
+        val sensor = rv ?: sm.getDefaultSensor(android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (sensor == null) {
+            Log.w(TAG, "compass: fusion-сенсор недоступен — курс не поступит")
+            return
+        }
+        sensorManager = sm
+        rotationSensor = sensor
+        fusionIsGameHint?.let { rotationFusionIsGame = it }
+        // C2: доставляем события НА engineHandler — без перехвата на main.
+        sm.registerListener(compassListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
+        Log.i(TAG, "compass: слушатель зарегистрирован на nav-engine (${sensor.type})")
+    }
+
+    /** Кэш склонения: пересчёт при смене позиции или раз в 60 с (wall-время). */
+    private var declCacheLat: Double? = null
+    private var declCacheLon: Double? = null
+    private var declValue: Double = 0.0
+    private var declComputedAtMs = 0L
+    private var lastCompassFeedMs = 0L
+    private var lastCompassLogMs = 0L
+    private var lastFrameElapsedForGap = 0L
+
+    private fun compassDeclination(): Double {
+        val pos = engine.own
+        val now = System.currentTimeMillis()
+        val stale = now - declComputedAtMs > DECLINATION_REFRESH_MS
+        val moved = pos != null && (pos.lat != declCacheLat || pos.lon != declCacheLon)
+        if (pos == null) return declValue // фикс пропал — держим последний
+        if (!moved && !stale) return declValue
+        val d = runCatching {
+            android.hardware.GeomagneticField(
+                pos.lat.toFloat(), pos.lon.toFloat(), 0f, now,
+            ).declination.toDouble()
+        }.getOrNull()
+        if (d != null) {
+            declValue = d
+            declCacheLat = pos.lat
+            declCacheLon = pos.lon
+            declComputedAtMs = now
+        }
+        return declValue
+    }
+
     fun setCalibration(rssi1m: Double, n: Double) {
-        engine.calibration.rssi1m = rssi1m
-        engine.calibration.n = n
-        // G4: модель откалибрована — Δ-тест теперь может блокировать GO_TO.
-        engine.calibration.isCalibrated = true
-        /* T3.3: ручной ввод — это НЕ измеренный наклон: считаем источник
-           FIELD_FIT только если пользователь явно прошёл мастер; здесь
-           уровень задан руками, поэтому Δ-тест по такой модели не блокирует. */
-        engine.calibration.calibrationSource =
-            com.example.loranav.core.RssiCalibration.Source.ONE_TAP
+        scope.launch {
+            engine.calibration.rssi1m = rssi1m
+            engine.calibration.n = n
+            // G4: модель откалибрована — Δ-тест теперь может блокировать GO_TO.
+            engine.calibration.isCalibrated = true
+            /* T3.3: ручной ввод — это НЕ измеренный наклон: считаем источник
+               FIELD_FIT только если пользователь явно прошёл мастер; здесь
+               уровень задан руками, поэтому Δ-тест по такой модели не блокирует. */
+            engine.calibration.calibrationSource =
+                com.example.loranav.core.RssiCalibration.Source.ONE_TAP
+        }
     }
 
     // ── T3.3: однотап-калибровка «Я в 10 м от маяка, лицом к нему» ──────────
@@ -493,13 +672,20 @@ class NavigatorService : Service() {
     /**
      * Начать однотап-калибровку (кнопка «Я в 10 м от маяка, лицом к нему»).
      * Пакеты копятся сами в движке; результат применяется автоматически.
-     *
-     * @return текст для UI («СТОЙТЕ В 10 М … сбор 3 пакетов…»).  
+     * C3: fire-and-forget — результат через toast() (вызов с main-потока,
+     * движок на engine-thread).
      */
-    fun beginOneTapCalibration(): String = engine.beginOneTapCalibration()
+    fun beginOneTapCalibration() {
+        scope.launch { toast(engine.beginOneTapCalibration()) }
+    }
 
     /** Отменить сбор однотап-калибровки. */
-    fun cancelOneTapCalibration() = engine.cancelOneTapCalibration()
+    fun cancelOneTapCalibration() {
+        scope.launch {
+            engine.cancelOneTapCalibration()
+            toast("ОДНОТАП: отменено")
+        }
+    }
 
     /** Сколько пакетов уже принято в однотап-калибровке (0 — сбор не идёт). */
     val oneTapCollected: Int get() = engine.oneTapCollected
@@ -508,36 +694,47 @@ class NavigatorService : Service() {
      * Мастер калибровки: замер на точке (distM, rssi). После ≥2 разных точек
      * с ≥ MIN_SAMPLES_PER_POINT замерами каждая — МНК-регрессия RSSI–log d
      * и запись (rssi1m, n, σ) в движок.
-     *
-     * @return текст результата для UI («точка принята» / «калибровка завершена»).
+     * C3: fire-and-forget; результат — toast() с engine-thread.
      */
-    fun calibratePoint(distM: Double, rssiDb: Double): String {
-        val p = com.example.loranav.core.RssiCalibrationWizard.Point(distM, rssiDb)
-        calPoints += p
-        val byDist = calPoints.groupBy { it.distM }
-        val ready = byDist.count { it.value.size >= com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT }
-        if (ready < 2) {
-            return "ТОЧКА ${"%.0f".format(distM)} М: ${byDist[distM]?.size ?: 0}/" +
-                "${com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT} — нужно ≥2 разных точек"
-        }
-        val fit = com.example.loranav.core.RssiCalibrationWizard.fit(calPoints)
-        if (fit == null) return "Недостаточно данных для регрессии"
-        if (!fit.plausible) {
+    fun calibratePoint(distM: Double, rssiDb: Double) {
+        scope.launch {
+            val p = com.example.loranav.core.RssiCalibrationWizard.Point(distM, rssiDb)
+            calPoints += p
+            val byDist = calPoints.groupBy { it.distM }
+            val ready = byDist.count { it.value.size >= com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT }
+            if (ready < 2) {
+                toast(
+                    "ТОЧКА ${"%.0f".format(distM)} М: ${byDist[distM]?.size ?: 0}/" +
+                        "${com.example.loranav.core.RssiCalibrationWizard.MIN_SAMPLES_PER_POINT} — нужно ≥2 разных точек",
+                )
+                return@launch
+            }
+            val fit = com.example.loranav.core.RssiCalibrationWizard.fit(calPoints)
+            if (fit == null) {
+                toast("Недостаточно данных для регрессии")
+                return@launch
+            }
+            if (!fit.plausible) {
+                calPoints.clear()
+                toast("РЕГРЕССИЯ НЕДОСТОВЕРНА (n=${"%.1f".format(fit.n)}) — сбросьте точки и повторите")
+                return@launch
+            }
+            engine.calibration.rssi1m = fit.rssi1m
+            engine.calibration.n = fit.n
+            engine.calibration.sigmaR = fit.sigmaR
+            // G4: мастер калибровки завершён — Δ-тест теперь валиден.
+            engine.calibration.isCalibrated = true
+            /* T3.3: единственный источник, которому Δ-тест имеет право блокировать
+               GO_TO — FIELD_FIT: здесь измерены и rssi1m, и наклон n, и σ_r
+               (регрессия по точкам 10/30/100 м). */
+            engine.calibration.calibrationSource =
+                com.example.loranav.core.RssiCalibration.Source.FIELD_FIT
             calPoints.clear()
-            return "РЕГРЕССИЯ НЕДОСТОВЕРНА (n=${"%.1f".format(fit.n)}) — сбросьте точки и повторите"
+            toast(
+                "КАЛИБРОВКА: rssi1m=${"%.1f".format(fit.rssi1m)} дБм, n=${"%.2f".format(fit.n)}, " +
+                    "σ=${"%.1f".format(fit.sigmaR)} дБ — сохранено",
+            )
         }
-        engine.calibration.rssi1m = fit.rssi1m
-        engine.calibration.n = fit.n
-        engine.calibration.sigmaR = fit.sigmaR
-        // G4: мастер калибровки завершён — Δ-тест теперь валиден.
-        engine.calibration.isCalibrated = true
-        /* T3.3: единственный источник, которому Δ-тест имеет право блокировать
-           GO_TO — FIELD_FIT: здесь измерены и rssi1m, и наклон n, и σ_r
-           (регрессия по точкам 10/30/100 м). */
-        engine.calibration.calibrationSource =
-            com.example.loranav.core.RssiCalibration.Source.FIELD_FIT
-        calPoints.clear()
-        return "КАЛИБРОВКА: rssi1m=${"%.1f".format(fit.rssi1m)} дБм, n=${"%.2f".format(fit.n)}, σ=${"%.1f".format(fit.sigmaR)} дБ — сохранено"
     }
 
     /** Точки текущей сессии калибровки (сбрасываются после fit). */
@@ -637,19 +834,31 @@ class NavigatorService : Service() {
             ?.maxByOrNull { it.name }
     }
 
+    /** A7: момент последнего пуша UI из samples.collect — рейт-лимит коалесцирования. */
+    private var lastSamplePushMs = 0L
+
     private fun wireFlows() {
         scope.launch {
             link.samples.collect { sample ->
                 engine.onSample(sample)
                 // T1.6: JSONL — только пакеты выбранного маяка; сырые поля
                 // пакета + снимок контекста движка. Пишется и при выключенном
-                // экране (FGS живёт, scope Main.immediate не блокируется —
-                // запись внутри launch(IO)).
+                // экране (FGS живёт — запись внутри launch(IO)).
                 if (sample.nodeNum.toLong() == engine.selectedNode) logPacket(sample)
-                // «Моя позиция» — ТОЛЬКО GPS/A-GPS телефона (startGps → engine.onOwnFix).
-                // Позиция mesh-узла сюда НЕ подмешивается: она перезаписывала реальный
-                // фикс телефона координатами пеленгатора, и позиция «прыгала».
-                pushUiState()
+                /* A7: коалесцирование pushUiState. В сети ~60 узлов — пакеты
+                   идут пачками; полный onState с JSON узлов на КАЖДЫЙ пакет —
+                   лишняя нагрузка и на main, и на JS (каждый onState — это
+                   evaluateJavascript с полным деревом). Пушим значимое:
+                   пакет выбранного маяка СРАЗУ (его уровень нужен на ходу),
+                   остальное — не чаще раза в 500 мс. Свежесть списков узлов
+                   обеспечивают onlineNodes/allNodes-коллекторы ниже. */
+                val nowMs = System.currentTimeMillis()
+                if (sample.nodeNum.toLong() == engine.selectedNode ||
+                    nowMs - lastSamplePushMs >= UI_PUSH_MIN_INTERVAL_MS
+                ) {
+                    lastSamplePushMs = nowMs
+                    pushUiState()
+                }
             }
         }
         scope.launch {
@@ -908,7 +1117,9 @@ class NavigatorService : Service() {
             val minDist = if (provider == LocationManager.GPS_PROVIDER) 0f else 10f
             try {
                 @Suppress("DEPRECATION")
-                lm.requestLocationUpdates(provider, minTime, minDist, listener)
+                // C3: GPS-колбэки доставляем НА engineHandler — engine.onOwnFix
+                // мутит движок, а он живёт на engine-thread (инвариант C).
+                lm.requestLocationUpdates(provider, minTime, minDist, listener, engineHandler.looper)
                 subscribed = true
                 Log.i(TAG, "gps: подписка $provider ok")
             } catch (t: Throwable) {
@@ -930,7 +1141,11 @@ class NavigatorService : Service() {
         for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
             try {
                 @Suppress("DEPRECATION")
-                lm.getLastKnownLocation(provider)?.let { listener.onLocationChanged(it) }
+                // getLastKnownLocation — мгновенный снимок; колбэк зовём на
+                // engineHandler, чтобы onOwnFix остался на потоке движка.
+                lm.getLastKnownLocation(provider)?.let { l ->
+                    engineHandler.post { listener.onLocationChanged(l) }
+                }
             } catch (_: Throwable) {
             }
         }
@@ -984,7 +1199,26 @@ class NavigatorService : Service() {
     }
 
     private fun toast(msg: String) {
-        runCatching { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        /* C3: toast зовётся и с engine-thread (скан BLE, grip, FGS-ошибки) —
+           Toast обязан показываться с main-looper. */
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    /**
+     * C3: слепой режим («ПОИСК БЕЗ КООРДИНАТ») — единственная точка входа
+     * для мутации engine.blindMode с main-потока Activity. Раньше Bridge
+     * дёргал svc.engine.setBlindMode напрямую с main — гонка с engine-thread.
+     * @param arg пустой — toggle; "1"/"true"/"0"/"false" — явная установка.
+     */
+    fun toggleBlindMode(arg: String) {
+        scope.launch {
+            val on = if (arg.isBlank()) !engine.blindMode else arg == "1" || arg == "true"
+            engine.setBlindMode(on)
+            Log.d(TAG, "🧭 blindToggle -> $on")
+            toast(if (on) "Поиск без координат: ВКЛ" else "Поиск без координат: ВЫКЛ")
+        }
     }
 
     companion object {
@@ -1011,5 +1245,20 @@ class NavigatorService : Service() {
 
         /** T3.3.3: громкость тонов 0..100 — улица/ветер, нужна максимальная слышимость. */
         private const val TONE_VOLUME_PERCENT = 100
+
+        /** A7: минимальный интервал пуша UI из потока пакетов (коалесцирование), мс. */
+        private const val UI_PUSH_MIN_INTERVAL_MS = 500L
+
+        /** C2: минимальный интервал кадра компаса в движок (≈15 Гц), мс. */
+        private const val HEADING_MIN_INTERVAL_MS = 66L
+
+        /** C2: рейт-лимит строки лога компаса, мс. */
+        private const val COMPASS_LOG_INTERVAL_MS = 2_000L
+
+        /** C2: зазор событий сенсора дольше — лог «compass-gap», мс. */
+        private const val COMPASS_GAP_LOG_MS = 500L
+
+        /** C2: возраст кэша магнитного склонения до пересчёта, мс. */
+        private const val DECLINATION_REFRESH_MS = 60_000L
     }
 }

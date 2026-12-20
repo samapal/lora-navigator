@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
@@ -302,16 +303,176 @@ class CoreMathTest {
         }
     }
 
-    /** AxisHold.reset() действительно обнуляет состояние. */
+    // ── B1: проекционный выбор оси (новая семантика) ────────────────────────
+    // Oсь выбирается по величине ГОРИЗОНТАЛЬНЫХ проекций осей корпуса,
+    // а не по |R[8]|. Legacy-тесты chooseFlatAxis ниже помечены адаптацией:
+    // сама функция @Deprecated, но семантика у неё прежняя — тесты живы.
+
+    /**
+     * Матрица поворота R = Rx(tilt)·Rz(az): наклон вокруг X на tilt,
+     * азимут Y = azGrad. Oсь +Y корпуса: projY = cos(tilt);
+     * ось −Z: projZ = |sin(tilt)|.
+     */
+    private fun tiltMatrix(tiltDeg: Double, azDeg: Double = 30.0): FloatArray {
+        val t = Math.toRadians(tiltDeg)
+        val a = Math.toRadians(azDeg)
+        val st = sin(t); val ct = cos(t); val sa = sin(a); val ca = cos(a)
+        return floatArrayOf(
+            ca.toFloat(), sa.toFloat(), 0f,
+            (-st * sa).toFloat(), (ct * ca).toFloat(), -st.toFloat(),
+            (ct * sa).toFloat(), (st * ca).toFloat(), ct.toFloat(),
+        )
+    }
+
+    /** T1: наклон 80°, prev=flat → проекционный chooser возвращает vertical (нет latch). */
+    @Test
+    fun projectionChooserSteepTiltGoesVertical() {
+        val m = tiltMatrix(80.0)
+        val projY = hypot(m[1].toDouble(), m[4].toDouble())
+        val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+        assertFalse(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true))
+    }
+
+    /** T2: наклон 20°, prev=vertical → flat. */
+    @Test
+    fun projectionChooserShallowTiltGoesFlat() {
+        val m = tiltMatrix(20.0)
+        val projY = hypot(m[1].toDouble(), m[4].toDouble())
+        val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+        assertTrue(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false))
+    }
+
+    /** T3: projY ≈ projZ (полоса ×1.15) → держит prev (наклон ~45°). */
+    @Test
+    fun projectionChooserHoldsInHysteresisBand() {
+        val m = tiltMatrix(45.0)
+        val projY = hypot(m[1].toDouble(), m[4].toDouble())
+        val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+        assertTrue("почти равные проекции держат prev", projY < projZ * 1.15 && projZ < projY * 1.15)
+        assertTrue(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true))
+        assertFalse(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false))
+    }
+
+    /**
+     * T4 (property): 500 случайных поворотов — max(projY, projZ) ≥ √0.5 ≈ 0.707
+     * ВСЕГДА (ортогональные колонки матрицы поворота): выбранная ось всегда
+     * хорошо обусловлена, залипание на оси с нулевой проекцией невозможно.
+     */
+    @Test
+    fun projectionPropertyChosenAxisAlwaysWellConditioned() {
+        val rnd = java.util.Random(42)
+        var prev = true
+        repeat(500) {
+            val m = tiltMatrix(rnd.nextDouble(0.0, 180.0), rnd.nextDouble(0.0, 360.0))
+            val projY = hypot(m[1].toDouble(), m[4].toDouble())
+            val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+            val chosen = AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev)
+            val chosenProj = if (chosen) projY else projZ
+            // Свойство из KDoc: max(projY, projZ) ≥ √0.5 ВСЕГДА (ортогональные
+            // колонки) → выбранная ось всегда хотя бы так же хороша, как
+            // лучшая из двух (в полосе гистерезиса держим prev — он может
+            // быть не-лучшим, но тоже ≥ 0.707).
+            val best = maxOf(projY, projZ)
+            assertTrue(
+                "максимальная проекция плоха: $best < 0.70",
+                best >= (0.707 - 1e-6),
+            )
+            assertTrue(
+                "выбранная ось хуже допустимого: ${chosenProj} < 0.70",
+                chosenProj >= (best / AzimuthEstimator.PROJECTION_HYSTERESIS - 1e-6),
+            )
+            prev = chosen
+        }
+    }
+
+    /** T5: gripOverride=true/false форсирует ось независимо от проекций. */
+    @Test
+    fun gripOverrideForcesAxis() {
+        // Наклон 80°, азимут 0° — авто выбрал бы −Z, но override="flat" держит +Y.
+        val m = tiltMatrix(80.0, azDeg = 0.0)
+        val hold = AzimuthEstimator.AxisHold().apply { gripOverride = true }
+        val az = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, 0L, emaTauMs = 0.0)
+        assertTrue("override flat держит ось +Y", hold.flatAxis)
+        // При az=0 ось +Y смотрит на север: az ≈ 0 (проекция (0, cos tilt) → atan2 = 0).
+        assertTrue("азимут по +Y ≈ 0°, получен $az", abs(az) < 5.0 || az > 355.0)
+        // Переключаем на −Z: ось ДРУГАЯ (при az=30 наклонной матрице −Z даёт
+        // другой азимут), но здесь важно лишь, что override его форсирует.
+        hold.gripOverride = false
+        val az2 = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, 100L, emaTauMs = 0.0)
+        assertFalse("override chest держит ось −Z", hold.flatAxis)
+        // При az=0, tilt=80°: −Z ≈ (0, −sin tilt·0… ) → atan2(east,north),
+        // east = −R[2] = 0, north = −R[5] = sin tilt > 0 → az2 ≈ 0 тоже.
+        // Проверяем главное: ось переключена, и вывод детерминирован.
+        assertEquals(
+            "−Z при az=0: north=−R[5]=sin80°, east=−R[2]=0 → atan2(0,+)=0°",
+            0.0, az2, 1.0,
+        )
+        // А при az=90° оси расходятся явно (разные ответы) — контрольная точка.
+        val m90 = tiltMatrix(80.0, azDeg = 90.0)
+        val holdF = AzimuthEstimator.AxisHold().apply { gripOverride = true }
+        val azF = AzimuthEstimator.trueAzimuthHeld(m90, 0.17f, 0.0, holdF, 0L, emaTauMs = 0.0)
+        assertTrue("+Y при az=90 смотрит на восток, получен $azF", abs(azF - 90.0) < 5.0)
+        val holdV = AzimuthEstimator.AxisHold().apply { gripOverride = false }
+        val azV = AzimuthEstimator.trueAzimuthHeld(m90, 0.17f, 0.0, holdV, 0L, emaTauMs = 0.0)
+        assertTrue(
+            "−Z при az=90 ≠ +Y (разные оси): $azF vs $azV",
+            abs(((azV - azF + 540.0) % 360.0) - 180.0) > 10.0,
+        )
+    }
+
+    /** T6: монотонная серия nowMs → EMA сходится к цели; nowMs < lastMs → сырой az. */
+    @Test
+    fun smoothAzimuthMonotonicAndBackwardsTime() {
+        val hold = AzimuthEstimator.AxisHold()
+        // Сходимость: 15 Гц поток к цели 90° — через 1.5 с остаток < 1°.
+        var t = 0L
+        var out = 0.0
+        repeat(23) { // 15 Гц × 1.5 с
+            out = AzimuthEstimator.smoothAzimuth(90.0, hold, t, 300.0)
+            t += 66L
+        }
+        assertTrue("EMA сошлась, получено $out", abs(out - 90.0) < 1.0)
+        // Прыжок времени назад: принимает сырой az, EMA не замораживает.
+        val back = AzimuthEstimator.smoothAzimuth(45.0, hold, t - 1_000L, 300.0)
+        assertEquals("nowMs<lastMs → сырой az", 45.0, back, 0.001)
+        // Следующий кадр (время впереди) снова сглаживает от нового состояния.
+        val next = AzimuthEstimator.smoothAzimuth(45.0, hold, t, 300.0)
+        assertEquals(45.0, next, 0.001)
+    }
+
+    /**
+     * T7 (регрессия симптома «сдвиг на 45°»): цель скакнула на 45°, поток
+     * 15 Гц с монотонным временем — через ≤1.5 с |smoothed−цель| ≤ 2°.
+     */
+    @Test
+    fun smoothAzimuthCatches45DegJumpWithin15s() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(100.0, hold, 0L, 300.0)
+        var t = 66L
+        var out = 100.0
+        repeat(23) {
+            out = AzimuthEstimator.smoothAzimuth(145.0, hold, t, 300.0)
+            t += 66L
+        }
+        assertTrue("догон за 1.5 с, получено $out", abs(out - 145.0) <= 2.0)
+    }
+
+    /** AxisHold.reset() действительно обнуляет состояние (gripOverride — нет). */
     @Test
     fun axisHoldResetClearsState() {
         val hold = AzimuthEstimator.AxisHold()
+        hold.gripOverride = true
         AzimuthEstimator.smoothAzimuth(123.0, hold, 500L, 300.0)
         hold.reset()
         assertNull(hold.smoothedDeg)
         assertEquals(0L, hold.lastMs)
         assertTrue(hold.flatAxis)
+        assertTrue("gripOverride — решение пользователя, reset не трогает", hold.gripOverride == true)
     }
+
+    // ── Legacy-тесты выбора оси по |R[8]| (chooseFlatAxis @Deprecated) ──────
+    // Семантика legacy-функции НЕ менялась — тесты остаются как регрессия
+    // совместимости; новая ось выбирается по проекции (см. T1–T5 выше).
 
     // ── GradientTracker: пространственное окно ──────────────────────
 

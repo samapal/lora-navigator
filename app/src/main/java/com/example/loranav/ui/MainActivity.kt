@@ -15,8 +15,11 @@ import android.hardware.SensorManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
+import android.view.Choreographer
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -51,21 +54,19 @@ private const val TAG = "MainActivity"
  * UI остаётся веб-прототипом (карта, компас, шкала сигнала); вся тяжёлая
  * работа — BLE/USB, GPS, движок пеленга — в foreground-сервисе.
  */
-class MainActivity : AppCompatActivity(), SensorEventListener {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
     private var service: NavigatorService? = null
     private var bound = false
-    private var sensorManager: SensorManager? = null
-    private var rotationSensor: Sensor? = null
 
     /**
      * Аппаратно ли fusion (TYPE_ROTATION_VECTOR: аксель+гироскоп+магнитометр).
      * У GAME_ROTATION_VECTOR магнитометра нет — азимут дрейфует и НЕ привязан
      * к северу: пеленг по нему недостоверен, помечаем advice в UI.
+     * C2: сервис определяет сам; флаг передаётся в сервис заранее (T1.5).
      */
     private var fusionSensorIsGame = false
-    private var lastSentHeadingMs = 0L
 
     /* ── Офлайн-карты (Block 05): изолированный модуль maps ──
        Логика блоков 01–04 не зависит от этих полей. */
@@ -104,7 +105,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     service?.heading?.collect { deg ->
-                        postToWeb("window.LN&&LN.setNativeHeading(${"%.1f".format(deg)})")
+                        // A1: БЕЗ %.format — на ru-локали даёт «287,3» →
+                        // LN.setNativeHeading(287,3): дробь теряется. Double.toString
+                        // всегда с точкой — локаль-безопасно.
+                        postToWeb("window.LN&&LN.setNativeHeading($deg)")
                     }
                 }
             }
@@ -130,15 +134,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         web.settings.domStorageEnabled = true
         web.setBackgroundColor(0xFF0A0E0A.toInt())
         web.addJavascriptInterface(Bridge(), "Android")
-        web.webViewClient = WebViewClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // Фаза 0: JS-диагностика (raf-gap, visibilitychange) включается
+                // ТОЛЬКО в debug-сборке (BuildConfig.DEBUG — флаг приложения,
+                // не типа сборки ROM).
+                if (com.example.loranav.BuildConfig.DEBUG) {
+                    view?.evaluateJavascript("window.LN_DEBUG=true", null)
+                }
+            }
+        }
         web.loadUrl("file:///android_asset/lora-navigator.html")
         setContentView(web)
 
-        // Компас: ROTATION_VECTOR (аппаратный fusion магнитометра+гироскопа).
-        // GAME_ROTATION_VECTOR — только как fallback, с пометкой «пеленг недостоверен».
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val rv = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        rotationSensor = rv ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        // C2: компас слушается В СЕРВИСЕ (нав-engine, живёт пока жив сервис).
+        // Здесь только узнаём тип fusion-сенсора и передаём его сервису заранее.
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val rv = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         fusionSensorIsGame = rv == null
         // T1.5: тип сенсораизвестен до bind — сервис принимает его заранее.
         service?.setRotationFusionIsGame(fusionSensorIsGame)
@@ -182,14 +195,60 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
-        rotationSensor?.let {
-            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
-        }
+        // C2: регистрация сенсора — в сервисе; здесь только диагностика кадров.
+        frameDiagStart()
     }
 
     override fun onPause() {
         super.onPause()
-        sensorManager?.unregisterListener(this)
+        frameDiagStop()
+    }
+
+    // ── Фаза 0: диагностика просадок кадров main-треда (Choreographer) ─────
+    // Под нагрузкой BLE-пакетов main застревает: сенсорные события и rAF
+    // WebView тормозят вместе. Логируем раз в 2 с и ТОЛЬКО при skips>10 —
+    // сама диагностика не должна шуметь под нагрузкой. Только в debug-сборке.
+    private var frameDiagActive = false
+    private var frameDiagFrames = 0
+    private var frameDiagLastWindowMs = 0L
+
+    private val frameDiagCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!frameDiagActive) return
+            frameDiagFrames++
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    /** Раз в 2 с: сколько кадров не пришло за окно (оценка от 60 Гц). */
+    private val frameDiagTicker: Runnable = object : Runnable {
+        override fun run() {
+            if (!frameDiagActive) return
+            val now = android.os.SystemClock.uptimeMillis()
+            val windowMs = now - frameDiagLastWindowMs
+            val expected = (windowMs / 1000L * 60L).toInt()
+            val skips = (expected - frameDiagFrames).coerceAtLeast(0)
+            if (skips > 10) {
+                Log.w(TAG, "frames: skips=$skips за ${windowMs} мс (main-thread jank)")
+            }
+            frameDiagFrames = 0
+            frameDiagLastWindowMs = now
+            Handler(Looper.getMainLooper()).postDelayed(frameDiagTicker, 2_000L)
+        }
+    }
+
+    private fun frameDiagStart() {
+        if (!com.example.loranav.BuildConfig.DEBUG || frameDiagActive) return
+        frameDiagActive = true
+        frameDiagFrames = 0
+        frameDiagLastWindowMs = android.os.SystemClock.uptimeMillis()
+        Choreographer.getInstance().postFrameCallback(frameDiagCallback)
+        Handler(Looper.getMainLooper()).postDelayed(frameDiagTicker, 2_000L)
+    }
+
+    private fun frameDiagStop() {
+        frameDiagActive = false
+        Choreographer.getInstance().removeFrameCallback(frameDiagCallback)
     }
 
     override fun onDestroy() {
@@ -204,100 +263,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         super.onDestroy()
     }
 
-    // ── Компас ──────────────────────────────────────────────────────────────
-
-    private val rotationMatrix = FloatArray(9)
-    private var lastLat: Double? = null
-    private var lastLon: Double? = null
-
-    /* T1.5: AxisHold переехал в NavigatorService — состояние компаса
-       переживает пересоздание Activity. */
-    /**
-     * Последняя УСПЕШНО вычисленная склонение, градусы.
-     * Кэшируется намеренно: раньше при пропадании GPS-фикса склонение
-     * схлопывалось в 0.0, и азимут прыгал на ~11° (средняя полоса России),
-     * а потом возвращался — на «моргающем» GPS это выглядело как сбой компаса.
-     * Склонение меняется на ~0.1°/год, так что устаревание его не пугает.
-     */
-    private var cachedDeclination: Double? = null
-
-    /** Точность fusion-датчика из onAccuracyChanged (SENSOR_STATUS_*); null — неизвестно. */
-    private var rotationAccuracy: Int? = null
-
-    /** Момент последней строки лога компаса — рейт-лимит диагностики шага 0. */
-    private var lastCompassLogMs = 0L
-
-    override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR &&
-            event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR
-        ) return
-        SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-
-        // Истинный азимут оси корпуса с поправкой на магнитное склонение.
-        // Склонение считаем от последней известной позиции (fix GPS) и КЭШИРУЕМ:
-        // пропал фикс — продолжаем по последней, а не обнуляем (прыжок ~11°).
-        val pos = service?.engine?.own
-        if (pos != null) { lastLat = pos.lat; lastLon = pos.lon }
-        val lat = lastLat; val lon = lastLon
-        val declination = if (lat != null && lon != null) {
-            runCatching {
-                GeomagneticField(
-                    lat.toFloat(), lon.toFloat(), 0f, System.currentTimeMillis(),
-                ).declination.toDouble()
-            }.getOrNull()?.also { cachedDeclination = it } ?: cachedDeclination ?: 0.0
-        } else cachedDeclination ?: 0.0
-
-        /* T1.5: расчёт азимута (гистерезис оси + угловой EMA) живёт В СЕРВИСЕ —
-           состояние компаса переживает пересоздание Activity. Здесь только
-           форвард сырой матрицы; рейт-лимит ~15 Гц остаётся на стороне Activity. */
-        val absR8 = kotlin.math.abs(rotationMatrix[8])
-        val now = System.currentTimeMillis()
-        if (now - lastSentHeadingMs >= HEADING_MIN_INTERVAL_MS) {
-            lastSentHeadingMs = now
-            service?.onRotationMatrix(rotationMatrix.copyOf(), absR8, declination, now)
-            // Шаг 0 диагностики: какой сенсор, точность, наклон.
-            // Log.w — на MIUI/LineageOS debug-логи режутся политикой прошивки.
-            if (now - lastCompassLogMs >= COMPASS_LOG_INTERVAL_MS) {
-                lastCompassLogMs = now
-                val raw = service?.engine?.headingDeg
-                Log.w(
-                    TAG,
-                    "compass: az=${raw?.let { "%.1f".format(it) } ?: "—"} " +
-                        "absR8=${"%.2f".format(absR8)} " +
-                        "game=$fusionSensorIsGame acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)}",
-                )
-            }
-        }
-    }
-
-    /**
-     * Точность fusion-датчика. Раньше была заглушкой `= Unit`: при
-     * SENSOR_STATUS_LOW / UNRELIABLE (размагниченный магнитометр, железо рядом)
-     * курс продолжал выглядеть достоверным. Теперь точность доходит до движка
-     * и участвует в `compassUntrusted`.
-     */
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        if (sensor?.type != Sensor.TYPE_ROTATION_VECTOR &&
-            sensor?.type != Sensor.TYPE_GAME_ROTATION_VECTOR
-        ) return
-        rotationAccuracy = accuracy
-        service?.setRotationAccuracy(accuracy)
-        Log.w(
-            TAG,
-            "compass accuracy: $accuracy " +
-                when (accuracy) {
-                    SensorManager.SENSOR_STATUS_UNRELIABLE -> "(UNRELIABLE — курсу не верим)"
-                    SensorManager.SENSOR_STATUS_ACCURACY_LOW -> "(LOW — нужна калибровка «восьмёрка»)"
-                    SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> "(MEDIUM)"
-                    SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> "(HIGH)"
-                    else -> ""
-                },
-        )
-        /* T1.5: дубль setHeading убран — точность хранится в сервисе
-           (setRotationAccuracy) и подмешается на следующем кадре сенсора. */
-    }
-
-    // ── Наблюдение за состоянием сервиса → WebView ─────────────────────────
+    /* C2: весь sensor-код (регистрация, onSensorChanged/onAccuracyChanged, расчёт склонения, рейт-лимит) переехал в NavigatorService: курс живёт, пока жив сервис (экран выключен / Activity на паузе — engine.headingDeg продолжает обновляться, scan-бины копятся, сонификация слышна). Здесь остались только коллекторы heading/uiState. */    // ── Наблюдение за состоянием сервиса → WebView ─────────────────────────
 
     private fun observeService() {
         val svc = service ?: return
@@ -557,15 +523,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "pingAll" -> service?.pingAllNodes()
                     "scan360Start" -> service?.startScan360()
                     "scan360Stop" -> service?.stopScan360()
-                    // «ПОИСК БЕЗ КООРДИНАТ»: arg = "1"/"0"/"" (toggle). Включает
-                    // слепой режим — азимут по сигналу/сканам, GPS маяка игнорируется.
-                    "blindToggle" -> {
-                        val svc = service ?: return@runOnUiThread
-                        val on = if (arg.isBlank()) !svc.engine.blindMode else arg == "1" || arg == "true"
-                        svc.engine.setBlindMode(on)
-                        Log.d(TAG, "🧭 blindToggle -> $on")
-                        toast(if (on) "Поиск без координат: ВКЛ" else "Поиск без координат: ВЫКЛ")
-                    }
+                    // «ПОИСК БЕЗ КООРДИНАТ»: arg = "1"/"0"/"" (toggle).
+                    // C3: через сервис — мутация engine.blindMode на engine-thread.
+                    "blindToggle" -> service?.toggleBlindMode(arg)
                     "calibrate" -> {
                         // arg = "rssi1m,n"
                         val parts = arg.split(",")
@@ -575,31 +535,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             if (r1 != null && n != null) service?.setCalibration(r1, n)
                         }
                     }
+                    /* B2: ручной override хвата компаса: arg = "auto"/"flat"/"chest".
+                       Авто-выбор по проекциям может уступать известной геометрии
+                       крепления пеленгатора — тогда фиксируем ось явно. */
+                    "grip" -> service?.setGripOverride(arg)
                     // Мастер полевой калибровки: arg = "distM,rssi" —
-                    // замер на точке; после ≥2 точек МНК даёт (rssi1m, n, σ)
+                    // замер на точке; после ≥2 точек МНК даёт (rssi1m, n, σ).
+                    // C3: fire-and-forget — результат покажет toast() из сервиса.
                     "calibratePoint" -> {
                         val parts = arg.split(",")
                         val d = parts.getOrNull(0)?.toDoubleOrNull()
                         val r = parts.getOrNull(1)?.toDoubleOrNull()
                         val svc = service
                         if (d != null && r != null && svc != null) {
-                            val msg = svc.calibratePoint(d, r)
-                            toast(msg)
+                            svc.calibratePoint(d, r)
                         }
                     }
                     /* T3.3: однотап-калибровка «Я в 10 м от маяка, лицом к нему».
                        arg пустой — начать сбор; "0"/"cancel" — отменить.
-                       Пакеты копятся в движке, результат применяется сам. */
+                       C3: fire-and-forget — результат через toast() из сервиса. */
                     "oneTapCalibrate" -> {
                         val svc = service
                         if (svc != null) {
-                            val msg = if (arg == "0" || arg == "cancel") {
+                            if (arg == "0" || arg == "cancel") {
                                 svc.cancelOneTapCalibration()
-                                "ОДНОТАП: отменено"
                             } else {
                                 svc.beginOneTapCalibration()
                             }
-                            toast(msg)
                         }
                     }
                     /* T3.3.3: сонификация — выключение/включение кнопкой.
@@ -814,5 +776,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         /** Рейт-лимит строки лога компаса (шаг 0 диагностики), мс. */
         private const val COMPASS_LOG_INTERVAL_MS = 2_000L
+
+        /** Фаза 0: зазор событий сенсора дольше — лог «compass-gap», мс. */
+        private const val COMPASS_GAP_LOG_MS = 500L
     }
 }

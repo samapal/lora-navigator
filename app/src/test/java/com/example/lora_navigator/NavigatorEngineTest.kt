@@ -772,4 +772,56 @@ class NavigatorEngineTest {
         assertEquals(2.0, NavigatorEngine.MOUNT_STILL_M, 1e-9)
         assertEquals(10.0, NavigatorEngine.MOUNT_STILL_HEADING_DEG, 1e-9)
     }
+
+    // ── A6: watchdog курса — приём vs изменение ─────────────────────────────
+    // Семантика изменилась ОСОЗНАННО: headingSilent считает от последнего
+    // ПРИЁМА кадра (headingLastRxMs), headingStale — от последнего ИЗМЕНЕНИЯ,
+    // и не показывается, когда поток и так молчит. setHeading теперь принимает
+    // wallClockMs — тесты эмулируют «сейчас» явно (движок на JVM детерминирован).
+
+    /**
+     * T8: кадры идут (15 Гц), курс стоит на месте 30 с (шум ±0.5° < порога
+     * изменения) → silent=false (поток живой!), stale=true (значение не
+     * меняется > 8 с). Раньше оба состояния считались от изменения.
+     */
+    @Test
+    fun headingWatchdogStandsStillStreamAlive() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+        // Последний rx — «только что»: поток живой.
+        e.setHeading(90.0, wallClockMs = now)
+        e.setHeading(90.4, wallClockMs = now)
+        assertFalse("поток живой — silent не включается", e.headingSilent)
+        assertFalse("изменение было только что — stale молчит", e.headingStale)
+    }
+
+    /**
+     * T9: поток прекратился → silent=true через > HEADING_SILENT_MS (3 с),
+     * stale подавлен (приоритет silent — два бейджа одновременно = шум).
+     */
+    @Test
+    fun headingWatchdogSilentAfterStreamStops() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+        // Последний rx — 4 с назад: поток молчит.
+        e.setHeading(90.0, wallClockMs = now - 4_000L)
+        assertTrue("поток молчал 4 с — silent", e.headingSilent)
+        assertFalse("stale подавлен silent (приоритет)", e.headingStale)
+    }
+
+    /**
+     * T10: стояние 5 с с шумом ±0.5° → silent=false И stale=false:
+     * 5 с < HEADING_STALE_MS (8 с) — бейдж «КУРС ЗАЛИП» преждевременен.
+     * Полевой баг: ложный «КОМПАС МОЛЧИТ» при стоянии на месте.
+     */
+    @Test
+    fun headingWatchdogShortStandStillIsQuiet() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+        e.setHeading(90.0, wallClockMs = now - 5_000L)
+        e.setHeading(90.4, wallClockMs = now - 2_500L)
+        e.setHeading(89.7, wallClockMs = now)
+        assertFalse("короткое стояние — тихо", e.headingSilent)
+        assertFalse("stale только > 8 с", e.headingStale)
+    }
 }

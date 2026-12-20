@@ -93,23 +93,36 @@ class NavigatorEngine {
         private set
 
     /**
+     * Момент последнего ПРИЁМА кадра азимута (wall-clock, мс); 0 — кадров не было.
+     * A6: watchdog «молчит ли поток» считает ОТ ПРИЁМА, а не от изменения:
+     * прежняя версия мерла оба состояния от headingLastChangeMs и кричала
+     * «ПОТОК КОМПАСА ОСТАНОВИЛСЯ» при честном стоянии на месте (шум ±0.5°
+     * не меняет значение > HEADING_CHANGE_DEG — и «молчание» включалось само).
+     */
+    var headingLastRxMs: Long = 0L
+        private set
+
+    /**
      * Азимут залип: поток идёт, но значение не меняется дольше [HEADING_STALE_MS].
      * Условия движения (speedMps) тут НЕТ намеренно: при «моргающем» GPS
      * скорость нулевая ровно тогда, когда подсказка нужнее всего, а поворот на
      * месте — основной сценарий пеленга и даёт speed = 0 всегда.
+     * A6: stale НЕ показываем, когда поток и так молчит (silent приоритетнее):
+     * два бейджа одновременно — шум.
      */
     val headingStale: Boolean
-        get() = headingLastChangeMs > 0 &&
+        get() = headingLastRxMs > 0 && !headingSilent &&
             System.currentTimeMillis() - headingLastChangeMs > HEADING_STALE_MS
 
     /**
      * Азимут вообще не поступал дольше [HEADING_SILENT_MS] мс — поток сенсора
      * остановился (listener отвязан, приложение свёрнуто). UI держит последнее
      * значение, и «курс липнет» выглядит как достоверный пеленг.
+     * A6: считается от последнего ПРИЁМА кадра ([headingLastRxMs]).
      */
     val headingSilent: Boolean
-        get() = headingLastChangeMs > 0 &&
-            System.currentTimeMillis() - headingLastChangeMs > HEADING_SILENT_MS
+        get() = headingLastRxMs > 0 &&
+            System.currentTimeMillis() - headingLastRxMs > HEADING_SILENT_MS
 
     /** Курсу нельзя верить: нет магнитометра ИЛИ точность ниже порога. */
     val compassUntrusted: Boolean
@@ -592,13 +605,24 @@ class NavigatorEngine {
      * @param fusionIsGame true — сенсор GAME_ROTATION_VECTOR (нет магнитометра,
      *   курс не привязан к северу вообще)
      * @param accuracy     SENSOR_STATUS_* от onAccuracyChanged; null — не сообщалась
+     * @param wallClockMs  wall-clock время (System.currentTimeMillis), мс.
+     *   Таблица часов проекта: все watchdog'и курса ЖИВУТ НА WALL-CLOCK;
+     *   монотонное event.timestamp сюда передавать ЗАПРЕЩЕНО. Параметр
+     *   вынесен для тестируемости (эмуляция «сейчас» в юнит-тестах).
      */
-    fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
-        val now = System.currentTimeMillis()
+    fun setHeading(
+        deg: Double,
+        fusionIsGame: Boolean = false,
+        accuracy: Int? = null,
+        wallClockMs: Long = System.currentTimeMillis(),
+    ) {
+        val now = wallClockMs
         val prev = headingDeg
         headingDeg = deg
         headingFusionUnreliable = fusionIsGame
         accuracy?.let { headingAccuracy = it }
+        // A6: приём кадра фиксируется КАЖДЫЙ вызов — silent считает от него.
+        headingLastRxMs = now
         // Watchdog курса: считаем «изменился» только сдвиг больше порога — иначе
         // шум ±0.5° держал бы залипший курс «свежим» навсегда.
         if (prev == null || abs(normalizeDeg(deg - prev)) > HEADING_CHANGE_DEG) {

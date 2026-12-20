@@ -7,6 +7,12 @@ android {
     namespace = "com.example.loranav"
     compileSdk = 36
 
+    // Фаза 0 диагностики: BuildConfig.DEBUG гейтит Choreographer-skips лог
+    // и инжект window.LN_DEBUG в WebView (см. MainActivity.frameDiagStart).
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "com.example.loranav"
         minSdk = 26

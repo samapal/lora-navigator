@@ -304,6 +304,10 @@ $('cmp').onclick=async function(){
   var h=function(e){var v=e.webkitCompassHeading!=null?e.webkitCompassHeading:((e.absolute||e.type==='deviceorientationabsolute')&&e.alpha!=null?360-e.alpha:null);if(v!=null){sh=(v+((screen.orientation&&screen.orientation.angle)||0)+360)%360;compassOn=true}};
   addEventListener('deviceorientationabsolute',h,true);addEventListener('deviceorientation',h,true);this.classList.add('on')};
 function wl(){try{navigator.wakeLock.request('screen').catch(function(){})}catch(e){}}document.addEventListener('click',wl,{once:true});document.addEventListener('visibilitychange',function(){if(!document.hidden)wl()});
+/* Фаза 0: доказательство/опровержение гипотезы «document.hidden глушит rAF».
+   «no window focus» в logcat НЕ означает document.hidden — пишем только факт.
+   Лог за LN_DEBUG (инжектит MainActivity в debug-сборке). */
+document.addEventListener('visibilitychange',function(){if(window.LN_DEBUG)console.warn('visibility',document.hidden,Math.round(performance.now()))});
 /* ---------- compass ---------- */
 var cv=$('cv'),cx=cv.getContext('2d');
 function fit(c){var d=devicePixelRatio||1,r=c.getBoundingClientRect(),w=Math.round(r.width*d),h=Math.round(r.height*d);if(c.width!==w||c.height!==h){c.width=w;c.height=h}return d}
@@ -319,8 +323,11 @@ function drawCompass(){
   for(a=30;a<360;a+=30){if(a%90){cx.save();cx.rotate(a*Math.PI/180);cx.translate(0,-Rr*.82);cx.fillText(a,0,0);cx.restore()}}cx.globalAlpha=1;
   cx.font='bold '+(17*d)+'px monospace';[['С',0],['В',90],['Ю',180],['З',270]].forEach(function(p){cx.save();cx.rotate(p[1]*Math.PI/180);cx.translate(0,-Rr*.74);cx.fillText(p[0],0,0);cx.restore()});cx.restore();
   cx.beginPath();cx.moveTo(0,-Rr-4*d);cx.lineTo(-7*d,-Rr-17*d);cx.lineTo(7*d,-Rr-17*d);cx.closePath();cx.fill();
-  var tg=lastAb!=null?lastAb-heading:(Date.now()/8)%360;
-  arrow+=((((tg-arrow)+540)%360)-180)*.2;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.shadowColor='#f22';cx.shadowBlur=14*d;
+  /* A3: кратчайшая дуга через angDiff (определён ниже в loop): прежняя
+     формула ломалась при (tg-arrow)<−540 (JS % со знаком) — стрелка
+     уводила в другую сторону. arrow нормализуется после каждого кадра. */
+  var tg=lastAb!=null?angDiff(lastAb,heading):(Date.now()/8)%360;
+  arrow=(arrow+angDiff(tg,arrow)*.2+360)%360;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.shadowColor='#f22';cx.shadowBlur=14*d;
   cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();
   cx.shadowBlur=0;cx.fillStyle='#050505';cx.beginPath();cx.arc(0,0,Rr*.05,0,TAU);cx.fill();cx.strokeStyle='#ff2a2a';cx.lineWidth=2*d;cx.stroke()}
 /* ---------- 3D map ---------- */
@@ -370,10 +377,21 @@ var pd=0;mv.addEventListener('touchmove',function(e){if(e.touches.length===2){va
 mv.addEventListener('touchend',function(){pd=0});
 /* ---------- loop ---------- */
 var lm=0,tr=0,lf=0;
-function frame(t){requestAnimationFrame(frame);if(document.hidden||t-lf<33)return;var dt=Math.min(.1,(t-lf)/1000);lf=t;
+/* angDiff: кратчайшая направленная дуга a−b в (−180,180]. JS % сохраняет знак,
+   поэтому простое ((a-b)+540)%360-180 ломается при (a-b)<−540 (например,
+   arrow не нормализован после длинной серии): добавляем 360 до деления. */
+function angDiff(a,b){return ((a-b)%360+540)%360-180;}
+function frame(t){requestAnimationFrame(frame);
+  /* Фаза 0: зазор rAF >200 мс при видимой странице = WebView не тиролизован
+     (оверлеи/блокировка JS-потока). Лог за LN_DEBUG — под нагрузкой не шуметь. */
+  if(window.LN_DEBUG&&lf>0&&t-lf>200&&!document.hidden)console.warn('raf-gap',Math.round(t-lf));
+  if(document.hidden||t-lf<33)return;var dt=Math.min(.1,(t-lf)/1000);lf=t;
   var fw=keys.fwd?1:keys.back?-.6:0,rot=keys.left?-1:keys.right?1:0,ab2=aim();lastAb=ab2;
-  if(auto&&A&&ab2!=null&&!geoMode){var df=((ab2-heading+540)%360)-180;rot=Math.max(-1,Math.min(1,df/25));fw=Math.abs(df)<50&&(!tgt||tgt.x==null||Math.hypot(tgt.x-me.x,tgt.y-me.y)>6)?1:0}
-  if(compassOn)heading=(heading+((((sh-heading)+540)%360)-180)*.25+360)%360;else heading=(heading+rot*100*dt+360)%360;
+  if(auto&&A&&ab2!=null&&!geoMode){var df=angDiff(ab2,heading);rot=Math.max(-1,Math.min(1,df/25));fw=Math.abs(df)<50&&(!tgt||tgt.x==null||Math.hypot(tgt.x-me.x,tgt.y-me.y)>6)?1:0}
+  /* A2: БЕЗ второго EMA — нативный AzimuthEstimator уже сглаживает (τ=300 мс).
+     Двойное EMA давало лаг, зависящий от FPS: под нагрузкой карты роза
+     догоняла курс секундами. else-ветка симулятора — не трогаем. */
+  if(compassOn)heading=sh;else heading=(heading+rot*100*dt+360)%360;
   if(A&&!geoMode){var s=60*dt*fw,h=heading*Math.PI/180;me.x=Math.max(-R,Math.min(R,me.x+Math.sin(h)*s));me.y=Math.max(-R,Math.min(R,me.y+Math.cos(h)*s));tr+=Math.abs(s);if(tr>12){tr=0;trail.push([me.x,me.y]);if(trail.length>250)trail.shift()}}
   drawCompass();if(t-lm>66){lm=t;/* Офлайн-рельеф (LN.maps): изолированный хук — при выключенном флаге renderFrame() возвращает false и drawMap() рисуется как раньше. drawMap не переопределяется, только пропускается при успехе. */if(!(window.LN&&LN.maps&&LN.maps.renderFrame&&LN.maps.renderFrame(A?A.lat0:null,A?A.lon0:null,zoom)))drawMap()}}
 requestAnimationFrame(frame);listSaved();

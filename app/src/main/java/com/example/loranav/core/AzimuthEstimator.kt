@@ -58,16 +58,30 @@ object AzimuthEstimator {
      * Границы переходной зоны |R[8]|, где |R[8]| = cos(наклон).
      *
      * ВНИМАНИЕ на направление: |R[8]| БОЛЬШЕ — телефон ГОРИЗОНТАЛЕН (ось +Y),
-     * |R[8]| МЕНЬШЕ — телефон НАКЛОНЁН/вертикален (ось −Z). Исходный порог
-     * `absR8 > 0.7` именно такой и был, гистерезис его не инвертирует:
-     *  - |R[8]| > [FLAT_HIGH] — однозначно горизонтальный хват;
-     *  - |R[8]| < [FLAT_LOW]  — однозначно вертикальный хват;
-     *  - между ними — держим предыдущий выбор.
+     * |R[8]| МЕНЬШЕ — телефон НАКЛОНЁН/вертикален (ось −Z).
+     *
+     * @deprecated B1: ось выбирается по величине ГОРИЗОНТАЛЬНЫХ проекций осей
+     * корпуса ([chooseFlatAxisByProjection]); |R[8]| — косинус наклона и не
+     * говорит, какая ось «смотрит на цель» при хвате у груди. Оставлено для
+     * логов (absR8 в «compass:») и совместимости тестов legacy-семантики.
      */
+    @Deprecated("ось выбирается по проекции; |R[8]| — только диагностика")
     const val FLAT_LOW = 0.65
 
-    /** Верхняя граница переходной зоны |R[8]| — см. [FLAT_LOW]. */
+    /**
+     * Верхняя граница переходной зоны |R[8]| — см. [FLAT_LOW].
+     * @deprecated см. [FLAT_LOW].
+     */
+    @Deprecated("ось выбирается по проекции; |R[8]| — только диагностика")
     const val FLAT_HIGH = 0.75
+
+    /**
+     * Coefficient гистерезиса проекционного выбора оси (B1): ось сменяется
+     * только когда её проекция выделяется в [PROJECTION_HYSTERESIS] раз.
+     * 1.15 ≈ 8% запас: дребезг ±5–10% на наклоне ~45° ось не роняет, но
+     * уверенный хват меняет её сразу.
+     */
+    const val PROJECTION_HYSTERESIS = 1.15
 
     /** Разрыв потока азимута, мс: после — сглаживание не применяется. */
     const val RESET_GAP_MS = 1_500L
@@ -112,11 +126,41 @@ object AzimuthEstimator {
         nowMs: Long,
         emaTauMs: Double = 300.0,
     ): Double {
-        val flat = chooseFlatAxis(absR8, hold.flatAxis)
+        /* B1: выбор оси — по величине горизонтальных проекций осей корпуса,
+           а не по |R[8]| (косинусу наклона). absR8 остаётся параметром для
+           логов/совместимости и в выборе больше не участвует. */
+        val projY = kotlin.math.hypot(rotationMatrix[1].toDouble(), rotationMatrix[4].toDouble())
+        val projZ = kotlin.math.hypot(rotationMatrix[2].toDouble(), rotationMatrix[5].toDouble())
+        val flat = hold.gripOverride ?: chooseFlatAxisByProjection(projY, projZ, hold.flatAxis)
         hold.flatAxis = flat
+        hold.projY = projY
+        hold.projZ = projZ
         val az = if (flat) flatAxisAzimuth(rotationMatrix, declinationDeg)
         else verticalAxisAzimuth(rotationMatrix, declinationDeg)
         return smoothAzimuth(az, hold, nowMs, emaTauMs)
+    }
+
+    /**
+     * B1: проекционный выбор оси хвата.
+     *
+     * Горизонтальные проекции осей корпуса на плоскость ENU:
+     *  - projY = |(R[1], R[4])| — ось +Y («куда смотрит экран сверху»);
+     *  - projZ = |(R[2], R[5])| — ось −Z («сквозь крышку», хват у груди).
+     *
+     * СВОЙСТВО (зафиксировано property-тестом): оси матрицы поворота
+     * ортогональны, поэтому max(projY, projZ) ≥ √0.5 ≈ 0.707 ВСЕГДА, при
+     * любом наклоне — выбранная ось всегда хорошо обусловлена, а залипание
+     * на оси с почти нулевой проекцией математически невозможно (в отличие
+     * от legacy-выбора по |R[8]|, где при наклоне ~45° обе оси азимутально
+     * плохи и гистерезис 0.65–0.75 мог удержать неверную — полевой офсет
+     * ~45–90°).
+     *
+     * @return true — горизонтальный хват (ось +Y)
+     */
+    fun chooseFlatAxisByProjection(projY: Double, projZ: Double, prev: Boolean): Boolean = when {
+        projY > projZ * PROJECTION_HYSTERESIS -> true
+        projZ > projY * PROJECTION_HYSTERESIS -> false
+        else -> prev
     }
 
     /**
@@ -137,15 +181,14 @@ object AzimuthEstimator {
     }
 
     /**
-     * Дискретный выбор оси с гистерезисом: в переходной зоне
-     * ([FLAT_LOW], [FLAT_HIGH]) держим [prev], пока |R[8]| не выйдет за
-     * противоположную границу.
+     * Дискретный выбор оси с гистерезисом по |R[8]| (LEGACY).
      *
-     * |R[8]| = cos(наклон): БОЛЬШЕ → телефон горизонтален (ось +Y),
-     * МЕНЬШЕ → наклонён/вертикален (ось −Z).
+     * @deprecated B1: заменён на [chooseFlatAxisByProjection]. Оставлен для
+     * существующих тестов legacy-семантики и диагностики.
      *
      * @return true — горизонтальный хват (ось +Y)
      */
+    @Deprecated("B1: ось выбирается по проекции ([chooseFlatAxisByProjection])")
     fun chooseFlatAxis(absR8: Float, prev: Boolean): Boolean = when {
         absR8.toDouble() > FLAT_HIGH -> true
         absR8.toDouble() < FLAT_LOW -> false
@@ -169,7 +212,16 @@ object AzimuthEstimator {
             hold.lastMs = nowMs
             return azDeg
         }
-        val dtMs = (nowMs - hold.lastMs).coerceAtLeast(0L)
+        /* B3: nowMs — МОНОТОННОЕ время (elapsedRealtime). Прыжок назад
+           (shouldn't happen, но при смене источника часов возможно) не должен
+           замораживать EMA: dt<0 дал бы α=0 и стрелка встала бы навсегда —
+           принимаем сырой az и перезапускаем отсчёт. */
+        if (nowMs < hold.lastMs) {
+            hold.smoothedDeg = azDeg
+            hold.lastMs = nowMs
+            return azDeg
+        }
+        val dtMs = nowMs - hold.lastMs
         if (dtMs > RESET_GAP_MS) {
             hold.smoothedDeg = azDeg
             hold.lastMs = nowMs
@@ -194,17 +246,36 @@ object AzimuthEstimator {
 
     /**
      * Состояние выбора оси и сглаживания азимута. Мутируется [trueAzimuthHeld];
-     * создаётся вызывающим кодом (в MainActivity) и живёт вместе с ним.
+     * создаётся вызывающим кодом (в сервисе) и живёт вместе с ним.
      */
     class AxisHold {
         /** Последний выбранный хват: true — горизонтальный (ось +Y). */
         var flatAxis: Boolean = true
 
+        /**
+         * B2: ручной override хвата (null = авто-выбор по проекции,
+         * true = плоский хват +Y, false = хват у груди −Z). Устанавливается
+         * командой Bridge.cmd("grip", "auto"/"flat"/"chest") — для случаев,
+         * когда геометрия крепления пеленгатора известна и авто-выбор
+         * ей проигрывает.
+         */
+        var gripOverride: Boolean? = null
+
         /** Сглаженный азимут, градусы; null — ещё не было ни одного замера. */
         var smoothedDeg: Double? = null
 
-        /** Время предыдущего замера, мс. */
+        /**
+         * Время предыдущего замера, МС — МОНОТОННОЕ (elapsedRealtime,
+         * event.timestamp/1_000_000). Wall-clock сюда передавать нельзя:
+         * подкрутка часов заморозит или сорвёт EMA.
+         */
         var lastMs: Long = 0L
+
+        /** Последняя величина горизонтальной проекции оси +Y (диагностика). */
+        var projY: Double = 0.0
+
+        /** Последняя величина горизонтальной проекции оси −Z (диагностика). */
+        var projZ: Double = 0.0
 
         fun reset() {
             flatAxis = true
