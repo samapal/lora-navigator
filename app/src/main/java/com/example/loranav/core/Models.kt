@@ -92,6 +92,35 @@ data class OwnFix(
 /** Режимы машины состояний пеленга (по TZ: COLD → GO_TO → GRADIENT → CLOSE → FOUND). */
 enum class NavMode { COLD, GO_TO, GRADIENT, CLOSE, FOUND }
 
+/**
+ * Область вероятности местонахождения маяка для карты (задача B).
+ *
+ * Один регион за раз; источник подписан ([source]). Полуоси эллипса
+ * ([semiMajorM]/[semiMinorM]) и азимут большой оси ([azimuthDeg]) берутся
+ * из СУЩЕСТВУЮЩИХ оценок: [SpatialLocator.Fix] (эллипс облака),
+ * [RayFix.Solution] (σ-эллипс) или GPS-фикса маяка (круг σ).
+ */
+data class NavRegion(
+    /** Источник оценки: "gps" (GPS маяка) / "ray" (RayFix) / "spatial" (SpatialLocator). */
+    val source: String,
+    val lat: Double,
+    val lon: Double,
+    /** Большая полуось эллипса (для gps — σ), метры. */
+    val semiMajorM: Double,
+    /** Малая полуось эллипса, метры. */
+    val semiMinorM: Double,
+    /** Азимут БОЛЬШОЙ оси, градусы (0 = север); NaN — ориентация оси не определена. */
+    val azimuthDeg: Double,
+    /** Неопределённость σ, метры (для UI-подписи «±N м»). */
+    val sigmaM: Double,
+    /** Зеркальная неоднозначность (2 гипотезы) — SpatialLocator.bimodal. */
+    val mirror: Boolean = false,
+    /** Число точек/лучей, вошедших в оценку. */
+    val usedPoints: Int = 0,
+    /** Возраст оценки, с (null — неизвестен, напр. у RayFix). */
+    val ageS: Double? = null,
+)
+
 /** Снимок состояния навигатора для UI. */
 data class NavState(
     val mode: NavMode,
@@ -263,4 +292,32 @@ data class NavState(
     val mountSuspect: Boolean = false,
     /** Подсказка «проверьте крепление пеленгатора»; null — подозрений нет. */
     val mountNote: String? = null,
+
+    // --- Задача A: потеря связи с маяком ---
+    /**
+     * Давность последнего ПРЯМОГО пакета маяка, мс; null — прямого пакета
+     * ещё не было (watchdog молчит, чтобы не кричать «связи нет» до первого
+     * кадра). Считается от rawSAtMs.
+     */
+    val rssiAgeMs: Long? = null,
+    /** маяк молчит дольше LINK_WARN_MS (18 с) — жёлтое предупреждение UI. */
+    val linkWarn: Boolean = false,
+    /**
+     * маяк молчит дольше LINK_LOST_MS (36 с): RF-состояние очищено,
+     * rssiDb/rssiEstM = null, quality = 0, trend = STEADY; живые RF-источники
+     * стрелки запрещены, остаются координатные оценки (GPS маяка / RayFix /
+     * SpatialLocator). advice: «вернитесь по треку».
+     */
+    val linkLost: Boolean = false,
+
+    // --- Задача B: область вероятности и «куда идти» ---
+    /**
+     * Область вероятности местонахождения маяка (один регион за раз,
+     * с подписью источника); null — ни один источник не прошёл свой гейт.
+     */
+    val region: NavRegion? = null,
+    /** Азимут линии «куда идти» = текущий bearing (единый писатель). */
+    val walkBearingDeg: Double? = null,
+    /** Длина шага «куда идти», м; null — оценки нет. */
+    val walkDistM: Double? = null,
 )

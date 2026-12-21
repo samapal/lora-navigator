@@ -272,6 +272,29 @@ class NavigatorEngine {
     var rawSAtMs: Long = 0L
         private set
 
+    // ── Задача A: потеря связи с маяком ─────────────────────────────────────
+
+    /** Задача A: маяк молчит дольше [LINK_WARN_MS] — «маяк молчит» (жёлтый бейдж). */
+    var linkWarn: Boolean = false
+        private set
+
+    /**
+     * Задача A: маяк молчит дольше [LINK_LOST_MS] — связь потеряна.
+     * RF-состояние очищено (smoothedRssi/rawWindow/тренд/lastSnr), живые
+     * RF-источники стрелки запрещены; остаются координатные оценки
+     * (GPS маяка / RayFix / SpatialLocator). Стрелка ВСЕГДА только на маяк —
+     * НИКОГДА на точку последнего контакта/трек.
+     */
+    var linkLost: Boolean = false
+        private set
+
+    /**
+     * Давность последнего ПРЯМОГО пакета маяка, мс; null — прямого пакета
+     * ещё не было (watchdog молчит, чтобы не кричать «связи нет» до первого кадра).
+     */
+    val rssiAgeMs: Long?
+        get() = if (rawSAtMs > 0) System.currentTimeMillis() - rawSAtMs else null
+
     /**
      * Относительное положение цели от курса: φ_модели − курс, градусы
      * (0 = спереди, 90 = справа, 180 = сзади, 270 = слева).
@@ -734,6 +757,15 @@ class NavigatorEngine {
         rawWindow.clear()
         lastRawS = null
         lastSnr = null
+        // Задача A: состояние линка сбрасывается сменой маяка.
+        rawS = null
+        rawSAtMs = 0L
+        linkWarn = false
+        linkLost = false
+        // Задача B: регион и «куда идти» — тоже сменой маяка.
+        navRegion = null
+        walkBearingDeg = null
+        walkDistM = null
         mode = NavMode.COLD
         bearing = null
         deltaDb = null
@@ -893,6 +925,7 @@ class NavigatorEngine {
            используются» упирается именно сюда: сглаженное живёт минуты. */
         rawS = sTrue
         rawSAtMs = nowMs
+        lastSampleMs = nowMs
 
         /* T3.3.4: watchdog крепления — на КАЖДОМ прямом пакете (hops=0):
            ретрансляция проходит по другому пути, и «скачок» там — смена
@@ -1312,7 +1345,47 @@ class NavigatorEngine {
         }
     }
 
+    /**
+     * Задача A: warn/lost-состояние линка по последнему ПРЯМОМУ пакету маяка
+     * ([rawSAtMs] — момент приёма прямого пакета с rx_rssi). Пакеты через
+     * ретранслятор и без rx_rssi таймер НЕ сбрасывают: пеленгатор слышит
+     * только прямой эфир.
+     *
+     * - молчание > [LINK_WARN_MS] → linkWarn («маяк молчит»);
+     * - молчание > [LINK_LOST_MS] → linkLost: RF-состояние очищается
+     *   (уровень больше не отражает реальность), mode НЕ сбрасывается (FOUND
+     *   не гасим);
+     * - первый свежий пакет → warn/lost сброшены.
+     */
+    private fun updateLinkState(nowMs: Long) {
+        if (rawSAtMs <= 0L) return
+        val ageMs = nowMs - rawSAtMs
+        when {
+            ageMs > LINK_LOST_MS -> {
+                if (!linkLost) {
+                    linkLost = true
+                    linkWarn = true
+                    smoothedRssi = null
+                    smoother.reset()
+                    rawWindow.clear()
+                    rssiHistory.clear()
+                    lastSnr = null
+                    Log.w(TAG, "link: LOST — прямых пакетов нет ${ageMs / 1000} с")
+                }
+            }
+            ageMs > LINK_WARN_MS -> linkWarn = true
+            else -> {
+                if (linkWarn || linkLost) {
+                    Log.w(TAG, "link: восстановление — свежий пакет, warn/lost сброшены")
+                }
+                linkWarn = false
+                linkLost = false
+            }
+        }
+    }
+
     private fun recompute(nowMs: Long) {
+        updateLinkState(nowMs)
         val sm = smoothedRssi
         /* G6: для GO_TO дистанция считается от ownDisplay (включая грубый фикс):
            раньше при accuracy > 150 м dist = null и стрелки/дистанции не было. */
@@ -1390,6 +1463,9 @@ class NavigatorEngine {
         publishBearing(blindRaw ?: rawBearing, nowMs)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
+
+        // ── Задача B: область вероятности и «куда идти» ──
+        updateRegion(fix, dist, estM, nowMs)
     }
 
     // ── T3.3: расхождение независимых источников пеленга ─────────────────
@@ -1522,8 +1598,14 @@ class NavigatorEngine {
             return
         }
         if (raw == null) {
-            // Направления нет: копить нечего, но и сбрасывать состояние не надо —
-            // источник вернётся, гистерезис продолжит отсчёт.
+            /* Задача A: при потере связи стрелка не имеет права держать
+               старый RF-источник — нет оценки → bearing = null. Стрелка
+               ВСЕГДА только на маяк, НИКОГДА на точку контакта/трек. */
+            if (linkLost) {
+                bearing = null
+                bearingSmooth = null
+                bearingSource = null
+            }
             bearingSource = null
             sourceStreak = 0
             return
@@ -1653,7 +1735,14 @@ class NavigatorEngine {
             val spatialBrg = if (spatialOk && o != null) {
                 Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
             } else null
-            val chosen = fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: rec.bearingDeg
+            /* Задача A: при потере связи живые RF-источники запрещены
+               (скан, градиент, blind-совет) — остаются координатные оценки:
+               лучи (RayFix) и пространственная оценка (SpatialLocator). */
+            val chosen = if (linkLost) {
+                fixBrg ?: spatialBrg
+            } else {
+                fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: rec.bearingDeg
+            }
             blindArrowActive = chosen != null
             return chosen
         }
@@ -1672,7 +1761,7 @@ class NavigatorEngine {
            а на центр ближайшего незаполненного бина — пользователь поворачивается
            вместе с телефоном/пеленгатором и замирает, когда стрелка встанет.
            Авто-отключение режима — при полном покрытии (Scan360.finish). */
-        if (scan.phase == Scan360.Phase.RUNNING) {
+        if (scan.phase == Scan360.Phase.RUNNING && !linkLost) {
             return scanPrompt?.targetDeg
         }
         /* G0: ownCoarseUsed — стрелка идёт от грубого own или от хорошего own.
@@ -1695,7 +1784,7 @@ class NavigatorEngine {
             // 3. Градиент — основной пеленг при движении: стрелка РЕАГИРУЕТ
             //    на ходьбу (полевой провал: застывший scan.result перекрывал
             //    живой градиент). Теневой клин по-прежнему вето.
-            grad != null && grad.reliable -> {
+            grad != null && grad.reliable && !linkLost -> {
                 val range = estM ?: dist ?: Double.MAX_VALUE
                 if (range <= GRADIENT_CONE_M) {
                     val w = wedgeBearing
@@ -1709,12 +1798,100 @@ class NavigatorEngine {
             //    (gate ≥ MEDIUM, компас достоверен). Пассивный результат
             //    устаревает: ушли от точки привязки окна на > 20 м — φ
             //    больше не отражает текущую позицию, не ведём стрелку.
-            scan.result != null &&
+            scan.result != null && !linkLost &&
                 scan.result!!.gate != Scan360.Gate.LOW && !compassUntrusted &&
                 !(scan.result!!.passive && own != null && scan.windowStale(own!!.lat, own!!.lon)) ->
                 return scan.result!!.bearingDeg
         }
         return null
+    }
+
+    // ── Задача B: область вероятности + «куда идти» ────────────────────────
+
+    /** Задача B: текущая область вероятности маяка (один регион за раз). */
+    private var navRegion: NavRegion? = null
+
+    /** Задача B: азимут «куда идти» = текущий bearing (единый писатель). */
+    private var walkBearingDeg: Double? = null
+
+    /** Задача B: длина шага «куда идти», м. */
+    private var walkDistM: Double? = null
+
+    /** Задача B: текущая область вероятности — тесты/диагностика. */
+    val navRegionDebug: NavRegion? get() = navRegion
+
+    /** Задача B: шаг «куда идти», м — тесты/диагностика. */
+    val walkDistDebug: Double? get() = walkDistM
+
+    /**
+     * Задача B: область вероятности маяка — ОДИН источник по приоритету:
+     *  1. свежий GPS маяка (σ ≤ [GO_TO_SIGMA_M]) — круг σ;
+     *  2. RayFix (σ ≤ [RAY_REGION_SIGMA_M], разнос базы ≥ [RAY_REGION_BASE_DEG]°);
+     *  3. SpatialLocator (informative, σ ≤ [SPATIAL_REGION_SIGMA_M]) — эллипс облака.
+     *
+     * «Куда идти»: азимут = текущий bearing (единый писатель [publishBearing]);
+     * дистанция — по источнику региона: GO_TO → distanceM; spatial → совет
+     * вдоль большой оси (adviceM); ray → дистанция до пересечения лучей;
+     * иначе clamp([WALK_DIST_MIN_M]..[WALK_DIST_MAX_M]).
+     */
+    private fun updateRegion(
+        fix: BeaconTracker.BeaconFix?,
+        dist: Double?,
+        estM: Double?,
+        nowMs: Long,
+    ) {
+        navRegion = when {
+            fix != null && fix.sigmaM <= GO_TO_SIGMA_M -> NavRegion(
+                source = "gps",
+                lat = fix.lat,
+                lon = fix.lon,
+                semiMajorM = fix.sigmaM,
+                semiMinorM = fix.sigmaM,
+                azimuthDeg = Double.NaN,
+                sigmaM = fix.sigmaM,
+                mirror = false,
+                usedPoints = 0,
+                ageS = fix.ageS,
+            )
+            raySolution != null &&
+                raySolution!!.sigmaMajorM <= RAY_REGION_SIGMA_M &&
+                raySolution!!.baseSpreadDeg >= RAY_REGION_BASE_DEG -> NavRegion(
+                source = "ray",
+                lat = raySolution!!.lat,
+                lon = raySolution!!.lon,
+                semiMajorM = raySolution!!.sigmaMajorM,
+                semiMinorM = raySolution!!.sigmaMinorM,
+                // У σ-эллипса RayFix ориентация осей не вычисляется.
+                azimuthDeg = Double.NaN,
+                sigmaM = raySolution!!.sigmaMajorM,
+                mirror = false,
+                usedPoints = rayFix.size(),
+                ageS = null,
+            )
+            spatialFix != null && spatialFix!!.informative &&
+                spatialFix!!.sigmaM <= SPATIAL_REGION_SIGMA_M -> NavRegion(
+                source = "spatial",
+                lat = spatialFix!!.lat,
+                lon = spatialFix!!.lon,
+                semiMajorM = spatialFix!!.majorAxisM,
+                semiMinorM = spatialFix!!.minorAxisM,
+                azimuthDeg = spatialFix!!.majorAxisBearingDeg,
+                sigmaM = spatialFix!!.sigmaM,
+                mirror = spatialFix!!.bimodal,
+                usedPoints = spatialFix!!.usedPoints,
+                ageS = if (lastSpatialFixMs > 0) (nowMs - lastSpatialFixMs) / 1000.0 else null,
+            )
+            else -> null
+        }
+        walkBearingDeg = bearing
+        walkDistM = when {
+            mode == NavMode.GO_TO -> dist
+            navRegion != null && navRegion!!.source == "spatial" ->
+                spatialFix?.adviceM?.takeIf { it > 0.0 }
+            navRegion != null && navRegion!!.source == "ray" ->
+                own?.let { Geo.distance(it.lat, it.lon, raySolution!!.lat, raySolution!!.lon) }
+            else -> (dist ?: estM)?.coerceIn(WALK_DIST_MIN_M, WALK_DIST_MAX_M)
+        }
     }
 
     private fun buildAdvice(
@@ -1727,6 +1904,12 @@ class NavigatorEngine {
         grad: GradientTracker.Gradient?,
     ): String {
         if (selectedNode == null) return "Выберите узел-маяк (панель 02)"
+        /* Задача A: потеря связи — «вернитесь по треку» главная инструкция
+           (выше любого режима: живые RF-источники при lost уже запрещены). */
+        if (linkLost) {
+            val ageS = if (rawSAtMs > 0) (System.currentTimeMillis() - rawSAtMs) / 1000 else 0
+            return "НЕТ СВЯЗИ С МАЯКОМ $ageS с — ВЕРНИТЕСЬ ПО ТРЕКУ НА КАРТЕ"
+        }
         /* G2: проверку sm == null ПЕРЕНЕСЛИ ниже GO_TO — «ОЖИДАНИЕ ПАКЕТОВ…»
            больше не гасит advice режима GO_TO (валидный фикс + пакет без
            rx_rssi через ретранслятор — штатный сценарий на дистанции). */
@@ -1942,7 +2125,10 @@ class NavigatorEngine {
            каналы пеленга разошлись > 45° устойчиво, хотя бы один из них врёт,
            и полоска качества не имеет права показывать «всё хорошо». */
         val divergencePenalty = if (bearingDivergent) 0.5 else 1.0
-        val quality = if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0 * divergencePenalty
+        /* Задача A: при потере связи шкала нулевая — уровня и оценок нет,
+           в UI остаётся только «НЕТ СВЯЗИ» и «вернитесь по треку». */
+        val quality = if (linkLost) 0.0
+        else if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0 * divergencePenalty
         // Тренд: если градиента нет, но есть хотя бы два замера — сравниваем их между собой
         val trend2 = if (grad == null || grad.baseM < 10.0) rssiTrend() else trend
 
@@ -1951,12 +2137,12 @@ class NavigatorEngine {
             targetLat = fix?.lat,
             targetLon = fix?.lon,
             distanceM = dist,
-            rssiEstM = estM,
+            rssiEstM = if (linkLost) null else estM,
             bearingDeg = bearing,
-            rssiDb = sm,
-            snr = lastSnr,
+            rssiDb = if (linkLost) null else sm,
+            snr = if (linkLost) null else lastSnr,
             quality = quality,
-            trend = trend2,
+            trend = if (linkLost) "STEADY" else trend2,
             deltaDb = deltaDb,
             gradientReliable = grad?.reliable == true,
             beaconSigmaM = fix?.sigmaM,
@@ -2037,6 +2223,14 @@ class NavigatorEngine {
             // ── T3.3.4: watchdog крепления ──
             mountSuspect = mountSuspect,
             mountNote = mountNote,
+            // ── Задача A: потеря связи ──
+            rssiAgeMs = rssiAgeMs,
+            linkWarn = linkWarn,
+            linkLost = linkLost,
+            // ── Задача B: область вероятности и «куда идти» ──
+            region = navRegion,
+            walkBearingDeg = walkBearingDeg,
+            walkDistM = walkDistM,
         )
     }
 
@@ -2065,6 +2259,23 @@ class NavigatorEngine {
 
         /** G2: порог σ координат маяка для GO_TO, м. */
         const val GO_TO_SIGMA_M = 100.0
+
+        /** Задача A: маяк молчит столько — warn («маяк молчит»), мс. */
+        const val LINK_WARN_MS = 18_000L
+
+        /** Задача A: маяк молчит столько — связь потеряна, мс. */
+        const val LINK_LOST_MS = 36_000L
+
+        /** Задача B: гейты региона RayFix: σ-эллипс и разнос базы. */
+        const val RAY_REGION_SIGMA_M = 150.0
+        const val RAY_REGION_BASE_DEG = 30.0
+
+        /** Задача B: гейт региона SpatialLocator (только informative). */
+        const val SPATIAL_REGION_SIGMA_M = 300.0
+
+        /** Задача B: clamp дистанции «куда идти», м. */
+        const val WALK_DIST_MIN_M = 50.0
+        const val WALK_DIST_MAX_M = 100.0
 
         /**
          * G5: физический потолок кросс-валидации координат ↔ сигнал, м.
