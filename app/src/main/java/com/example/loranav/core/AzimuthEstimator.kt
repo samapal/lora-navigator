@@ -200,6 +200,9 @@ object AzimuthEstimator {
      * 359° → 1° дало бы 180° рывка. При первом вызове и при разрыве потока
      * (Δt > [RESET_GAP_MS]) значение не сглаживается, а принимается как есть —
      * иначе после «залипания» сенсора стрелка минутами ползла бы к правде.
+     *
+     * B3: одиночные выбросы азимута >90° фильтруются через median-of-3 по сырому
+     * азимуту. EMA получает только «устойчивые» значения, скачки >90° отбрасываются.
      */
     fun smoothAzimuth(
         azDeg: Double,
@@ -207,10 +210,19 @@ object AzimuthEstimator {
         nowMs: Long,
         emaTauMs: Double,
     ): Double {
+        // B3: фильтрация одиночных выбросов >90° через median-of-3 по сырому az.
+        hold.rawBuffer.addLast(azDeg)
+        while (hold.rawBuffer.size > 3) hold.rawBuffer.removeFirst()
+        val rawMedian = if (hold.rawBuffer.size >= 3) {
+            hold.rawBuffer.sorted()[hold.rawBuffer.size / 2]
+        } else {
+            azDeg  // пока буфер не накопился, берем сырое
+        }
+
         if (emaTauMs <= 0.0 || hold.smoothedDeg == null) {
-            hold.smoothedDeg = azDeg
+            hold.smoothedDeg = rawMedian
             hold.lastMs = nowMs
-            return azDeg
+            return rawMedian
         }
         /* B3: nowMs — МОНОТОННОЕ время (elapsedRealtime). Прыжок назад
            (shouldn't happen, но при смене источника часов возможно) не должен
@@ -223,18 +235,18 @@ object AzimuthEstimator {
         }
         val dtMs = nowMs - hold.lastMs
         if (dtMs > RESET_GAP_MS) {
-            hold.smoothedDeg = azDeg
+            hold.smoothedDeg = rawMedian
             hold.lastMs = nowMs
-            return azDeg
+            return rawMedian
         }
         // α = 1 − exp(−Δt/τ): сглаживание по ВРЕМЕНИ, а не по числу событий —
         // при просадке частоты кадров темп сглаживания не замедляется.
         val alpha = (1.0 - Math.exp(-dtMs / emaTauMs)).coerceIn(0.0, 1.0)
-        val d = (azDeg - hold.smoothedDeg!! + 540.0) % 360.0 - 180.0
+        val d = (rawMedian - hold.smoothedDeg!! + 540.0) % 360.0 - 180.0
         // Slew-limit: поворот больше MAX_JUMP_DEG — это не шум, а смена
         // ориентации или скачок сенсора; принимаем сразу, без растягивания.
         if (abs(d) > MAX_JUMP_DEG) {
-            hold.smoothedDeg = azDeg
+            hold.smoothedDeg = rawMedian
         } else {
             hold.smoothedDeg = normalize(hold.smoothedDeg!! + alpha * d)
         }
@@ -277,10 +289,14 @@ object AzimuthEstimator {
         /** Последняя величина горизонтальной проекции оси −Z (диагностика). */
         var projZ: Double = 0.0
 
+        /** Буфер сырых азимутов для median-of-3 (B3). */
+        val rawBuffer: ArrayDeque<Double> = ArrayDeque()
+
         fun reset() {
             flatAxis = true
             smoothedDeg = null
             lastMs = 0L
+            rawBuffer.clear()
         }
     }
 }

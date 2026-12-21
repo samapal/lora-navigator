@@ -907,6 +907,8 @@ class NavigatorEngineTest {
      * Точность SENSOR_STATUS ниже SENSOR_ACCURACY_MIN → курсу не верим
      * (компасUntrusted) и UI получает явную инструкцию калибровки.
      * Не «отключаем гейт», а объясняем пользователю, что делать.
+     *
+     * A7: Android onAccuracyChanged — шкала 0..3 (не 10/20/30)!
      */
     @Test
     fun lowCompassAccuracyMarksUntrustedWithCalibrationHint() {
@@ -927,10 +929,12 @@ class NavigatorEngineTest {
         val e = NavigatorEngine()
         val now = System.currentTimeMillis()
         assertEquals("система точность не сообщала", 0L, e.headingAccuracyChangedMs)
-        e.setHeading(90.0, accuracy = 30, wallClockMs = now)
+        // SENSOR_STATUS_HIGH (3) — курсу верим.
+        e.setHeading(90.0, accuracy = 3, wallClockMs = now)
         assertEquals("момент смены — wallClock кадра", now, e.headingAccuracyChangedMs)
-        assertFalse("ACCURATE — курсу верим", e.compassUntrusted)
-        e.setHeading(91.0, accuracy = 10, wallClockMs = now + 1_000L)
+        assertFalse("HIGH — курсу верим", e.compassUntrusted)
+        // SENSOR_STATUS_LOW (1) — курсу не верим.
+        e.setHeading(91.0, accuracy = 1, wallClockMs = now + 1_000L)
         assertEquals("момент смены обновился", now + 1_000L, e.headingAccuracyChangedMs)
         assertTrue("LOW — курсу не верим", e.compassUntrusted)
     }
@@ -938,6 +942,6 @@ class NavigatorEngineTest {
     /** Порог точности компаса не ослаблен (иначе вернётся «запад вместо востока»). */
     @Test
     fun compassAccuracyThresholdKeptStrict() {
-        assertEquals(20, NavigatorEngine.SENSOR_ACCURACY_MIN)
+        assertEquals(2, NavigatorEngine.SENSOR_ACCURACY_MIN)
     }
 }

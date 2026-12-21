@@ -75,12 +75,14 @@ class NavigatorEngine {
 
     /**
      * Точность fusion-датчика от `SensorManager.onAccuracyChanged`
-     * (SENSOR_STATUS_*: 0 = UNRELIABLE, 10 = LOW, 20 = MEDIUM, 30 = ACCURATE).
+     * (SENSOR_STATUS_*: 0 = UNRELIABLE, 1 = LOW, 2 = MEDIUM, 3 = HIGH).
      * Отдельно от [headingFusionUnreliable] — это ДРУГАЯ причина недостоверности:
      * сенсор настоящий ROTATION_VECTOR, но магнитометр размагничен / не
      * откалиброван / рядом железо. Раньше onAccuracyChanged был заглушкой и
      * LOW-точность выглядела как достоверный курс — «повернул на запад,
      * стрелка на востоке». null — система точность не сообщала.
+     *
+     * A7: Android onAccuracyChanged — шкала 0..3 (не 10/20/30)!
      */
     var headingAccuracy: Int? = null
         private set
@@ -2103,18 +2105,20 @@ class NavigatorEngine {
         const val HEADING_SILENT_MS = 3_000L
 
         /**
-         * Точность SENSOR_STATUS ниже этого — курсу не верим (LOW = 10).
+         * Точность SENSOR_STATUS ниже этого — курсу не верим (LOW = 1).
          *
-         * G: порог НАМЕРЕННО строгий и НЕ снижается. SENSOR_STATUS_ACCURATE(30)
+         * G: порог НАМЕРЕННО строгий и НЕ снижается. SENSOR_STATUS_ACCURATE(3)
          * — единственный уровень, на котором fusion-азимут привязан к магнитному
-         * северу с точностью, годной для пеленга; MEDIUM(20) на Poco/MIUI
+         * северу с точностью, годной для пеленга; MEDIUM(2) на Poco/MIUI
          * типично означает «магнитометр не откалиброван / рядом железо», и
          * ослабление порога вернуло бы ровно тот баг, который чинил T1.5:
          * «повернул на запад — стрелка на востоке». Правильное действие
          * пользователя — калибровка (бейдж #cmpbadge + инструкция в advice),
          * а не доверие сырому курсу.
+         *
+         * A7: Android onAccuracyChanged — шкала 0..3 (не 10/20/30)!
          */
-        const val SENSOR_ACCURACY_MIN = 20
+        const val SENSOR_ACCURACY_MIN = 2
 
         /** Рейт-лимит строки лога курса в logcat, мс. */
         const val HEADING_LOG_INTERVAL_MS = 2_000L
