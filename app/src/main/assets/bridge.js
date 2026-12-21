@@ -79,6 +79,16 @@
      («уровень прыгает», «ПО СИГНАЛУ» в миллионы метров). */
   LN.nativeNav = true;
 
+  /* ── Задача B: область вероятности и «куда идти» — ЕДИНСТВЕННЫЙ писатель ──
+     Нативный NavState (s.nav.region / s.nav.walkBearing+walkDist) →
+     LN._region / LN._walk; рисует их html drawMap() ПРОЕЦИРОВАННЫМИ
+     через G() ПОСЛЕ рельефа, чтобы ложилось на 3D-карту. Никаких других
+     писателей быть не должно (LN.nativeNav). */
+  LN.setRegion = function (region) { LN._region = region || null; };
+  LN.setWalkLine = function (bearingDeg, distM) {
+    LN._walk = (bearingDeg != null && distM != null) ? { bearing: bearingDeg, dist: distM } : null;
+  };
+
   /* 🔴 В WebView прячем браузерные кнопки, которые в рантайме не работают:
      «Датчик компаса» (азимут даёт нативный ROTATION_VECTOR), «Авто» и «ДЕМО»
      (симулятор движения/цели в браузере). Делается ЗДЕСЬ, а не в HTML: флаг
@@ -274,6 +284,21 @@
         LN.status('ПОИСК БЕЗ КООРДИНАТ: включите СКАН 360°, затем идите змейкой по стрелке — подсказки в блоке КОМПАС');
       };
     }
+
+    /* B4: переключатель хвата компаса — фиксация оси выбора азимута.
+       AUTO — авто-выбор по горизонтальным проекциям (оси +Y / −Z);
+       FLAT — всегда +Y (телефон в вытянутой руке); CHEST — всегда −Z (хват
+       у груди). При постоянном хвате фиксируем ось — flip 90–180° при
+       переходе телефона в вертикаль исчезает. Активная кнопка и строка
+       состояния обновляются из onState (s.compass). */
+    (function () {
+      var modes = { grauto: 'auto', grflat: 'flat', grchest: 'chest' };
+      Object.keys(modes).forEach(function (id) {
+        var b = $(id);
+        if (!b) return;
+        b.onclick = function () { cmd('grip', modes[id]); };
+      });
+    })();
 
     /* T3.3: однотап-калибровка «Я в 10 М ОТ МАЯКА, ЛИЦОМ К НЕМУ».
        Не «У МАЯКА»: на 1 м S ≈ −30 дБм, SX1262 уже в насыщении (≈ −40 дБм),
@@ -516,6 +541,36 @@
       }
     })();
 
+    /* B4: ХВАТ компаса — активная кнопка, строка «режим · ось · |R8|» и бейдж
+       «ПЕРЕХОД ХВАТА». |R8| = cos наклона: ≈0 — телефон вертикален («уехал»
+       из хвата у груди), поэтому пользователь видит причину скачков оси. */
+    (function updateGrip(s) {
+      var c = s.compass;
+      if (!c) return;
+      var info = $('gripinfo');
+      if (info) {
+        info.textContent = 'ХВАТ: ' + (c.grip || 'auto').toUpperCase() +
+          ' · ось ' + (c.flat ? '+Y (плоский)' : '−Z (у груди)') +
+          ' · |R8|: ' + (typeof c.absR8 === 'number' ? c.absR8.toFixed(2) : '—');
+      }
+      var map = { grauto: 'auto', grflat: 'flat', grchest: 'chest' };
+      Object.keys(map).forEach(function (id) {
+        var b = $(id);
+        if (!b) return;
+        if (c.grip === map[id]) b.classList.add('on');
+        else b.classList.remove('on');
+      });
+      var gb = $('gripbadge');
+      if (gb) {
+        if (c.transition) {
+          gb.textContent = 'ПЕРЕХОД ХВАТА: сменилась ось — курс на секунду недостоверен';
+          gb.style.display = 'block';
+        } else {
+          gb.style.display = 'none';
+        }
+      }
+    })(s);
+
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
@@ -576,7 +631,49 @@
     var est = nav.rssiEst != null ? nav.rssiEst : null;
     $('dist').textContent = dist != null ? (dist < 15 ? '0' : String(Math.round(dist))) : '—';
     $('est').textContent = est != null ? (est < 15 ? '0' : String(Math.round(est))) : '—';
-    setScale(nav.quality, nav.trend);
+    /* Задача A: при потере связи шкала — 0 и «НЕТ СВЯЗИ» красным;
+       #dbm/#est уже «—» (nav.rssi/nav.rssiEst = null из движка). */
+    if (nav.linkLost) {
+      setScale(0, 'STEADY');
+      var sctEl = $('sct');
+      if (sctEl) { sctEl.textContent = 'НЕТ СВЯЗИ'; sctEl.style.color = '#ff2a2a'; }
+    } else {
+      setScale(nav.quality, nav.trend);
+    }
+
+    /* Задача A: бейдж потери связи. warn — жёлтый «МАЯК МОЛЧИТ N с»;
+       lost — красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ» (стрелки-возврата
+       НЕТ: трек подсвечивается на карте как подсказка возврата).
+       Читается строго из s.nav.* (единый нативный писатель). */
+    (function updateLinkBadge() {
+      var b = $('linkbadge');
+      if (!b) return;
+      var ageSec = nav.rssiAge != null ? Math.max(0, Math.round(nav.rssiAge / 1000)) : null;
+      if (nav.linkLost) {
+        b.textContent = 'НЕТ СВЯЗИ' + (ageSec != null ? ' · ' + ageSec + ' с' : '') +
+          ' — ВЕРНИТЕСЬ ПО ТРЕКУ';
+        b.style.display = 'block';
+        b.style.borderColor = '#ff2a2a';
+        b.style.color = '#ff2a2a';
+      } else if (nav.linkWarn) {
+        b.textContent = 'МАЯК МОЛЧИТ' + (ageSec != null ? ' ' + ageSec + ' с' : '');
+        b.style.display = 'block';
+        b.style.borderColor = '#d9a13b';
+        b.style.color = '#d9a13b';
+      } else {
+        b.style.display = 'none';
+      }
+    })();
+    /* Задача A: подсветка трека на карте при linkLost (drawMap читает флаг).
+       НЕ стрелка: возврат — по треку на карте. */
+    LN.linkLost = !!nav.linkLost;
+
+    /* Задача B: область вероятности + «куда идти» — строго из s.nav.*. */
+    LN.setRegion(nav.region || null);
+    LN.setWalkLine(
+      nav.walkBearing != null ? nav.walkBearing : null,
+      nav.walkDist != null ? nav.walkDist : null,
+    );
 
     /* Слепой поиск («ПОИСК БЕЗ КООРДИНАТ»): подсвечиваем кнопку и показываем
        фазу.Advice (nav.advice) уже содержит пошаговую инструкцию движка. */

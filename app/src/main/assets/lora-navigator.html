@@ -39,7 +39,19 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <section class="box"><h3>01 · КООРДИНАТЫ ЦЕЛИ</h3><div class="row"><input id="ll" placeholder="45.8326, 6.8652" inputmode="decimal" autocomplete="off"><button id="go">ПОКАЗАТЬ</button></div><p class="hint">вставьте координаты или примите от модуля — участок карты подберётся сам</p></section>
 <section class="box"><h3>02 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
 <section class="box"><h3>03 · СВЯЗЬ И РЕЖИМЫ</h3><div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
-<section class="box"><h3>04 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><canvas id="cv"></canvas>
+<section class="box"><h3>04 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
+<!-- Задача A: бейдж потери связи с маяком. Жёлтый «МАЯК МОЛЧИТ N с» (warn) /
+     красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ» (lost). Заполняется bridge.js
+     из s.nav.* (linkWarn/linkLost/rssiAge). Стрелки-возврата НЕТ: подсказка
+     возврата — подсветка трека на карте (LN.linkLost → drawMap). -->
+<div id="linkbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ff2a2a;color:#ff2a2a;font-weight:bold;text-align:center"></div>
+<!-- B4: хват компаса — фиксация оси (+Y плоский / −Z у груди) вместо авто-выбора
+     по проекциям: постоянный хват пеленгатора убирает flip 90–180° при переходе.
+     Состояние (режим/ось/|R8|) и бейдж «ПЕРЕХОД ХВАТА» ведёт bridge.js из onState. -->
+<div class="row" id="griprow" style="gap:4px"><button id="grauto" class="on">ХВАТ: АВТО</button><button id="grflat">ПЛОСКИЙ +Y</button><button id="grchest">У ГРУДИ −Z</button></div>
+<div class="lab" id="gripinfo" style="text-align:center">ХВАТ: — · |R8|: —</div>
+<div id="gripbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
+<canvas id="cv"></canvas>
 <div class="read"><div><div class="mid" id="hd">000°</div><div class="lab">КУРС</div></div><div><div class="big" id="dist">—</div><div class="lab">ДО ЦЕЛИ, М</div></div><div><div class="mid" id="brg">---</div><div class="lab">ПЕЛЕНГ</div></div></div>
 <div class="read"><div><div class="mid" id="dbm">—</div><div class="lab">СИГНАЛ, дБм</div></div><div><div class="mid" id="est">—</div><div class="lab">ПО СИГНАЛУ, М</div></div></div>
 <div id="sc"><div id="scb"><div id="scd"></div><i id="scm"></i></div><div class="sl"><span>ДАЛЕКО · СЛАБЫЙ</span><span id="sct">—</span><span>БЛИЗКО · СИЛЬНЫЙ</span></div></div>
@@ -367,7 +379,36 @@ function drawMap(){
   Object.keys(nodes).forEach(function(id){var n=nodes[id];if(id===sel||n.lat==null)return;var q=toXY(n.lat,n.lon);if(Math.abs(q[0])>R||Math.abs(q[1])>R)return;var p=G(q[0],q[1],20);mx.fillStyle='#9a7b3a';mx.beginPath();mx.arc(p[0],p[1],5*dpr,0,TAU);mx.fill();mx.font=(10*dpr)+'px monospace';mx.fillStyle='#b9a56a';mx.fillText(id,p[0],p[1]-9*dpr)});
   if(ai&&route&&route.length>1){mx.strokeStyle='#27b05a';mx.lineWidth=4*dpr;mx.beginPath();route.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke()}
   if(ai&&blind&&PS){mx.fillStyle='rgba(255,140,0,.75)';for(var k=0;k<NP;k+=4){var p=G(PS[2*k],PS[2*k+1],2);mx.fillRect(p[0]-1.5*dpr,p[1]-1.5*dpr,3*dpr,3*dpr)}if(est2){var e=G(est2[0],est2[1],6);mx.strokeStyle='#ff8c00';mx.lineWidth=3*dpr;mx.beginPath();mx.arc(e[0],e[1],11*dpr,0,TAU);mx.moveTo(e[0]-16*dpr,e[1]);mx.lineTo(e[0]+16*dpr,e[1]);mx.moveTo(e[0],e[1]-16*dpr);mx.lineTo(e[0],e[1]+16*dpr);mx.stroke()}}
-  mx.strokeStyle='#4a7fd8';mx.lineWidth=3*dpr;mx.beginPath();trail.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke();
+  /* Задача B: ОБЛАСТЬ МАЯКА — эллипс как ПРОЕЦИРОВАННЫЙ многоугольник через G()
+     (48 точек периметра), ПОСЛЕ рельефа — ложится на 3D-карту. Полупрозрачная
+     заливка + контур + подпись «ОБЛАСТЬ МАЯКА ±N м (source)». Источник — только
+     нативный писатель LN._region (bridge.js setRegion); для source=gps это круг σ.
+     При mirror — «ЗЕРКАЛО: 2 гипотезы»; при linkLost — «по старым замерам, N с». */
+  var rg=window.LN&&LN._region;
+  if(rg&&rg.lat!=null&&rg.lon!=null){var rq=toXY(rg.lat,rg.lon),raz=(rg.azimuth!=null&&isFinite(rg.azimuth))?rg.azimuth*Math.PI/180:0,rsa=Math.sin(raz),rca=Math.cos(raz),RK=48,rp=[];
+    for(var ri=0;ri<=RK;ri++){var rt=ri/RK*TAU,rct=Math.cos(rt),rst=Math.sin(rt);
+      rp.push(G(rq[0]+rg.semiMajor*rsa*rct+rg.semiMinor*rca*rst,rq[1]+rg.semiMajor*rca*rct-rg.semiMinor*rsa*rst,3))}
+    mx.beginPath();rp.forEach(function(p,k2){k2?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.closePath();
+    mx.fillStyle='rgba(45,224,95,.14)';mx.fill();mx.strokeStyle='#2de05f';mx.lineWidth=2*dpr;mx.stroke();
+    var rlp=G(rq[0],rq[1],30);mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';
+    var rlabel='ОБЛАСТЬ МАЯКА ±'+Math.round(rg.semiMajor)+' м ('+(rg.source||'?')+')'+(rg.mirror?' · ЗЕРКАЛО: 2 гипотезы':'')+((window.LN&&LN.linkLost&&rg.ageS!=null)?' · по старым замерам, '+Math.round(rg.ageS)+' с':'');
+    mx.strokeText(rlabel,rlp[0],rlp[1]);mx.fillStyle='#2de05f';mx.fillText(rlabel,rlp[0],rlp[1]);}
+  /* Задача B: линия «КУДА ИДТИ» — от своей позиции вдоль walkBearing на walkDist,
+     со стрелкой и подписью «ИДИТЕ ~N м». Данные — LN._walk (нативный писатель). */
+  var wk=window.LN&&LN._walk;
+  if(wk&&wk.bearing!=null&&wk.dist!=null){var wh=wk.bearing*Math.PI/180,ws=G(me.x,me.y,4),we=G(me.x+Math.sin(wh)*wk.dist,me.y+Math.cos(wh)*wk.dist,4);
+    mx.strokeStyle='#ffd400';mx.lineWidth=4*dpr;mx.setLineDash([12*dpr,8*dpr]);mx.beginPath();mx.moveTo(ws[0],ws[1]);mx.lineTo(we[0],we[1]);mx.stroke();mx.setLineDash([]);
+    var wdx=we[0]-ws[0],wdy=we[1]-ws[1],wl=Math.hypot(wdx,wdy)||1;wdx/=wl;wdy/=wl;
+    mx.fillStyle='#ffd400';mx.beginPath();mx.moveTo(we[0]+wdx*12*dpr,we[1]+wdy*12*dpr);mx.lineTo(we[0]-wdx*4*dpr-wdy*8*dpr,we[1]-wdy*4*dpr+wdx*8*dpr);mx.lineTo(we[0]-wdx*4*dpr+wdy*8*dpr,we[1]-wdy*4*dpr-wdx*8*dpr);mx.closePath();mx.fill();
+    var wml=G(me.x+Math.sin(wh)*wk.dist*0.55,me.y+Math.cos(wh)*wk.dist*0.55,26);
+    mx.textAlign='center';mx.font='bold '+(12*dpr)+'px monospace';mx.lineWidth=4*dpr;mx.strokeStyle='#0b0d0a';
+    var wlabel='ИДИТЕ ~'+Math.round(wk.dist)+' м';mx.strokeText(wlabel,wml[0],wml[1]);mx.fillStyle='#ffd400';mx.fillText(wlabel,wml[0],wml[1]);}
+  /* Трек: при linkLost — ярче и пунктиром (подсказка возврата «по треку», НЕ стрелка). */
+  var trHl=window.LN&&LN.linkLost;
+  mx.strokeStyle=trHl?'#9fc6ff':'#4a7fd8';mx.lineWidth=(trHl?5:3)*dpr;
+  if(trHl)mx.setLineDash([10*dpr,7*dpr]);
+  mx.beginPath();trail.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke();
+  mx.setLineDash([]);
   var m0=G(me.x,me.y,3),hr=heading*Math.PI/180,m1=G(me.x+Math.sin(hr)*90,me.y+Math.cos(hr)*90,3);
   mx.strokeStyle='rgba(66,133,244,.6)';mx.lineWidth=6*dpr;mx.beginPath();mx.moveTo(m0[0],m0[1]);mx.lineTo(m1[0],m1[1]);mx.stroke();
   mx.fillStyle='#4a7fd8';mx.strokeStyle='#9db7ee';mx.lineWidth=3*dpr;mx.beginPath();mx.arc(m0[0],m0[1],8*dpr,0,TAU);mx.fill();mx.stroke();
