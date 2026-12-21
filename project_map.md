@@ -19,17 +19,28 @@ app/
 │  ├─ assets/
 │  │  ├─ lora-navigator.html      панели 01–06, компас-canvas #cv, 3D-карта #mv,
 │  │  │                           бейджи #cmpbadge (T1.7) / #divbadge (T3.3.2 расхождение
-│  │  │                           источников) / #mountbadge (T3.3.4 крепление);
+│  │  │                           источников) / #mountbadge (T3.3.4 крепление) /
+│  │  │                           #linkbadge (задача A: «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ
+│  │  │                           ПО ТРЕКУ»); drawMap рисует область маяка (эллипс
+│  │  │                           через G()) и линию «ИДИТЕ ~N м» + подсветку трека
+│  │  │                           при linkLost;
 │  │  │                           легаси-симулятор (OSM Overpass + тайлы Terrarium)
 │  │  └─ bridge.js                native↔DOM: LN.onState/LN.setNativeHeading/LN.onBleResults,
 │  │                              флаги LN.nativeNav + LN.simNodes, единый писатель стрелки,
-│  │                              кнопки «Я В 10 М ОТ МАЯКА» (T3.3.1) и «ЗВУК ВКЛ/ВЫКЛ» (T3.3.3)
+│  │                              LN.setRegion/LN.setWalkLine (задача B, единственный
+│  │                              писатель области и линии «куда идти»), бейдж #linkbadge,
+│  │                              кнопки «Я В 10 М ОТ МАЯКА» (T3.3.1) и «ЗВУК ВКЛ/ВЫКЛ» (T3.3.3),
+│  │                              переключатель хвата АВТО/ПЛОСКИЙ/У ГРУДИ + бейдж «ПЕРЕХОД
+│  │                              ХВАТА» (B4; s.compass: grip/flat/absR8/transition)
 │  └─ java/com/example/loranav/
 │     ├─ NavApp.kt                Application (пустой: SDK-хуков не требует)
 │     ├─ core/                    домен — чистый Kotlin без Android
 │     │  ├─ NavigatorEngine.kt    FSM + арбитраж стрелки + advice + blind + scan-интеграция
 │     │  │                        + SpatialLog/RayFix; T3.3.2 расхождение источников, T3.3.4
-│     │  │                        watchdog крепления, T3.3.1 однотап-калибровка
+│     │  │                        watchdog крепления, T3.3.1 однотап-калибровка;
+│     │  │                        задача A: linkWarn/linkLost (18/36 с) + арбитраж стрелки
+│     │  │                        при потере; задача B: NavRegion (приоритет gps>ray>spatial)
+│     │  │                        + walkBearing/walkDist
 │     │  ├─ Scan360.kt            бины + ведомый обход MOVE→ALIGN→HOLD + МНК-фит + пассивное
 │     │  │                        окно + prompts/abort/carryover; 878 строк
 │     │  ├─ SignalMath.kt         S из RSSI+SNR; пол/чувствительность из BW; пресеты
@@ -45,11 +56,14 @@ app/
 │     │  ├─ SpatialLocator.kt     v2 (T3.2): двухпроходная сетка 50/10 м, МНК [1, x, c] → [a, n, b],
 │     │  │                        эллипс облака + совет вдоль большой оси, guard неинформативности
 │     │  ├─ AzimuthEstimator.kt   rotation-matrix → азимут: два хвата, гистерезис, угловой EMA
+│     │  │                        + median-of-3 по сырому азимуту (B3: одиночные выбросы
+│     │  │                        >90° отсекаются; полевой лог 21.12)
 │     │  ├─ RssiCalibrationWizard.kt  полевая калибровка (регрессия RSSI vs log d) +
 │     │  │                        OneTap (T3.3.1: ≥3 пакета, медиана S, отсев S > −45)
 │     │  ├─ Sonifier.kt           T3.3.3: чистый маппинг S→частота 200…2000 Гц + паттерны
 │     │  │                        (молчание / нет сигнала / добор сектора / цель рядом / треккинг)
 │     │  └─ Models.kt             MeshSample/MeshNode/MeshPosition/OwnFix/NavState/NavMode/LocSource
+│     │                           + NavRegion (задача B: область вероятности маяка)
 │     ├─ mesh/
 │     │  ├─ LinkManager.kt        RadioClient lifecycle, node-db, online vs live, пинг 12 с,
 │     │  │                        samples-flow, онлайн-янитор
@@ -71,6 +85,9 @@ app/
    ├─ GoToTest.kt                 G1–G6/G9: приём позиций, sats-гейты, Δ-тест, кросс-валидация
    ├─ NavigatorEngineTest.kt      T1/T3/T4/T5: сырой S в градиент, пассивное окно, арбитраж,
    │                              immediateness, hysteresis источника, slew-limit
+   ├─ LinkLostAndRegionTest.kt    задача A+B: warn/lost/recover, quality=0 при lost,
+   │                              градиент запрещён / ray-GPS разрешены, приоритет региона,
+   │                              гейты, mirror, resetForNode
    ├─ SpatialLocatorTest.kt       T8: гейты, восстановление цели, кольцо
    ├─ SpatialLocatorV2Test.kt     T3.2: n из данных (лес/поле), теневой член, эллипс и совет,
    │                              зеркальная неоднозначность, границы облака
@@ -105,12 +122,12 @@ patch_engine.py / patch_service.py (разовые патч-скрипты, в �
 | **core/AzimuthEstimator** | матрица → азимут: ось +Y (горизонтальный хват) / −Z (вертикальный «экраном к себе»); гистерезис `FLAT_LOW 0.65 / FLAT_HIGH 0.75` по `|R[8]|`; угловой EMA τ = 300 мс, reset при разрыве >1.5 с, приём без сглаживания при >90°; declination | `trueAzimuthHeld(matrix, absR8, decl, hold, nowMs, emaTauMs)`, `trueAzimuth()` (диагностика), `chooseFlatAxis()`, `smoothAzimuth()`, `flatAxisAzimuth()`, `verticalAxisAzimuth()`, `AxisHold` | — |
 | **core/RssiCalibrationWizard** | точки → регрессия `rssi = rssi1m − 10·n·log10(d)`; `plausible` при `n ∈ 1.5..6`; план 10/30/100/300/800 м. T3.3.1: `OneTap` — «Я в 10 м от маяка, лицом к нему»: ≥ `ONE_TAP_MIN_PACKETS = 3` пакетов, медиана сырого S (не среднее), отсев при `S > ONE_TAP_SATURATION_DBM = −45`, `rssi1m = S_med + 10·n·log10(10)`; наклон `n` НЕ измеряется → источник `ONE_TAP`, Δ-тест не блокирует | `Point`, `Fit`, `fit(points)`, `OneTap.offer/medianS/result`, `OneTapResult`, `MIN_SAMPLES_PER_POINT`, `ONE_TAP_DIST_M`, `PLAN_DISTANCES_M` | — |
 | **core/Sonifier** | T3.3.3: ЧИСТАЯ логика сонификации (экран на груди не виден на ходу). Нормировка S по −120…−40 дБм, логарифмический маппинг в 200…2000 Гц (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `stateKey` — антидребезг (квант 3 дБ) | `frequencyHz(sDb)`, `normalize(sDb)`, `patternFor(mode, sDb, scanRunning, binsFilled, binsTotal)`, `stateKey(...)`, `MIN_HZ/MAX_HZ/TOP_DBM/BOTTOM_DBM` | RssiModel |
-| **core/Models** | контракты данных и снимок состояния | `MeshSample`, `MeshNode` (+`hexId`, `displayName`, `networkAgeSec`), `MeshPosition`, `OwnFix`, `NavState` (~55 полей), `NavMode`, `LocSource` | — |
-| **core/NavigatorEngine** | FSM режимов, приём позиций до фильтров hops/RSSI, кросс-валидация G5, Δ-тест G4, арбитраж стрелки + `publishBearing` (гистерезис источника + EMA + slew), слепой арбитраж T4, градиент-лучи, интеграция Scan360 и SpatialLocator, advice с честными причинами | `onSample(s, nowMs)`, `onOwnFix(f)`, `setHeading(deg, fusionIsGame, accuracy)`, `scanOnHeading(ts, deg)`, `tick(nowMs)`, `startScan360/stopScan360`, `setBlindMode(on)`, `resetForNode()`, `state(): NavState`, `calibration`, `selectedNode`, `own/ownCoarse/ownDisplay`, `headingDeg`, `compassUntrusted`, `headingStale/Silent`, `rawS`, `relativeSector`, `scanRunning`, `scanPrompt`, `blindPhase`, + диагностика `*Debug` | весь core |
+| **core/Models** | контракты данных и снимок состояния | `MeshSample`, `MeshNode` (+`hexId`, `displayName`, `networkAgeSec`), `MeshPosition`, `OwnFix`, `NavState` (~60 полей), `NavMode`, `LocSource`, `NavRegion` | — |
+| **core/NavigatorEngine** | FSM режимов, приём позиций до фильтров hops/RSSI, кросс-валидация G5, Δ-тест G4, арбитраж стрелки + `publishBearing` (гистерезис источника + EMA + slew), слепой арбитраж T4, градиент-лучи, интеграция Scan360 и SpatialLocator, advice с честными причинами; задача A: linkWarn/linkLost по последнему прямому пакету; задача B: приоритет региона gps>ray>spatial + «куда идти» | `onSample(s, nowMs)`, `onOwnFix(f)`, `setHeading(deg, fusionIsGame, accuracy)`, `scanOnHeading(ts, deg)`, `tick(nowMs)`, `startScan360/stopScan360`, `setBlindMode(on)`, `resetForNode()`, `state(): NavState`, `calibration`, `selectedNode`, `own/ownCoarse/ownDisplay`, `headingDeg`, `compassUntrusted`, `headingStale/Silent`, `rawS`, `relativeSector`, `scanRunning`, `scanPrompt`, `blindPhase`, `linkWarn/linkLost/rssiAgeMs`, + диагностика `*Debug` | весь core |
 | **service/NavigatorService** | FGS `connectedDevice|location` (`START_STICKY`, `startForeground` из `onStartCommand`), GPS+retry 5 с, ticker 1 Гц (tick + watchdog позиции 45 с + pushUiState), `UiState`/`heading` flows, BLE-autoconnect по bonded, `BleConn.synced`, полевая калибровка | `selectNode`, `startScan360/stopScan360`, `setHeading`, `setCalibration`, `calibratePoint`, `connectBleByAddress`, `scanBle`, `listUsbPorts`, `connectUsb`, `disconnect`, `pingNow`, `pingAllNodes`, `uiState`, `heading`, `onBleResults/onUsbPorts`, `EXTRA_FGS_BT/EXTRA_FGS_LOCATION` | LinkManager, NavigatorEngine, transports |
 | **ui/MainActivity** | `ROTATION_VECTOR` (fallback `GAME_ROTATION_VECTOR` с пометкой), `trueAzimuthHeld` + `AxisHold`, кэш `cachedDeclination`, `onAccuracyChanged`, permissions → старт FGS, WebView + `Bridge.cmd`, `selectById` (hex `!…` → decimal → имя узла), рейтинг heading 66 мс | `onSensorChanged`, `onAccuracyChanged`, `Bridge.cmd(command, arg)`, `buildStateJs/navJson`, `startNavigationService(btOk, locOk)` | Service, AzimuthEstimator |
 | **assets/bridge.js + html** | рендер панелей 01–06 и компаса; `LN.onState` — единый писатель стрелки/полей; `LN.setNativeHeading`; список онлайн-узлов и счётчики; подсказки скана (`setScanHint`, `pad3`, `SCAN_ALIGN_DEG = 8`); гасит легаси `tick()/agent()` через `LN.nativeNav` | `cmd(c, a)`, `LN.onState(s)`, `LN.setNativeHeading(h)`, `LN.onBleResults(list)`, `LN.onUsbPorts(ports)`, `LN.setBearing/setTarget/setOwn` | MainActivity |
-| **test/** | юнит-тесты ядра (190 тестов, зелёные) | CoreMathTest, Scan360Test, SignalMathTest, GoToTest, NavigatorEngineTest, SpatialLocatorTest, SpatialLocatorV2Test, SpatialLogTest, SonifierTest, OdometerTest, TxBudgetTest, SessionLogTest | core |
+| **test/** | юнит-тесты ядра (232 теста, зелёные) | CoreMathTest, Scan360Test, SignalMathTest, GoToTest, NavigatorEngineTest, LinkLostAndRegionTest, SpatialLocatorTest, SpatialLocatorV2Test, SpatialLogTest, SonifierTest, OdometerTest, TxBudgetTest, SessionLogTest | core |
 
 ## Ключевые константы (шпаргалка)
 
@@ -138,6 +155,8 @@ patch_engine.py / patch_service.py (разовые патч-скрипты, в �
 | RssiCalibrationWizard | `ONE_TAP_DIST_M`, `ONE_TAP_MIN_PACKETS`, `ONE_TAP_SATURATION_DBM` | 10 м, 3 пакета, −45 дБм |
 | NavigatorEngine | `SOURCE_DIVERGENCE_DEG`, `SOURCE_DIVERGENCE_STREAK` | 45°, 3 тика (T3.3.2) |
 | NavigatorEngine | `MOUNT_JUMP_DB`, `MOUNT_STILL_M`, `MOUNT_STILL_HEADING_DEG`, `MOUNT_WINDOW`, `MOUNT_JUMP_STREAK` | 6 дБ, 2 м, 10°, 5 замеров, 2 (T3.3.4) |
+| NavigatorEngine | `LINK_WARN_MS`, `LINK_LOST_MS` (задача A) | 18 000 / 36 000 мс |
+| NavigatorEngine | `RAY_REGION_SIGMA_M`, `RAY_REGION_BASE_DEG`, `SPATIAL_REGION_SIGMA_M`, `WALK_DIST_MIN_M/MAX_M` (задача B) | 150 м, 30°, 300 м, 50/100 м |
 | LinkManager | `PING_PERIOD_S`, `PING_ALL_GAP_MS`, `ONLINE_WINDOW_SEC`, `LIVE_WINDOW_MS` | 12 с, 5 000 мс, 2 ч, 5 мин |
 | NavigatorService | `GPS_RETRY_MS`, `POSITION_WATCHDOG_MS`, `AUTOCONNECT_RETRY_MS`, `BONDED_SCAN_WINDOW_MS` | 5 000 / 45 000 / 15 000 / 12 000 мс |
 | MainActivity | `HEADING_MIN_INTERVAL_MS`, `COMPASS_LOG_INTERVAL_MS` | 66 мс (~15 Гц), 2 000 мс |

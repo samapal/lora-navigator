@@ -282,6 +282,31 @@ MEDIUM 0.55, LOW 0.25.
 Диагностика GO_TO (G0): `beaconRejectReason`, `deltaFailStreak`, `goToBlockedReason`,
 `positionAgeS`, `positionSats`, `positionSource`, `lastPositionRxMs`, `ownCoarseUsed`.
 
+Потеря связи (задача A): `rssiAgeMs` (давность последнего ПРЯМОГО пакета),
+`linkWarn` (молчание > `LINK_WARN_MS` = 18 с), `linkLost` (> `LINK_LOST_MS` = 36 с).
+При lost движок обнуляет RF-состояние (`smoothedRssi`/`rawWindow`/тренд/`lastSnr`),
+`state()` отдаёт `rssiDb = rssiEstM = null`, `quality = 0.0`, `trend = STEADY`;
+из стрелки запрещены живые RF-источники (градиент, `scan.result`, blind-совет),
+разрешены координатные оценки (GPS маяка, RayFix, SpatialLocator) — стрелка
+ВСЕГДА только на маяк, никогда на точку контакта/трек; advice — «НЕТ СВЯЗИ…
+ВЕРНИТЕСЬ ПО ТРЕКУ НА КАРТЕ». Сервис на вход в lost пишет событие `link-lost`
+в SessionLog и играет однократный двойной гудок+вибро; сонификация переходит
+в паттерн «нет сигнала». UI: бейдж `#linkbadge` (жёлтый warn / красный lost),
+шкала 0 с «НЕТ СВЯЗИ», `#dbm`/`#est` — «—», трек на карте подсвечивается
+пунктиром как подсказка возврата (НЕ стрелка).
+
+Область вероятности (задача B): `region: NavRegion?` — ОДИН регион за раз
+с подписью источника; приоритет: свежий GPS маяка (σ ≤ `GO_TO_SIGMA_M`) >
+RayFix (σ ≤ `RAY_REGION_SIGMA_M` = 150 м, разнос ≥ `RAY_REGION_BASE_DEG` = 30°) >
+SpatialLocator (`informative`, σ ≤ `SPATIAL_REGION_SIGMA_M` = 300 м).
+`NavRegion(source, lat, lon, semiMajorM, semiMinorM, azimuthDeg, sigmaM, mirror,
+usedPoints, ageS)`; `mirror` = `SpatialLocator.Fix.bimodal` («ЗЕРКАЛО: 2 гипотезы»).
+Плюс `walkBearingDeg` (= текущий bearing, единый писатель) и `walkDistM`
+(GO_TO → дистанция до маяка; spatial → `adviceM`; ray → дистанция до пересечения;
+иначе clamp 50..100 м). Карта рисует эллипс ПРОЕЦИРОВАННЫМ многоугольником
+через `G()` после рельефа + линию «ИДИТЕ ~N м» (`LN.setRegion`/`LN.setWalkLine`
+в bridge.js — единственный писатель, данные строго из `s.nav.*`).
+
 ### UiState / BleConn (NavigatorService)
 
 `connection`, `nav: NavState?`, `nodes: List<MeshNode>`, `nodesTotal`, `ownNodeName`,
@@ -345,7 +370,7 @@ MEDIUM 0.55, LOW 0.25.
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
 | Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
 | Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
-| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` с гистерезисом `×1.15` (`chooseFlatAxisByProjection`; свойство: max(projY,projZ) ≥ √0.5 всегда — залипание на плохо обусловленной оси невозможно, поля-офсет ~45–90° устранён). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")`. Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе |
+| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` с гистерезисом `×1.15` (`chooseFlatAxisByProjection`; свойство: max(projY,projZ) ≥ √0.5 всегда — залипание на плохо обусловленной оси невозможно, поля-офсет ~45–90° устранён). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). Перед EMA — **median-of-3 по сырому азимуту** (B3): одиночные выбросы >90° отсекаются (полевой лог 21.12: az 254.5°→7.1° на 4 с при flat=true). Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2`, доверяем MEDIUM и HIGH (шкала 10/20/30 в прежних комментариях и тестах была выдуманной — полевое лого 21.12: acc=3 давало `compassUntrusted=true` ВСЕГДА) |
 | Склонение | `GeomagneticField.declination` + кэш последнего значения **в NavigatorService** (engine-thread; пересчёт при смене позиции или раз в 60 с) |
 
 Робастность скана (всё проверено тестами): дедуп `packetId` в окне `dedupWindowMs`
