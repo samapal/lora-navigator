@@ -19,17 +19,28 @@ app/
 │  ├─ assets/
 │  │  ├─ lora-navigator.html      панели 01–06, компас-canvas #cv, 3D-карта #mv,
 │  │  │                           бейджи #cmpbadge (T1.7) / #divbadge (T3.3.2 расхождение
-│  │  │                           источников) / #mountbadge (T3.3.4 крепление);
+│  │  │                           источников) / #mountbadge (T3.3.4 крепление) /
+│  │  │                           #linkbadge (A: НЕТ СВЯЗИ · Н с — вернитесь по треку);
+│  │  │                           drawMap: эллипс ОБЛАСТИ МАЯКА (LN.setRegion) и линия
+│  │  │                           «ИДИТЕ ~N м» (LN.setWalkLine) — проекция через G(),
+│  │  │                           подсветка трека пунктиром при linkLost;
 │  │  │                           легаси-симулятор (OSM Overpass + тайлы Terrarium)
 │  │  └─ bridge.js                native↔DOM: LN.onState/LN.setNativeHeading/LN.onBleResults,
 │  │                              флаги LN.nativeNav + LN.simNodes, единый писатель стрелки,
-│  │                              кнопки «Я В 10 М ОТ МАЯКА» (T3.3.1) и «ЗВУК ВКЛ/ВЫКЛ» (T3.3.3)
+│  │                              кнопки «Я В 10 М ОТ МАЯКА» (T3.3.1) и «ЗВУК ВКЛ/ВЫКЛ» (T3.3.3);
+│  │                              A: бейдж #linkbadge (warn/lost из s.nav.linkWarn/linkLost),
+│  │                              setScale→0 и #sct «НЕТ СВЯЗИ» при lost;
+│  │                              B: LN.setRegion(region)/LN.setWalkLine(bearing,dist) из onState
 │  └─ java/com/example/loranav/
 │     ├─ NavApp.kt                Application (пустой: SDK-хуков не требует)
 │     ├─ core/                    домен — чистый Kotlin без Android
 │     │  ├─ NavigatorEngine.kt    FSM + арбитраж стрелки + advice + blind + scan-интеграция
 │     │  │                        + SpatialLog/RayFix; T3.3.2 расхождение источников, T3.3.4
-│     │  │                        watchdog крепления, T3.3.1 однотап-калибровка
+│     │  │                        watchdog крепления, T3.3.1 однотап-калибровка;
+│     │  │                        A: watchdog тишины LINK_WARN_MS/LINK_LOST_MS
+│     │  │                        (linkWarn/linkLost, очистка RF-тракта, запрет live-RF
+│     │  │                        источников стрелки, advice «вернитесь по треку»);
+│     │  │                        B: buildRegion (gps > ray > spatial) + walkBearing/walkDist
 │     │  ├─ Scan360.kt            бины + ведомый обход MOVE→ALIGN→HOLD + МНК-фит + пассивное
 │     │  │                        окно + prompts/abort/carryover; 878 строк
 │     │  ├─ SignalMath.kt         S из RSSI+SNR; пол/чувствительность из BW; пресеты
@@ -48,8 +59,11 @@ app/
 │     │  ├─ RssiCalibrationWizard.kt  полевая калибровка (регрессия RSSI vs log d) +
 │     │  │                        OneTap (T3.3.1: ≥3 пакета, медиана S, отсев S > −45)
 │     │  ├─ Sonifier.kt           T3.3.3: чистый маппинг S→частота 200…2000 Гц + паттерны
-│     │  │                        (молчание / нет сигнала / добор сектора / цель рядом / треккинг)
-│     │  └─ Models.kt             MeshSample/MeshNode/MeshPosition/OwnFix/NavState/NavMode/LocSource
+│     │  │                        (молчание / нет сигнала / добор сектора / цель рядом / треккинг);
+│     │  │                        A: паттерн «нет сигнала» (двойной+вибро) при linkLost
+│     │  └─ Models.kt             MeshSample/MeshNode/MeshPosition/OwnFix/NavState/NavMode/LocSource;
+│     │                           B: Region (эллипс области: source gps/ray/spatial, полуоси,
+│     │                           azimuth, mirror, usedPoints, ageS)
 │     ├─ mesh/
 │     │  ├─ LinkManager.kt        RadioClient lifecycle, node-db, online vs live, пинг 12 с,
 │     │  │                        samples-flow, онлайн-янитор
@@ -60,15 +74,22 @@ app/
 │     │                           (CACHE_TTL_MS) + BleResilience + BleCandidate
 │     ├─ service/NavigatorService.kt  FGS/GPS+retry/ticker 1 Гц/UiState/heading-flow/
 │     │                           autoconnect/bonded-поиск/калибровка/watchdog позиции;
-│     │                           T3.3.3 сонификация (ToneGenerator+Vibrator) и PARTIAL_WAKE_LOCK
+│     │                           T3.3.3 сонификация (ToneGenerator+Vibrator) и PARTIAL_WAKE_LOCK;
+│     │                           A: link-lost → двойной гудок+вибро (playDoubleBeep) и
+│     │                           событие link-lost в SessionLog (logLinkEvent)
 │     └─ ui/MainActivity.kt       сенсоры→азимут/permissions/WebView/bridge/declination-кэш/
-│                                 selectById; команды oneTapCalibrate (T3.3.1) и sonifierToggle (T3.3.3)
+│                                 selectById; команды oneTapCalibrate (T3.3.1) и sonifierToggle (T3.3.3);
+│                                 navJson: проброс linkWarn/linkLost/rssiAge + region/walkBearing/walkDist
 └─ src/test/java/com/example/lora_navigator/
    ├─ CoreMathTest.kt             RayFix, RssiCalibrationWizard, AzimuthEstimator,
    │                              GradientTracker, BlindLocator
    ├─ Scan360Test.kt              знак фазы, покрытия, weightCap, дедуп, carryover, счётчики
    ├─ SignalMathTest.kt           trueSignalDbm / noiseFloor / кламп SNR
-   ├─ GoToTest.kt                 G1–G6/G9: приём позиций, sats-гейты, Δ-тест, кросс-валидация
+   ├─ GoToTest.kt                 G1–G6/G9: приём позиций, sats-гейты, Δ-тест, кросс-валидация;
+   │                              A: warn/lost/recover, quality=0 и rssiDb=null при lost,
+   │                              запрет live-RF стрелки при lost, resetForNode
+   ├─ LinkRegionTest.kt           B: приоритет региона gps>ray>spatial, гейт informative,
+   │                              mirror-проброс, walkBearing/walkDist, resetForNode→регион пуст
    ├─ NavigatorEngineTest.kt      T1/T3/T4/T5: сырой S в градиент, пассивное окно, арбитраж,
    │                              immediateness, hysteresis источника, slew-limit
    ├─ SpatialLocatorTest.kt       T8: гейты, восстановление цели, кольцо

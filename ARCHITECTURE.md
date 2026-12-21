@@ -22,7 +22,19 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**208 тестов зелёные** (`:app:testDebugUnitTest`).
+**232 теста зелёные** (`:app:testDebugUnitTest`).
+
+> [!IMPORTANT]
+> **Потеря связи и область вероятности (задачи A/B).** Watchdog тишины маяка
+> (`LINK_WARN_MS=18 с`, `LINK_LOST_MS=36 с`, счёт от последнего ПРЯМОГО пакета):
+> warn → жёлтый бейдж, lost → красный бейдж «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ»,
+> quality=0, rssiDb/rssiEstM=null, trend=STEADY; RF-тракт при lost очищается
+> (smoothedRssi/EMA/окна/тренд/lastSnr), live-RF источники стрелки (градиент,
+> scan.result, blind-относительный) ЗАПРЕЩЕНЫ, координатные оценки (GPS маяка,
+> RayFix, SpatialLocator) разрешены — стрелка ВСЕГДА только на маяк, не на трек.
+> `NavState.region` (`Region`: gps σ≤GO_TO_SIGMA_M > ray σ≤150/разнос≥30° >
+> spatial informative σ≤300) + `walkBearingDeg`/`walkDistM` рисуются на 3D-карте
+> эллипсом «ОБЛАСТЬ МАЯКА ±N м (source)» и линией «ИДИТЕ ~N м» через проекцию G().
 
 > [!IMPORTANT]
 > **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /

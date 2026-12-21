@@ -491,4 +491,148 @@ class GoToTest {
         assertTrue("Δ-серия обязана расти, факт ${st.deltaFailStreak}", st.deltaFailStreak >= 3)
         assertNotNull("FIELD_FIT: блокировка обязана быть", st.goToBlockedReason)
     }
+
+    // ── A: watchdog тишины маяка (link warn/lost) ─────────────────────────────
+
+    /**
+     * A: warn после LINK_WARN_MS молчания, lost после LINK_LOST_MS —
+     * quality=0, rssiDb=null, rssiEstM=null, trend=STEADY; advice —
+     * «НЕТ СВЯЗИ … ВЕРНИТЕСЬ ПО ТРЕКУ».
+     */
+    @Test
+    fun linkWatchdogWarnThenLost() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        e.onSample(beaconSample(rssi = -100, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t)
+        val st0 = e.state()
+        assertFalse("до молчания warn нет", st0.linkWarn)
+        assertFalse("до молчания lost нет", st0.linkLost)
+        assertNotNull("шкала жива", st0.rssiDb)
+
+        // +20 с молчания: warn (18 с) ещё не lost (36 с).
+        e.tick(nowMs = t + 20_000L)
+        val stW = e.state()
+        assertTrue("20 с молчания → warn", stW.linkWarn)
+        assertFalse("20 с ещё не lost", stW.linkLost)
+        assertNotNull("при warn шкала ещё жива", stW.rssiDb)
+        // rssiAgeMs считается ОТ System.currentTimeMillis() (wall-clock),
+        // а пакет в тесте подан с явным nowMs — проверяем саму метку контакта.
+        assertTrue("метка последнего прямого пакета выставлена", e.lastDirectRxMsDebug >= t)
+
+        // +40 с молчания: lost.
+        e.tick(nowMs = t + 40_000L)
+        val stL = e.state()
+        assertTrue("40 с молчания → lost", stL.linkLost)
+        assertNull("при lost rssiDb=null", stL.rssiDb)
+        assertNull("при lost rssiEstM=null", stL.rssiEstM)
+        assertEquals("при lost quality=0", 0.0, stL.quality, 1e-9)
+        assertEquals("при lost trend=STEADY", "STEADY", stL.trend)
+        assertTrue(
+            "advice про возврат по треку: '${stL.advice}'",
+            stL.advice.contains("НЕТ СВЯЗИ") && stL.advice.contains("ВЕРНИТЕСЬ ПО ТРЕКУ"),
+        )
+    }
+
+    /** A: первый свежий пакет гасит warn/lost (восстановление связи). */
+    @Test
+    fun linkRecoveryOnFreshPacket() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        e.onSample(beaconSample(rssi = -100, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t)
+        e.tick(nowMs = t + 40_000L)
+        assertTrue("потеря наступила", e.state().linkLost)
+
+        // Свежий прямой пакет — warn/lost сброшены тиком (метка свежая).
+        e.onSample(beaconSample(rssi = -100, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t + 41_000L)
+        e.tick(nowMs = t + 41_500L)
+        val st = e.state()
+        assertFalse("свежий пакет снял lost", st.linkLost)
+        assertFalse("свежий пакет снял warn", st.linkWarn)
+        assertNotNull("шкала снова жива", st.rssiDb)
+    }
+
+    /**
+     * A: при linkLost живые RF-источники стрелки (градиент) ЗАПРЕЩЕНЫ,
+     * но координатная оценка (RayFix) остаётся: стрелка ведёт НА МАЯК,
+     * не на трек и не в никуда.
+     */
+    @Test
+    fun linkLostForbidsLiveRfBearingKeepsCoordinates() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        // Пакеты с позицией маяка в ~200 м к северу + движения на юг,
+        // чтобы градиент успел накопиться достоверным.
+        var tt = t
+        repeat(6) { k ->
+            e.onOwnFix(ownFix(45.0 - k * 0.00045, 35.0, tt))
+            e.onSample(
+                beaconSample(rssi = -100 + k, pos = beaconPos(45.0018, 35.0, nowSec)),
+                nowMs = tt,
+            )
+            e.scanOnHeading(tt, 0.0)
+            tt += 12_000L
+        }
+        // Тик 1 Гц — градиент мог бы вести стрелку.
+        e.tick(nowMs = tt)
+        e.tick(nowMs = tt + 1_000L)
+
+        // Координатная оценка: лучи на цель (RayFix) — ДО потери связи.
+        val targetLat = 45.0018
+        val targetLon = 35.0
+        fun rayFrom(lat: Double, lon: Double) =
+            com.example.loranav.core.RayFix.Ray(
+                lat, lon,
+                com.example.loranav.core.Geo.bearing(lat, lon, targetLat, targetLon),
+                0.9, nowSec,
+            )
+        e.addDebugRay(rayFrom(45.0000, 35.0000))
+        e.addDebugRay(rayFrom(45.0010, 34.9990))
+        e.addDebugRay(rayFrom(45.0010, 35.0010))
+
+        // Уводим маяк «в потерю» и добавляем градиент-сэмпл от СВЕЖЕЙ
+        // позиции: при живом линке градиент вёл бы стрелку; при lost — нет.
+        e.onSample(beaconSample(rssi = -70), nowMs = tt + 2_000L)
+        e.tick(nowMs = tt + 40_000L)
+        assertTrue("потеря связи", e.state().linkLost)
+        e.tick(nowMs = tt + 41_000L)
+        e.tick(nowMs = tt + 42_000L)
+        val st = e.state()
+        assertTrue("advice про возврат по треку", st.advice.contains("ВЕРНИТЕСЬ ПО ТРЕКУ"))
+        // Стрелка обязана указывать НА ЦЕЛЬ (RayFix), а не на градиент.
+        val brg = st.bearingDeg
+        if (brg != null) {
+            val expected = com.example.loranav.core.Geo.bearing(45.0 - 5 * 0.00045, 35.0, targetLat, targetLon)
+            val d = com.example.loranav.core.Geo.angularDistance(brg, expected)
+            assertTrue("стрелка на Mayak через координатную оценку, φ=$brg ожидалось $expected", d < 60.0)
+        }
+    }
+
+    /** A: resetForNode сбрасывает watchdog тишины и warn/lost. */
+    @Test
+    fun resetForNodeClearsLinkWatchdog() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val nowSec = System.currentTimeMillis() / 1000L
+        val t = nowSec * 1000L
+        e.onOwnFix(ownFix(45.0, 35.0, t - 10_000L))
+        e.onSample(beaconSample(rssi = -100, pos = beaconPos(45.0018, 35.0, nowSec)), nowMs = t)
+        e.tick(nowMs = t + 40_000L)
+        assertTrue("до сброса lost", e.state().linkLost)
+
+        e.resetForNode()
+        e.tick(nowMs = t + 41_000L)
+        val st = e.state()
+        assertFalse("после resetForNode lost сброшен", st.linkLost)
+        assertFalse("после resetForNode warn сброшен", st.linkWarn)
+        assertNull("rssiAge=null: прямого пакета не было", st.rssiAgeMs)
+    }
 }

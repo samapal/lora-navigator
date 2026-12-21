@@ -2205,6 +2205,12 @@ class NavigatorEngine {
     }
 
     /**
+     * A-тесты/диагностика: момент последнего ПРЯМОГО пакета маяка (wall-clock,
+     * мс); 0 — ни одного за сеанс. Возраст в NavState.rssiAgeMs считается
+     * ОТ System.currentTimeMillis() — в тестах с явным nowMs не совпадает.
+     */
+    val lastDirectRxMsDebug: Long get() = lastDirectPacketMs
+    /**
      * B: область вероятности координат маяка — ОДИН источник за раз.
      *
      * Приоритет:
