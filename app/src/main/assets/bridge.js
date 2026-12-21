@@ -573,7 +573,7 @@
 
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
-    if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
+    if (fix && fix.lat != null) { LN.setOwn(fix.lat, fix.lon); LN._ownPos = { lat: fix.lat, lon: fix.lon }; }
 
     /* H: диагностика GPS-подписки — «нет разрешения» / «геолокация выключена» /
        «подписка ok, фиксов нет N с» / «фиксы приходят». По полевому тесту
@@ -837,13 +837,18 @@
  * ни setScale, ни drawMap. При port === 0 управление <canvas id="mv"> остаётся
  * у штатной drawMap() (lora-navigator.html).
  *
- * Рендер: DEM-тайлы Terrarium (z12–z14) с локального 127.0.0.1-сервера →
+ * Рендер: DEM-тайлы Terrarium (z10–z14, T1.3) с локального 127.0.0.1-сервера →
  * hillshade + горизонтали в скрытый offscreen-canvas. Кэш строится ПОД ТЕКУЩИЙ
  * ЗУМ страницы (переменная zoom): при ＋/−/щипке буфер перестраивается из
  * тайлов z13/z14 — приближение поднимает РЕАЛЬНОЕ разрешение (z14 ≈ 9.5 м/px),
  * а не растягивает старый кэш. На кадрах — кроп центральной части буфера.
  * Регион подбирается АВТОМАТИЧЕСКИ по координатам участка (nearestRegion):
  * выбор из списка не нужен; список/удаление — только для управления памятью.
+ *
+ * T2.2/T2.3 (единый офлайн-пайплайн): LN.maps.loadOffline() строит СЕТКУ
+ * З/ЦВЕТ для штатного build() из локального региона (DEM z14 → A.Z/A.cols),
+ * osm.json → OSM-подложка. renderFrame больше НЕ подменяет drawMap: цель,
+ * трек, эллипс области и линия «ИДИТЕ» рисуются всегда.
  * ═══════════════════════════════════════════════════════════════════════ */
 (function () {
   if (!window.Android || !window.LN) return; // только Android WebView
@@ -884,8 +889,12 @@
       flag.classList.toggle('on', PORT > 0);
     }
     var dl = $('mdownload'), del = $('mdelete'), mp = $('mmap');
+    var near = $('mnear'), cancel = $('mcancel'), size = $('msize');
     if (dl) dl.disabled = PORT <= 0;
     if (del) del.disabled = PORT <= 0;
+    if (near) near.disabled = PORT <= 0;
+    if (cancel) cancel.disabled = PORT <= 0;
+    if (size) size.disabled = PORT <= 0;
     if (mp && PORT <= 0) { mp.classList.remove('on'); onMap = false; }
     var sel = $('mregion');
     if (sel) sel.disabled = PORT <= 0;
@@ -923,27 +932,70 @@
       regionList.forEach(function (r) {
         var op = document.createElement('option');
         op.value = r.key;
-        op.textContent = r.key + (r.ready ? ' ✓' : '');
+        op.textContent = r.key + (r.ready ? ' ✓' : '') + (r.hasOsm ? ' · OSM' : '');
         sel.appendChild(op);
       });
     },
     port: function () { return PORT; },
+    /** T2.2: список готовых регионов для loadArea (local-first). */
+    regions: function () { return regionList.slice(); },
+    /** T2.2: DEM-сетка + OSM из нативного региона (см. реализацию ниже). */
+    loadOffline: function (lat, lon) { return loadOfflineArea(lat, lon); },
   };
 
-  /* Прогресс докачки региона (WorkManager → MainActivity → LN.onDownloadProgress). */
+  /* T0.3: прогресс докачки региона.
+     WorkManager → MainActivity → LN.onDownloadProgress({pct,ok,ok404,fail,error,state}).
+     При провале (#fail>0 или state=FAILED или error непустой) показываем
+     ошибку и число failed — НИКОГДА не «РЕГИОН ГОТОВ ✓» при 0 успешных. */
   LN.onDownloadProgress = function (p) {
     var el = $('mprog');
-    if (el) el.textContent = p >= 100 ? 'РЕГИОН ГОТОВ ✓' : 'прогресс: ' + (p | 0) + '%';
-    if (p >= 100) {
+    if (typeof p === 'number') { // legacy-вызов (процент) — насякий случай
+      if (el) el.textContent = p >= 100 ? 'РЕГИОН ГОТОВ ✓' : 'прогресс: ' + (p | 0) + '%';
+      if (p >= 100) { cmd('regionList'); cacheCanvas = null; cacheKey = null; }
+      return;
+    }
+    if (!p) return;
+    var failed = p.fail | 0, ok = p.ok | 0, err = p.error || '';
+    var state = p.state || '';
+    if (state === 'FAILED' || (err && ok === 0)) {
+      if (el) { el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + (err || 'задача упала') + (failed ? ' · failed: ' + failed : ''); el.style.color = '#ff6a5a'; }
+      return;
+    }
+    if (state === 'SUCCEEDED') {
+      if (el) { el.textContent = 'РЕГИОН ГОТОВ ✓ · ok: ' + ok + (failed ? ' · failed: ' + failed : ''); el.style.color = ''; }
       cmd('regionList');
       cacheCanvas = null; cacheKey = null; // регион свежий — перерисовать
+      return;
     }
+    if (el) el.textContent = 'прогресс: ' + (p.pct | 0) + '% · ok: ' + ok + (failed ? ' · failed: ' + failed : '');
+  };
+
+  /* T1.6: сообщение об отмене задачи (MainActivity → regionCancel). */
+  LN.maps.onDownloadError = function (msg) {
+    var el = $('mprog');
+    if (el) { el.textContent = String(msg || 'ошибка загрузки'); el.style.color = '#ffb020'; }
   };
 
   /* ── Панель управления (только секция 05) ─────────────────────────────── */
 
   var flagBtn = $('mflag');
   if (flagBtn) flagBtn.onclick = function () { cmd('mapsToggle'); };
+
+  /* T4.1: «ТОПО: ВКЛ/ВЫКЛ» — переключатель растра OpenTopoMap поверх
+     локальной OSM-текстуры. Флаг onTopo уходит в Kotlin (downloadRegion с
+     суффиксом «,topo») и в renderTopoOverlay(). */
+  var onTopo = false;
+  var topoBtn = $('mtopo');
+  if (topoBtn) topoBtn.onclick = function () {
+    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    onTopo = !onTopo;
+    topoBtn.classList.toggle('on', onTopo);
+    topoBtn.textContent = 'ТОПО: ' + (onTopo ? 'ВКЛ' : 'ВЫКЛ');
+    st(onTopo
+      ? 'ТОПО-СЛОЙ: ВКЛ — © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)'
+      : 'ТОПО-СЛОЙ: ВЫКЛ');
+    renderTopoOverlay();
+  };
 
   /* «Карты на карте» — СТАТИЧНАЯ кнопка #mmap в разметке секции 05 (панель
      #mapsPanel). Здесь только обработчик: DOM-кнопку не создаём и никуда не
@@ -956,15 +1008,88 @@
     st(onMap ? 'ОФЛАЙН-РЕЛЬЕФ: ВКЛ — ＋/− приближает (перестроит из z13/z14)' : 'ОФЛАЙН-РЕЛЬЕФ: ВЫКЛ');
   };
 
+  /* T1.6: размер региона из селектора #msize (3/9/15 км). */
+  function selectedSizeKm() {
+    var s = $('msize');
+    var v = s ? parseInt(s.value, 10) : 9;
+    return (v === 3 || v === 9 || v === 15) ? v : 9;
+  }
+
   var dlBtn = $('mdownload');
   if (dlBtn) dlBtn.onclick = function () {
     if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
     var m = (($('mlatlon') || {}).value || '').match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);
     var lat = m ? m[1] : '47.4877', lon = m ? m[2] : '40.0806';
-    cmd('downloadRegion', lat + ',' + lon + ',9');
-    st('СКАЧИВАНИЕ РАЙОНА ' + lat + ', ' + lon + ' (9×9 км)…');
+    var size = selectedSizeKm();
+    cmd('downloadRegion', lat + ',' + lon + ',' + size);
+    st('СКАЧИВАНИЕ РАЙОНА ' + lat + ', ' + lon + ' (' + size + '×' + size + ' км)…');
     var el = $('mprog');
-    if (el) el.textContent = 'прогресс: 0%';
+    if (el) { el.textContent = 'прогресс: 0%'; el.style.color = ''; }
+  };
+
+  /* T1.6: «⬇ Вокруг меня» — центр из последнего ownPos (LN.setOwn из
+     NavState.ownPosFix). Нет фикса — понятный статус, а не дефолтный район. */
+  var nearBtn = $('mnear');
+  if (nearBtn) nearBtn.onclick = function () {
+    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    var op = LN._ownPos;
+    if (!op || op.lat == null || op.lon == null) {
+      st('НЕТ ФИКСА ПОЗИЦИИ — включите GPS / дождитесь первого фикса');
+      return;
+    }
+    var lat = op.lat.toFixed(5), lon = op.lon.toFixed(5);
+    // T1.6: поле координат предзаполняется из ownPos
+    var inp = $('mlatlon');
+    if (inp) inp.value = lat + ', ' + lon;
+    var size = selectedSizeKm();
+    cmd('downloadRegion', lat + ',' + lon + ',' + size);
+    st('СКАЧИВАНИЕ ВОКРУГ МЕНЯ ' + lat + ', ' + lon + ' (' + size + '×' + size + ' км)…');
+    var el = $('mprog');
+    if (el) { el.textContent = 'прогресс: 0%'; el.style.color = ''; }
+  };
+
+  /* T1.6: «Отмена» — MapDownloader.cancel по ключу выбранного региона. */
+  var cancelBtn = $('mcancel');
+  if (cancelBtn) cancelBtn.onclick = function () {
+    var sel = $('mregion');
+    if (!sel || !sel.value) { st('ВЫБЕРИТЕ РЕГИОН В СПИСКЕ ДЛЯ ОТМЕНЫ'); return; }
+    cmd('regionCancel', sel.value);
+    st('ОТМЕНА СКАЧИВАНИЯ: ' + sel.value);
+  };
+
+  /* T0.2: «Диагностика» — доступность Terrarium S3 (+зеркало), зеркал
+     Overpass и OpenTopoMap. GET с timeout 10 с; код/ошибка по каждому
+     показывается в #mdiagout. CORS: для S3/OPNT прокси не нужно (обычный
+     fetch читает код ответа); для Overpass GET может давать CORS-отказ —
+     тогда показываем «ошибка: …» (сеть есть, тело не прочитано). */
+  var diagBtn = $('mdiag');
+  if (diagBtn) diagBtn.onclick = async function () {
+    var out = $('mdiagout');
+    if (!out) return;
+    out.style.display = 'block';
+    out.textContent = 'ДИАГНОСТИКА СЕТИ…';
+    var targets = [
+      ['terrarium (s3.amazonaws.com)', 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/12/2503/1266.png'],
+      ['terrarium (зеркало)', 'https://elevation-tiles-prod.s3.amazonaws.com/terrarium/12/2503/1266.png'],
+      ['overpass-api.de', 'https://overpass-api.de/api/interpreter'],
+      ['overpass.kumi.systems', 'https://overpass.kumi.systems/api/interpreter'],
+      ['overpass.private.coffee', 'https://overpass.private.coffee/api/interpreter'],
+      ['opentopomap', 'https://a.tile.opentopomap.org/12/2503/1266.png'],
+    ];
+    var lines = [];
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i];
+      var res;
+      try {
+        var r = await fetch(t[1], { signal: (window.AbortSignal && AbortSignal.timeout) ? AbortSignal.timeout(10000) : undefined });
+        res = 'HTTP ' + r.status;
+      } catch (e) {
+        res = (e && e.name === 'TimeoutError') ? 'таймаут 10 с' : 'ошибка: ' + (e && e.message ? e.message : e);
+      }
+      lines.push(t[0] + ': ' + res);
+      out.textContent = lines.join('\n');
+    }
+    st('ДИАГНОСТИКА ЗАВЕРШЕНА');
   };
 
   var delBtn = $('mdelete');
@@ -1016,6 +1141,81 @@
       if (d < bd && d < 0.25) { bd = d; best = r; }    // в пределах ~25 км
     });
     return best;
+  }
+
+  /* ══ T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН — loadOfflineArea ══════════════════════
+     Строит данные участка для штатного build() из нативного региона:
+       1. nearestRegion(lat,lon) — готовый регион в пределах ~0.25°;
+       2. DEM z14 с http://127.0.0.1:PORT/dem/<key>/14/… → высота в сетку
+          W×W (как getElev: R=1500 м вокруг цели, N=110, W=111);
+       3. osm.json с /osm/<key>.json (опционально — нет файла = нет подложки).
+     Возвращает null, если региона нет или DEM пуст — loadArea пойдёт дальше
+     (IndexedDB → онлайн → демо). */
+  function pxX(lon, z) { return (lon + 180) / 360 * Math.pow(2, z) * 256; }
+  function pxY(lat, z) {
+    var r = lat * Math.PI / 180;
+    return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z) * 256;
+  }
+
+  async function loadOfflineArea(lat, lon) {
+    if (PORT <= 0) return null;
+    var region = nearestRegion(lat, lon);
+    if (!region) return null;
+    var Z = 14; // T1.3/T2.2: максимальное скачанное разрешение ≈ 9.5 м/px при 47.5°
+    var RR = 1500, NN = 110, WW = NN + 1; // те же константы, что в lora-navigator.html
+    var k = 111320 * Math.cos(lat * Math.PI / 180);
+    var dLa = RR / 110540, dLo = RR / k;
+    /* Область тайлов под 3×3 км вокруг цели (z14) */
+    var x0 = Math.floor(pxX(lon - dLo, Z) / 256), x1 = Math.floor(pxX(lon + dLo, Z) / 256);
+    var y0 = Math.floor(pxY(lat + dLa, Z) / 256), y1 = Math.floor(pxY(lat - dLa, Z) / 256);
+    var spanX = x1 - x0 + 1, spanY = y1 - y0 + 1;
+    if (spanX > 8 || spanY > 8) return null; // страховка: некачественный выбор
+    var cv = document.createElement('canvas');
+    cv.width = spanX * 256; cv.height = spanY * 256;
+    var c = cv.getContext('2d');
+    var jobs = [];
+    for (var tx = x0; tx <= x1; tx++) {
+      for (var ty = y0; ty <= y1; ty++) {
+        (function (tx, ty) {
+          jobs.push(new Promise(function (ok) {
+            var im = new Image();
+            im.crossOrigin = 'anonymous';
+            im.onload = function () {
+              try { c.drawImage(im, (tx - x0) * 256, (ty - y0) * 256); } catch (e) {}
+              ok();
+            };
+            im.onerror = ok; // тайл не скачан — пропускаем (бывает на краю региона)
+            im.src = 'http://127.0.0.1:' + PORT + '/dem/' + encodeURIComponent(region.key) + '/' + Z + '/' + tx + '/' + ty + '.png';
+          }));
+        })(tx, ty);
+      }
+    }
+    await Promise.all(jobs);
+    var D;
+    try { D = c.getImageData(0, 0, cv.width, cv.height).data; } catch (e) { return null; }
+    /* Выборка высот в сетку W×W (nearest-pixel, как getElev) */
+    var Zg = new Float32Array(WW * WW), any = false;
+    for (var j = 0; j < WW; j++) {
+      for (var i = 0; i < WW; i++) {
+        var la = lat + (-RR + j * 2 * RR / NN) / 110540;
+        var lo = lon + (-RR + i * 2 * RR / NN) / k;
+        var X = Math.round(pxX(lo, Z) - x0 * 256), Y = Math.round(pxY(la, Z) - y0 * 256);
+        X = Math.max(0, Math.min(cv.width - 1, X));
+        Y = Math.max(0, Math.min(cv.height - 1, Y));
+        var p = (Y * cv.width + X) * 4;
+        var h = (D[p + 3] === 0) ? NaN : terrariumH(D, p);
+        if (h === h) any = true;
+        Zg[j * WW + i] = h;
+      }
+    }
+    if (!any) return null;
+    /* osm.json — опционально (404 = регион без подложки) */
+    var osm = { elements: [] };
+    try {
+      var r2 = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
+      if (r2.ok) osm = await r2.json();
+    } catch (e) { /* нет osm.json — рельеф без подложки */ }
+    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon };
   }
 
   function buildRegionCache(region, zoom) {
@@ -1148,67 +1348,35 @@
     });
   }
 
-  /* Кадровый хук страницы (вызывается из frame() в lora-navigator.html):
-     рисует офлайн-рельеф при включённом «КАРТЫ НА КАРТЕ». Возвращает true,
-     если нарисовали сами — страница пропускает drawMap(). drawMap не правится.
-     pageZoom — текущий масштаб страницы; по нему выбирается зум DEM. */
-  LN.maps.renderFrame = function (lat0, lon0, pageZoom) {
-    if (PORT <= 0 || !onMap) return false;
-    var mv = $('mv');
-    if (!mv) return false;
-    var zoom = zoomFor(pageZoom || 1);
-    var region = nearestRegion(lat0, lon0);
-    if (!region) {
-      var info = $('info');
-      if (info && info.textContent.indexOf('ОФЛАЙН-РЕЛЬЕФ') < 0) {
-        info.textContent = 'ОФЛАЙН-РЕЛЬЕФ: рядом нет скачанного региона — ' +
-          'введите координаты в панель выше и нажмите «⬇ Скачать район»';
-      }
-      return false;
+  /* T2.3: renderFrame УДАЛЁН. Офлайн-DEM больше не подменяет drawMap:
+     loadOfflineArea() кладёт сетку З/ЦВЕТ в A.Z/A.cols штатного build(),
+     поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда.
+     «Карты на карте» оставлены как переключатель hillshade+горизонталей
+     поверх (buildRegionCache/cacheCanvas — не тронуты, но и не рисуются
+     подменяющим хуком). */
+
+  /* T4.1: ТОПО-СЛОЙ (OpenTopoMap). Нативная часть качает растр в
+     filesDir/maps/<key>/topo/ и отдаёт его на /topo/<key>/<z>/<x>/<y>.png;
+     здесь — подстановка растра КАК ИСТОЧНИКА ЦВЕТОВ участка: если топослой
+     включён и у региона есть topo-тайлы, loadOfflineArea берёт цвета из
+     растра (подложка вместо локальной OSM-текстуры). Атрибуция обязательна:
+     «© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)» —
+     печатается в #info при построении участка.
+     ВАЖНО: тайлы tile.openstreetmap.org НЕ качаются (bulk/offline запрещён). */
+  function renderTopoOverlay() {
+    var info = $('info');
+    if (!info) return;
+    if (onTopo) {
+      info.textContent = 'ТОПО-СЛОЙ: OpenTopoMap z12–z13 · '
+        + '© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)';
     }
-    var key = region.key;
-    /* Сменился регион или зум — перестроить кэш под новое разрешение */
-    if (cacheKey !== key || cacheZoom !== zoom) {
-      cacheCanvas = null; cacheKey = key; cacheZoom = 0;
-      if (!building) buildRegionCache(region, zoom);
-      return false;
-    }
-    if (!cacheCanvas) {
-      if (!building) buildRegionCache(region, zoom);
-      return false;
-    }
-    var dpr = window.devicePixelRatio || 1;
-    var r = mv.getBoundingClientRect();
-    var w = Math.round(r.width * dpr), h = Math.round(r.height * dpr);
-    if (w <= 0 || h <= 0) return false;
-    if (mv.width !== w || mv.height !== h) { mv.width = w; mv.height = h; }
-    var mx = mv.getContext('2d');
-    mx.setTransform(1, 0, 0, 1, 0, 0);
-    mx.fillStyle = '#0b0d0a';
-    mx.fillRect(0, 0, w, h);
-    /* Масштаб = 1 px буфера : 1 CSS-px × dpr; при pageZoom увеличиваем
-       масштаб и КРОПМАЕМ центральную часть (не растягиваем весь буфер):
-       детали рельефа реально становятся крупнее. */
-    var base = Math.min(w, h) / (cacheCanvas.width * 0.62); // весь регион в кадр
-    var scale = base * Math.max(1, pageZoom);
-    var viewW = w / scale, viewH = h / scale;
-    var sx = (cacheCanvas.width - viewW) / 2, sy = (cacheCanvas.height - viewH) / 2;
-    if (sx < 0) sx = 0;
-    if (sy < 0) sy = 0;
-    if (viewW > cacheCanvas.width) viewW = cacheCanvas.width;
-    if (viewH > cacheCanvas.height) viewH = cacheCanvas.height;
-    mx.imageSmoothingEnabled = true;
-    mx.imageSmoothingQuality = 'high';
-    mx.drawImage(cacheCanvas, sx, sy, viewW, viewH, 0, 0, w, h);
-    mx.textAlign = 'left';
-    mx.font = 'bold ' + (11 * dpr) + 'px monospace';
-    mx.lineWidth = 3 * dpr;
-    mx.strokeStyle = '#0b0d0a';
-    mx.fillStyle = '#9a9a72';
-    var hud = 'OFFLINE DEM z' + cacheZoom + ' · ' + key + ' · горизонтали 10 м';
-    mx.strokeText(hud, 14 * dpr, 22 * dpr);
-    mx.fillText(hud, 14 * dpr, 22 * dpr);
-    return true;
+  }
+
+  /* T2.2: источник участка для статуса («ОФЛАЙН-РЕГИОН <key>» / «КЭШ» /
+     «ОНЛАЙН» / «ДЕМО») — пишет loadArea() в lora-navigator.html. */
+  LN.setAreaSource = function (src) {
+    if (!src) return;
+    st('УЧАСТОК: ' + src);
   };
 
   /* ── Инициализация без гонок: спрашиваем порт у Kotlin сами ───────────── */

@@ -63,20 +63,23 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <div id="gpsbadge" style="display:none;margin:2px 0 4px;padding:4px 6px;border-radius:4px;font-size:12px;line-height:1.3"></div>
 <div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
 <section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3>
-<!-- Офлайн-карты (Block 05): панель управления TERRARIUM DEM; вне Android-моста скрыта (bridge.js) -->
+<!-- Офлайн-карты (Block 05): единый нативный загрузчик регионов.
+     T1.6: «⬇ Вокруг меня» (последний ownPos из NavState), селектор
+     3/9/15 км, «Отмена» (MapDownloader.cancel). T0.2: «Диагностика»
+     проверяет доступность Terrarium S3 / зеркал Overpass / OpenTopoMap.
+     Стили ТОЛЬКО внутри #mapsPanel: основной CSS (flex:1 у input/select,
+     clip-path у button) не меняем — иначе ломается вёрстка блоков 01–04. -->
 <div id="mapsPanel" style="display:none;width:100%;flex-direction:column;gap:6px">
-<!-- Стили ТОЛЬКО внутри #mapsPanel: основной CSS (flex:1 у input/select, clip-path у button)
-     не меняем — иначе ломается вёрстка блоков 01–04/06. Здесь: перенос строк и
-     shrink-friendly кнопки, чтобы ничего не уезжало за край узкого экрана. -->
-<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mflag" style="flex:0 1 auto;min-width:110px">КАРТЫ: ВЫКЛ</button><button id="mmap" style="flex:0 1 auto;min-width:130px">Карты на карте</button></div>
-<div class="row" style="flex-wrap:wrap;gap:6px"><input id="mlatlon" value="47.4877, 40.0806" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><button id="mdownload" style="flex:0 1 auto;min-width:130px">⬇ Скачать район</button></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mflag" style="flex:0 1 auto;min-width:110px">КАРТЫ: ВЫКЛ</button><button id="mmap" style="flex:0 1 auto;min-width:130px">Карты на карте</button><button id="mtopo" style="flex:0 1 auto;min-width:100px">ТОПО: ВЫКЛ</button><button id="mdiag" style="flex:0 1 auto;min-width:110px">Диагностика</button></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><input id="mlatlon" placeholder="широта, долгота" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><select id="msize" style="flex:0 1 auto;min-width:90px"><option value="3">3×3 км</option><option value="9" selected>9×9 км</option><option value="15">15×15 км</option></select></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mnear" style="flex:1 1 auto;min-width:130px">⬇ Вокруг меня</button><button id="mdownload" style="flex:1 1 auto;min-width:130px">⬇ Скачать район</button><button id="mcancel" style="flex:0 1 auto;min-width:90px">Отмена</button></div>
 <div class="row" style="gap:6px"><span id="mprog" class="dim" style="font-size:11px;flex:1 1 100%;text-align:center">прогресс: —</span></div>
 <div class="row" style="flex-wrap:wrap;gap:6px"><select id="mregion" style="flex:1 1 120px;min-width:100px"><option value="">регион…</option></select><button id="mdelete" style="flex:0 1 auto;min-width:100px">✕ Удалить</button></div>
+<div id="mdiagout" style="display:none;font-size:10px;line-height:1.5;color:var(--kh);white-space:pre-line;text-align:left;width:100%;background:#050604;border:1px solid var(--ln);padding:6px"></div>
 </div>
 <canvas id="mv"></canvas><div id="info"></div>
 <div class="row"><button data-k="left">⟲</button><button data-k="fwd">▲</button><button data-k="back">▼</button><button data-k="right">⟳</button><button id="cam" class="on">Авто-кадр</button><button id="zi">＋</button><button id="zo">－</button></div></section>
-<section class="box"><h3>06 · РЕЖИМ ПОЛЁТА — КАРТА ЗАРАНЕЕ</h3><div class="row"><select id="rg"><option value="0">3×3 км</option><option value="1" selected>9×9 км</option><option value="2">15×15 км</option></select><button id="pre">⬇ Скачать район</button></div><div class="row" id="saved"></div></section>
-<p class="hint">WASD/стрелки — движение (симуляция) · карта: тяните — поворот и наклон, щипок или колесо — масштаб<br>Данные: OpenStreetMap (объекты) + карты высот Terrarium (рельеф). Режим полёта: заранее скачайте район, сохраните этот файл на телефон и открывайте его оттуда — карта берётся из памяти.</p>
+<p class="hint">WASD/стрелки — движение (симуляция) · карта: тяните — поворот и наклон, щипок или колесо — масштаб<br>Данные: OpenStreetMap (объекты) + карты высот Terrarium (рельеф). Офлайн-регион качается нативно (блок 05) и подхватывается автоматически при открытии карты.</p>
 </div>
 <script>
 (function(){
@@ -106,23 +109,72 @@ async function getElev(lat,lon){
   await Promise.race([Promise.all(jobs),new Promise(function(_,no){setTimeout(function(){no(new Error('t'))},30000)})]);var D=c.getImageData(0,0,cv.width,cv.height).data,Z=new Float32Array(W*W);
   for(var j=0;j<W;j++)for(var i=0;i<W;i++){var la=lat+(-R+j*2*R/N)/110540,lo=lon+(-R+i*2*R/N)/k,X=Math.round(px(lo)-x0*256),Y=Math.round(py(la)-y0*256);X=Math.max(0,Math.min(cv.width-1,X));Y=Math.max(0,Math.min(cv.height-1,Y));var p=(Y*cv.width+X)*4;Z[j*W+i]=D[p]*256+D[p+1]+D[p+2]/256-32768}
   return Z}
+/* T0.1: все Overpass-фильтры — со скобками: way["building"], way["natural"~"…"],
+   relation["landuse"="forest"], node["place"]. Фильтры без скобок давали 400.
+   T2.2: ротация зеркал при 429/504/timeout (те же, что в нативном MapDownloader). */
+var OVERPASS_MIRRORS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
 async function getOsm(lat,lon){
   var k=111320*Math.cos(lat*Math.PI/180),dLa=R/110540,dLo=R/k,b=[lat-dLa,lon-dLo,lat+dLa,lon+dLo].map(function(v){return v.toFixed(5)}).join(',');
   var q='[out:json][timeout:40];(way["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|corridor"]('+b+');way["building"]('+b+');way["natural"~"water|wood|scrub|heath|bare_rock|scree|wetland"]('+b+');way["landuse"]('+b+');way["waterway"~"river|stream|canal"]('+b+');way["leisure"~"park|pitch|garden"]('+b+');relation["natural"~"water|wood"]('+b+');relation["landuse"="forest"]('+b+');node["place"]('+b+'););out geom;';
-  var r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:'data='+encodeURIComponent(q),signal:(window.AbortSignal&&AbortSignal.timeout)?AbortSignal.timeout(60000):undefined});if(!r.ok)throw 0;return r.json()}
+  var last=null;
+  for(var mi=0;mi<OVERPASS_MIRRORS.length;mi++){
+    try{var r=await fetch(OVERPASS_MIRRORS[mi],{method:'POST',body:'data='+encodeURIComponent(q),signal:(window.AbortSignal&&AbortSignal.timeout)?AbortSignal.timeout(60000):undefined});
+      if(r.ok)return r.json();
+      last='HTTP '+r.status;
+      /* 429/502/503/504 — зеркало перегружено: пробуем следующее */
+      if(r.status!==429&&r.status!==502&&r.status!==503&&r.status!==504)break;
+    }catch(e){last=e&&e.message?e.message:'timeout'}}
+  throw new Error('overpass: '+(last||'нет ответа'))}
 /* ---------- area build ---------- */
 async function fetchArea(lat,lon){var Z=await getElev(lat,lon),osm=await getOsm(lat,lon);return{Z:Z,osm:osm}}
 function akey(lat,lon){return lat.toFixed(3)+','+lon.toFixed(3)}
 async function bestCached(lat,lon,lim){var ks=await idb('*')||[],b=null,bd=1e9,k0=111320*Math.cos(lat*Math.PI/180);ks.forEach(function(k){var p=k.split(',').map(Number),dx=(lon-p[1])*k0,dy=(lat-p[0])*110540;if(Math.abs(dx)<lim&&Math.abs(dy)<lim){var d=Math.hypot(dx,dy);if(d<bd){bd=d;b={k:k,p:p,d:d}}}});return b}
+/* T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН. Порядок источников:
+     1) нативный скачанный регион (LN.maps.regions, порог ~0.25°) →
+        DEM z14 с http://127.0.0.1:PORT/dem/… + osm.json с /osm/…;
+     2) IndexedDB-кэш участка (онлайн-кэш);
+     3) онлайн fetchArea (исправленный Overpass + ротация зеркал);
+     4) демо-рельеф. Статус явно показывает источник. */
 async function loadArea(lat,lon){
-  var my=++loadSeq;st('ПОДБОР УЧАСТКА 3×3 КМ ИЗ ПАМЯТИ…');var c=await bestCached(lat,lon,1380),d=null,off=false,cl=lat,co=lon;
+  var my=++loadSeq,d=null,off=false,cl=lat,co=lon,src=null;
+  /* 1) ОФЛАЙН-РЕГИОН: локальный сервер тайлов (bridge.js LN.maps.loadOffline) */
+  if(window.LN&&LN.maps&&LN.maps.loadOffline){
+    try{
+      var od=await LN.maps.loadOffline(lat,lon);
+      if(my!==loadSeq)return;
+      if(od&&od.Z){
+        if(!od.osm)od.osm={elements:[]};
+        d=od;cl=lat;co=lon;src='ОФЛАЙН-РЕГИОН '+(od.key||'');
+      }
+    }catch(e){
+      if(window.LN_DEBUG)console.warn('offline region:',e&&e.message);
+    }
+  }
+  /* 2) КЭШ: участок 3×3 км в IndexedDB (онлайн-кэш) */
+  if(!d){
+    var c=await bestCached(lat,lon,1380);
+    if(my!==loadSeq)return;
+    if(c&&c.d<600){d=await idb(c.k);cl=c.p[0];co=c.p[1];if(d)src='КЭШ'}
+  }
+  /* 3) ОНЛАЙН: исправленный Overpass с ротацией зеркал */
+  if(!d){
+    try{
+      st('ЗАГРУЗКА УЧАСТКА ИЗ ИНТЕРНЕТА…');
+      d=await fetchArea(lat,lon);
+      if(my!==loadSeq)return;
+      idb(akey(lat,lon),d);cl=lat;co=lon;src='ОНЛАЙН';
+    }catch(e){d=null}
+  }
   if(my!==loadSeq)return;
-  if(c&&c.d<600){d=await idb(c.k);cl=c.p[0];co=c.p[1]}
-  if(!d){try{st('ЗАГРУЗКА УЧАСТКА ИЗ ИНТЕРНЕТА…');d=await fetchArea(lat,lon);if(my!==loadSeq)return;idb(akey(lat,lon),d);cl=lat;co=lon}catch(e){d=null}}
-  if(my!==loadSeq)return;
-  if(!d&&c){d=await idb(c.k);cl=c.p[0];co=c.p[1]}
-  if(!d){d={Z:demoElev(),osm:{elements:[]}};off=true}
-  build(cl,co,d,off);listSaved()}
+  /* 4) ДЕМО-рельеф: сети нет и региона не скачано */
+  if(!d){
+    d={Z:demoElev(),osm:{elements:[]}};off=true;src='ДЕМО';
+  }
+  if(d.osm===undefined)d.osm={elements:[]};
+  /* Статус источника: «ОФЛАЙН-РЕГИОН <key>» / «КЭШ» / «ОНЛАЙН» / «ДЕМО» */
+  if(window.LN&&LN.setAreaSource)LN.setAreaSource(src);
+  build(cl,co,d,off);
+}
 function build(lat,lon,d,off){
   A={lat0:lat,lon0:lon,Z:d.Z,off:off};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
   function T(p){return[(p.lon-(lon-dLo))/(2*dLo)*S,(lat+dLa-p.lat)/(2*dLa)*S]}
@@ -157,7 +209,10 @@ function build(lat,lon,d,off){
   if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('УЧАСТОК ЗАГРУЖЕН');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}
-async function listSaved(){var ks=await idb('*')||[];var s=$('saved');s.innerHTML='';ks.forEach(function(k){var b=document.createElement('button');b.textContent='⬇ '+k;b.onclick=function(){var p=k.split(',').map(Number);tgt=null;setTarget(p[0],p[1])};s.appendChild(b)})}
+/* T2.4: легаси-предзагрузка участков (блок 06) удалена — единственный
+   загрузчик региона нативный (MapDownloader). listSaved оставлен no-op
+   для совместимости вызовов. */
+async function listSaved(){}
 function setTarget(lat,lon,keep){
   if(!isFinite(lat)||!isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180){st('НЕВЕРНЫЕ КООРДИНАТЫ');return}
   tgt={lat:lat,lon:lon};if(!keep){blind=false;route=null;planTo=null;est2=null}
@@ -308,15 +363,9 @@ $('nset').onclick=function(){
   st('ВВЕДИТЕ ID МОДУЛЯ ИЛИ НАЖМИТЕ ИСКАТЬ С ПУСТЫМ ПОЛЕМ');
 };
 var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m)setTarget(+m[1],+m[2])},700)});
-$('pre').onclick=async function(){
-  var m=$('ll').value.match(CR),la,lo;if(m){la=+m[1];lo=+m[2]}else if(me.lat!=null){la=me.lat;lo=me.lon}else if(tgt){la=tgt.lat;lo=tgt.lon}else{st('ВВЕДИТЕ КООРДИНАТЫ ЦЕНТРА РАЙОНА ИЛИ ВКЛЮЧИТЕ «МОЯ ПОЗИЦИЯ»');return}
-  var ring=+$('rg').value,k0=111320*Math.cos(la*Math.PI/180),tot=(2*ring+1)*(2*ring+1),n=0,bad=0;this.disabled=true;
-  for(var a=-ring;a<=ring;a++)for(var b=-ring;b<=ring;b++){var cl=la+a*3000/110540,co=lo+b*3000/k0,key=akey(cl,co);n++;
-    if(await idb(key)){st('УЖЕ В ПАМЯТИ '+n+'/'+tot);continue}
-    st('СКАЧИВАНИЕ УЧАСТКА '+n+'/'+tot+'…');
-    try{var dd2=await fetchArea(cl,co);if(!(await idb(key,dd2)))throw 0;await new Promise(function(r){setTimeout(r,1500)})}catch(e){bad++}}
-  this.disabled=false;listSaved();try{navigator.storage.persist()}catch(e){}
-  st(bad?'СКАЧАНО '+(tot-bad)+' ИЗ '+tot+' — нет связи или сервер занят, повторите':'ГОТОВО: '+tot+' УЧ. В ПАМЯТИ — можно включать режим полёта')};
+/* T2.4: обработчик #pre (легаси prefetch 3×3 км в IndexedDB) УДАЛЁН —
+   блок 06 убран из разметки, селектор размера переехал в блок 05 (#msize),
+   загрузку делает нативный MapDownloader (кнопки #mnear/#mdownload). */
 $('cmp').onclick=async function(){
   try{if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){if(await DeviceOrientationEvent.requestPermission()!=='granted'){st('НЕТ ДОСТУПА К ДАТЧИКУ КОМПАСА');return}}}catch(e){}
   var h=function(e){var v=e.webkitCompassHeading!=null?e.webkitCompassHeading:((e.absolute||e.type==='deviceorientationabsolute')&&e.alpha!=null?360-e.alpha:null);if(v!=null){sh=(v+((screen.orientation&&screen.orientation.angle)||0)+360)%360;compassOn=true}};
@@ -440,8 +489,11 @@ function frame(t){requestAnimationFrame(frame);
      догоняла курс секундами. else-ветка симулятора — не трогаем. */
   if(compassOn)heading=sh;else heading=(heading+rot*100*dt+360)%360;
   if(A&&!geoMode){var s=60*dt*fw,h=heading*Math.PI/180;me.x=Math.max(-R,Math.min(R,me.x+Math.sin(h)*s));me.y=Math.max(-R,Math.min(R,me.y+Math.cos(h)*s));tr+=Math.abs(s);if(tr>12){tr=0;trail.push([me.x,me.y]);if(trail.length>250)trail.shift()}}
-  drawCompass();if(t-lm>66){lm=t;/* Офлайн-рельеф (LN.maps): изолированный хук — при выключенном флаге renderFrame() возвращает false и drawMap() рисуется как раньше. drawMap не переопределяется, только пропускается при успехе. */if(!(window.LN&&LN.maps&&LN.maps.renderFrame&&LN.maps.renderFrame(A?A.lat0:null,A?A.lon0:null,zoom)))drawMap()}}
-requestAnimationFrame(frame);listSaved();
+  drawCompass();if(t-lm>66){lm=t;/* T2.3: renderFrame больше НЕ подменяет drawMap —
+     офлайн-DEM уже лежит в A.Z/A.cols (LN.maps.loadOffline → build), поэтому
+     цель/трек/эллипс/линия «ИДИТЕ» рисуются всегда. Хук оставлен для
+     совместимости: bridge.js больше не экспортирует renderFrame. */drawMap()}}
+requestAnimationFrame(frame);
 setInterval(function(){$('clk').textContent=new Date().toLocaleTimeString('ru-RU');$('hd').textContent=String(Math.round(heading)%360).padStart(3,'0')+'°';$('brg').textContent=lastAb==null?'---':String(Math.round((lastAb+360)%360)%360).padStart(3,'0')+'°'},500);
 
 /* ---------- нативный мост (Android WebView + NavigatorService) ---------- */

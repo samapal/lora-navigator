@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
  * Локальный HTTP-сервер раздачи офлайн-тайлов для WebView (Block 05):
  *
  *   GET /dem/<key>/<z>/<x>/<y>.png -> filesDir/maps/<key>/dem/<z>/<x>/<y>.png
+ *   GET /osm/<key>.json            -> filesDir/maps/<key>/osm.json        (application/json)
+ *   GET /topo/<key>/<z>/<x>/<y>.png-> filesDir/maps/<key>/topo/<z>/<x>/<y>.png
  *
  * Правила:
  *  * ServerSocket синхронно на InetAddress.getByName("127.0.0.1") с портом 0
@@ -117,6 +119,16 @@ class TileFileServer(private val store: TileStore) {
      */
     private fun serveTile(path: String, out: OutputStream) {
         if (!path.startsWith(DEM_PREFIX)) {
+            // Фаза 2: /osm/<key>.json — векторные OSM-данные региона
+            if (path.startsWith(OSM_PREFIX)) {
+                serveOsm(path, out)
+                return
+            }
+            // Фаза 4: /topo/<key>/<z>/<x>/<y>.png — растр OpenTopoMap
+            if (path.startsWith(TOPO_PREFIX)) {
+                serveTopo(path, out)
+                return
+            }
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
@@ -137,6 +149,63 @@ class TileFileServer(private val store: TileStore) {
             return
         }
         val f = File(base, "dem/${parts[1]}/${parts[2]}/${parts[3]}")
+        respondFile(f, base, out, "image/png")
+    }
+
+    /**
+     * /osm/<key>.json — application/json, CORS *, те же правила
+     * path-traversal, что и для DEM. 404 без fallback: WebView на file://
+     * не должен висеть в сети.
+     */
+    private fun serveOsm(path: String, out: OutputStream) {
+        val rel = path.removePrefix(OSM_PREFIX).trimStart('/')
+        if (rel.isEmpty() || rel.contains("..") || !rel.lowercase().endsWith(".json")) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val key = rel.removeSuffix(".json").let { s ->
+            s.substringBeforeLast('.', s) // «<key>.json»
+        }
+        if (key.isEmpty() || key.contains('/')) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val base = store.resolveTilesDir(key)
+        if (base == null) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        respondFile(File(base, "osm.json"), base, out, "application/json")
+    }
+
+    /**
+     * /topo/<key>/<z>/<x>/<y>.png — растр OpenTopoMap (Фаза 4).
+     * Те же правила: только из активного региона, канонический путь.
+     */
+    private fun serveTopo(path: String, out: OutputStream) {
+        val rel = path.removePrefix(TOPO_PREFIX).trimStart('/')
+        if (rel.isEmpty() || rel.contains("..")) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val parts = rel.split("/")
+        if (parts.size != 4 || parts[3].lowercase() != "png") {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val base = store.resolveTilesDir(parts[0])
+        if (base == null) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        respondFile(File(base, "topo/${parts[1]}/${parts[2]}/${parts[3]}"), base, out, "image/png")
+    }
+
+    /**
+     * Общая раздача файла: канонический путь внутри каталога региона
+     * (защита от ../), 200 + MIME или мгновенный 404 без fallback.
+     */
+    private fun respondFile(f: File, base: File, out: OutputStream, contentType: String) {
         val canonBase = base.canonicalFile
         val canonF = runCatching { f.canonicalFile }.getOrNull()
         if (canonF == null || !canonF.isFile ||
@@ -150,7 +219,7 @@ class TileFileServer(private val store: TileStore) {
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
-        respond(out, 200, "OK", bytes, contentType = "image/png")
+        respond(out, 200, "OK", bytes, contentType = contentType)
     }
 
     private fun respond(
@@ -177,6 +246,13 @@ class TileFileServer(private val store: TileStore) {
     companion object {
         private const val TAG = "TileFileServer"
         const val DEM_PREFIX = "/dem/"
+
+        /** Фаза 2: GET /osm/<key>.json → filesDir/maps/<key>/osm.json. */
+        const val OSM_PREFIX = "/osm/"
+
+        /** Фаза 4: GET /topo/<key>/<z>/<x>/<y>.png → растр OpenTopoMap. */
+        const val TOPO_PREFIX = "/topo/"
+
         private const val SOCKET_TIMEOUT_MS = 2000
         private const val MAX_THREADS = 4
 
@@ -186,5 +262,18 @@ class TileFileServer(private val store: TileStore) {
          */
         fun tileContentType(path: String): String? =
             if (path.startsWith(DEM_PREFIX) && path.lowercase().endsWith(".png")) "image/png" else null
+
+        /**
+         * Контракт MIME для всех трёх маршрутов (/dem/, /osm/, /topo/).
+         * null — 404 с пустым телом (НИКАКОГО онлайн-fallback).
+         */
+        fun contentType(path: String): String? = when {
+            tileContentType(path) != null -> "image/png"
+            path.startsWith(OSM_PREFIX) &&
+                path.lowercase().endsWith(".json") &&
+                !path.contains("..") -> "application/json"
+            path.startsWith(TOPO_PREFIX) && path.lowercase().endsWith(".png") -> "image/png"
+            else -> null
+        }
     }
 }

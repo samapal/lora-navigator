@@ -205,22 +205,35 @@ class ElevModel(private val tilesDir: File) {
          * bilinear-выборка высоты из dem/{z}/{x}/{y}.png; отрезки marching
          * squares между соседними узлами — для JS-рендера контуров.
          *
+         * T4.2 (исправлено):
+         *  • долгота пересчитывается в градусы ЧЕРЕЗ 1/(111320·cos(lat)) —
+         *    раньше использовалась «плоская» сетка с делением на 111.32 без
+         *    косинуса (на широте 47.5° ошибка ≈ 1.5× по долготе);
+         *  • функция принимает явный экземпляр model: использует реальный
+         *    tilesDir и LruCache вместо мёртвого ElevModel(File("."));
+         *  • случай marching squares cnt==4 (седло) разрешается по значению
+         *    центра квадрата: два отрезка (1-3, 2-0), cnt∈{0,4 без седла} — 0.
+         *
          * @return (gridN, minH, maxH, отрезки) или null, если нет ни одного тайла.
          */
-        fun contours(
+        fun buildContours(
+            model: ElevModel,
             lat0: Double, lon0: Double, sizeKm: Double,
             gridN: Int = 128, intervalM: Double = 10.0, zoom: Int = DEM_DEFAULT_ZOOM,
         ): Contours? {
-            val model = ElevModel(File("."))
             val halfKm = sizeKm / 2.0
             val h = FloatArray(gridN * gridN)
             var minH = Double.POSITIVE_INFINITY
             var maxH = Double.NEGATIVE_INFINITY
             var any = false
+            // T4.2: метр на градус долготы НА ШИРОТЕ региона
+            val mPerDegLon = (111_320.0 * cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
+            val halfDegLat = halfKm / 111.32
+            val halfDegLon = halfKm / mPerDegLon
             for (j in 0 until gridN) for (i in 0 until gridN) {
-                // j=0 — север (lat0 + halfKm), i=0 — запад
-                val lat = lat0 + halfKm - (j.toDouble() / (gridN - 1)) * sizeKm
-                val lon = lon0 - halfKm + (i.toDouble() / (gridN - 1)) * sizeKm
+                // j=0 — север (lat0 + halfLat), i=0 — запад
+                val lat = lat0 + halfDegLat - (j.toDouble() / (gridN - 1)) * 2 * halfDegLat
+                val lon = lon0 - halfDegLon + (i.toDouble() / (gridN - 1)) * 2 * halfDegLon
                 val e = runCatching { model.elevation(lat, lon, zoom)?.meters }.getOrNull()
                 if (e != null && !e.isNaN() && e > NO_DATA_THRESHOLD) {
                     h[j * gridN + i] = e.toFloat()
@@ -241,9 +254,23 @@ class ElevModel(private val tilesDir: File) {
                 if (a.isNaN() || b.isNaN() || c.isNaN() || d.isNaN()) continue
                 for (lv in levels) {
                     val l = lv.toFloat()
-                    var cnt = 0
-                    if (a > l) cnt++; if (b > l) cnt++; if (c > l) cnt++; if (d > l) cnt++
-                    if (cnt != 2) continue
+                    val above = booleanArrayOf(a > l, b > l, c > l, d > l)
+                    val cnt = above.count { it }
+                    if (cnt == 0 || cnt == 4) {
+                        // Седло (1-3 и 2-0 выше/ниже): решаем по центру квадрата
+                        if (cnt == 0) continue
+                        val center = (a + b + c + d) / 4.0f
+                        val sCenter = center > l
+                        if (sCenter == above[0]) {
+                            // a,b выше; c,d ниже — отрезок d-a ... b-c
+                            segs.add(ContourSegment(j * gridN + i, (j + 1) * gridN + i, levels.indexOf(lv)))
+                            segs.add(ContourSegment((j + 1) * gridN + i + 1, j * gridN + i + 1, levels.indexOf(lv)))
+                        } else {
+                            segs.add(ContourSegment(j * gridN + i, j * gridN + i + 1, levels.indexOf(lv)))
+                            segs.add(ContourSegment((j + 1) * gridN + i + 1, (j + 1) * gridN + i, levels.indexOf(lv)))
+                        }
+                        continue
+                    }
                     // Пересечения рёбер quadrilateral (a-b верх, b-c право, c-d низ, d-a лево)
                     val pts = ArrayList<Int>()
                     fun cross(v0: Float, v1: Float, p0: Int, p1: Int) {

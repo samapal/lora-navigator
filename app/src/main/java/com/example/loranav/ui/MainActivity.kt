@@ -71,7 +71,6 @@ class MainActivity : AppCompatActivity() {
     /* ── Офлайн-карты (Block 05): изолированный модуль maps ──
        Логика блоков 01–04 не зависит от этих полей. */
     private var tileServer: TileFileServer? = null
-    private var mapsWorkObserved = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
@@ -146,6 +145,9 @@ class MainActivity : AppCompatActivity() {
         web = WebView(this)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
+        /* T1.5: страховка к network_security_config.xml — WebView на file://
+           не должен резать http://127.0.0.1:<порт>/dem/… как mixed content. */
+        web.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         web.setBackgroundColor(0xFF0A0E0A.toInt())
         web.addJavascriptInterface(Bridge(), "Android")
         web.webViewClient = object : WebViewClient() {
@@ -744,6 +746,12 @@ class MainActivity : AppCompatActivity() {
                     "mapsToggle" -> toggleMapsFeature()
                     "downloadRegion" -> downloadRegion(arg)
                     "regionList" -> postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    /* T1.6: отмена докачки выбранного региона (кнопка «Отмена»). */
+                    "regionCancel" -> {
+                        MapDownloader.cancel(this@MainActivity, arg)
+                        postToWeb("LN.maps.onDownloadError('СКАЧИВАНИЕ ОТМЕНЕНО')")
+                        postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    }
                     "regionDelete" -> {
                         TileStore(this@MainActivity).deleteRegion(arg)
                         postToWeb("LN.maps.onRegionList(${regionsJson()})")
@@ -756,9 +764,12 @@ class MainActivity : AppCompatActivity() {
 
     // ── Офлайн-карты (Block 05): изолированные хелперы ──────────────────────────────
 
-    /** Старт TileFileServer при включённом флаге (до загрузки WebView). */
+    /**
+     * Старт TileFileServer при включённом флаге (до загрузки WebView).
+     * T1.1: MapDownloader.init() больше НЕ здесь — вызывается из
+     * NavApp.onCreate() (Application-контекст, без гонки с WorkManager).
+     */
     private fun startTileServerIfEnabled() {
-        MapDownloader.init(this)
         if (!MapsFeature.isEnabled(this)) return
         runCatching {
             val server = TileFileServer(TileStore(this))
@@ -768,6 +779,7 @@ class MainActivity : AppCompatActivity() {
         }.onFailure {
             Log.w(TAG, "maps: сервер не запущен: ${it.message}")
         }
+        // T1.4: единая подписка на ВСЕ задачи докачки (по общему тегу).
         observeMapsWork()
     }
 
@@ -793,7 +805,12 @@ class MainActivity : AppCompatActivity() {
         postToWeb("LN.maps.onToggle($json)")
     }
 
-    /** Скачивание региона: arg = "lat,lon,sizeKm" (дефолт — Новочеркасск 9×9 км). */
+    /**
+     * Скачивание региона: arg = "lat,lon,sizeKm" (дефолт — Новочеркасск 9×9 км).
+     * T1.6: размер 3/9/15 км приходит из селектора блока 05; предохранитель
+     * MAX_TILES внутри MapDownloader отклонит слишком большой bbox с
+     * понятным сообщением в #mprog (а не молчаливым «ГОТОВ ✓»).
+     */
     private fun downloadRegion(arg: String) {
         if (!MapsFeature.isEnabled(this)) {
             toast("Офлайн-карты выключены")
@@ -805,7 +822,6 @@ class MainActivity : AppCompatActivity() {
         val size = parts.getOrNull(2)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_SIZE_KM
         val key = TileStore.Region.makeKey(lat, lon, size)
         MapDownloader.enqueue(this, key, lat, lon, size)
-        observeMapsWork()
         toast("Скачивание региона $key запущено")
     }
 
@@ -819,25 +835,54 @@ class MainActivity : AppCompatActivity() {
                 put("lon0", r.lon0)
                 put("sizeKm", r.sizeKm)
                 put("ready", r.ready)
+                // Фаза 2: osm.json есть — карта отрисуется с подложкой
+                put("hasOsm", r.hasOsm)
             })
         }
         return arr.toString()
     }
 
-    /** Прогресс докачки: WorkInfo → LN.onDownloadProgress(p) (0..100). */
+    /**
+     * T1.4: прогресс докачки ЛЮБОГО региона.
+     *
+     * Было: getWorkInfosForUniqueWorkFlow(name дефолтного региона) + флаг
+     * mapsWorkObserved — прогресс работал только для Новочеркасска, а
+     * повторный вызов ничего не подписывал.
+     * Стало: getWorkInfosByTagFlow по общему тегу задач докачки
+     * (MapDownloader.addTag(TAG) при enqueue) — работает для ЛЮБОГО региона
+     * и для повторных постановок. Дедупликация — по сигнатуре
+     * (id|state|pct|error): одно и то же обновление не уходит в JS дважды.
+     */
+    private var mapsWorkObserved = false
+    private var lastWorkSig: String? = null
+
     private fun observeMapsWork() {
         if (mapsWorkObserved) return
         mapsWorkObserved = true
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 WorkManager.getInstance(this@MainActivity)
-                    .getWorkInfosForUniqueWorkFlow(MapDownloader.workName(TileStore.Region.makeKey(
-                        MapDownloader.DEFAULT_LAT, MapDownloader.DEFAULT_LON, MapDownloader.DEFAULT_SIZE_KM
-                    )))
+                    .getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)
                     .collectLatest { infos ->
                         infos.forEach { info ->
-                            val pct = info.progress.getInt("pct", 0)
-                            postToWeb("LN.onDownloadProgress($pct)")
+                            val p = info.progress
+                            val err = p.getString("error") ?: ""
+                            val sig = "${info.id}|${info.state}|${p.getInt("pct", 0)}|$err"
+                            if (sig == lastWorkSig) return@forEach
+                            lastWorkSig = sig
+                            val json = JSONObject().apply {
+                                put("pct", p.getInt("pct", 0))
+                                put("ok", p.getInt("ok", 0))
+                                put("ok404", p.getInt("ok404", 0))
+                                put("fail", p.getInt("fail", 0))
+                                put("error", err)
+                                put("state", info.state.name)
+                            }
+                            postToWeb("LN.onDownloadProgress($json)")
+                            // T1.4: регион доехал — обновить список регионов в JS
+                            if (info.state.isFinished) {
+                                postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                            }
                         }
                     }
             }

@@ -5,25 +5,33 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Плоское хранилище офлайн-регионов карт (Block 05, Вариант B):
- * ТОЛЬКО PNG-тайлы Terrarium DEM 256×256, без OSM/PBF.
+ * Плоское хранилище офлайн-регионов карт (Block 05): PNG-тайлы Terrarium DEM
+ * 256×256, векторные OSM-данные (Overpass, JSON) и опциональный растр
+ * OpenTopoMap (Фаза 4).
  *
- *   filesDir/maps/<key>/index.json        — метаданные региона (bbox, ready)
- *   filesDir/maps/<key>/dem/{z}/{x}/{y}.png
+ *   filesDir/maps/index.json                 — список ключей регионов
+ *   filesDir/maps/<key>/index.json           — метаданные региона (bbox, ready)
+ *   filesDir/maps/<key>/dem/{z}/{x}/{y}.png  — рельеф
+ *   filesDir/maps/<key>/osm.json             — OSM-объекты Overpass (опционально)
+ *   filesDir/maps/<key>/topo/{z}/{x}/{y}.png — растр OpenTopoMap (опционально)
  *
  * Индекс всех регионов — filesDir/maps/index.json (список ключей).
  *
  * Атомарная установка региона: докачка идёт в temp-dir (`<key>.tmp/`),
- * валидация (exists + size>0 + PNG magic-bytes, сэмплированно),
- * затем rename `<key>.tmp → <key>` и атомарная запись index.json
- * (temp+rename). Флаг «ready» выставляется только после полной валидации —
- * полу-регион не может показаться готовым.
+ * валидация (dem/ существует + PNG magic-bytes, сэмплированно), затем
+ * rename `<key>.tmp → <key>` и атомарная запись index.json (temp+rename).
+ * Флаг «ready» выставляется только после полной валидации — полу-регион не
+ * может показаться готовым. osm.json/topo — НЕ обязательны: регион с одними
+ * тайлами рельефа остаётся готовым (карта работает без подложки).
  *
- * Перенесено из ветки offline-maps (TileStore rev.4), упрощено под PNG-хранилище:
- * убраны OSM/pbf-ветки, assets-регионы и PMTiles-метаданные.
+ * T1.2: ключ региона собирается с Locale.ROOT — на ru-локали `%f` давал
+ * «47,488» вместо «47.488», и один и тот же квадрат порождал РАЗНЫЕ ключи
+ * (дубли регионов, промах по /dem/). Старые ключи с запятой при листинге
+ * допускаются (Migration), новые пишутся с точкой.
  */
 class TileStore(private val context: Context) {
 
@@ -36,37 +44,75 @@ class TileStore(private val context: Context) {
         val demZoomRange: IntRange = DEFAULT_DEM_ZOOMS,
         /** Регион полностью скачан и валидирован. */
         val ready: Boolean = false,
+        /** Есть скачанный osm.json — карта отрисуется с подложкой. */
+        val hasOsm: Boolean = false,
     ) {
-        /** Ключ стабильный: «lat,lon,size» с округлением — один и тот же квадрат = один регион. */
         companion object {
+            /**
+             * Ключ стабильный: «lat,lon,size» с округлением — один и тот же
+             * квадрат = один регион. ТРИ ЗНАКА после точки ≈ 100 м: Regions с
+             * таким ключом не дублируются при дрожании ownPos.
+             *
+             * Locale.ROOT обязателен: ru-локаль форматировала бы «47,488».
+             */
             fun makeKey(lat: Double, lon: Double, sizeKm: Double): String =
-                "%.3f_%.3f_%d".format(lat, lon, sizeKm.roundToInt())
+                String.format(Locale.ROOT, "%.3f_%.3f_%d", lat, lon, sizeKm.roundToInt())
+
+            /**
+             * T1.2 миграция: старый ключ мог содержать запятые (ru-локаль) и
+             * десятичную запятую внутри чисел. Нормализуем к «точечному»
+             * виду, чтобы старые загрузки находились по новому ключу.
+             */
+            fun normalizeKey(key: String): String {
+                if (key.isEmpty()) return key
+                // «47,488_40,081_9» → «47.488_40.081_9»: запятая внутри числа.
+                // Разделитель полей — «_», поэтому одна замена ',' → '.' безопасна.
+                val dot = key.replace(',', '.')
+                return dot
+            }
         }
     }
 
-    /** Готовые и скачанные регионы из filesDir. */
+    /** Готовые и скачанные регионы из filesDir (старые ключи допускаются). */
     fun listRegions(): List<Region> {
         val out = mutableListOf<Region>()
         File(context.filesDir, "maps").listFiles()?.forEach { dir ->
             if (!dir.isDirectory || dir.name.endsWith(".tmp")) return@forEach
             val idx = File(dir, "index.json")
             if (!idx.exists()) return@forEach
-            runCatching { out.add(fromJson(JSONObject(idx.readText()))) }
-                .onFailure { Log.w(TAG, "index.json повреждён: ${dir.name}") }
+            runCatching {
+                val r = fromJson(JSONObject(idx.readText()))
+                if (r.key.isNotEmpty()) out.add(r)
+            }.onFailure { Log.w(TAG, "index.json повреждён: ${dir.name}") }
         }
         return out
     }
 
-    /** Регион по ключу или null. */
-    fun region(key: String): Region? = listRegions().firstOrNull { it.key == key }
+    /**
+     * Регион по ключу или null. Допускает совпадение по нормализованному
+     * ключу (T1.2): старые каталоги с запятыми находятся по новому ключу.
+     */
+    fun region(key: String): Region? {
+        val wanted = Region.normalizeKey(key)
+        return listRegions().firstOrNull {
+            it.key == key || Region.normalizeKey(it.key) == wanted
+        }
+    }
 
     /**
      * Корневой каталог тайлов региона: `filesDir/maps/<key>/`.
      * null, если ключ не найден (TileFileServer вернёт 404).
      */
     fun resolveTilesDir(key: String): File? {
-        val f = File(context.filesDir, "maps/$key")
-        return if (f.isDirectory) f else null
+        // 1) точное имя каталога (новый ключ)
+        val direct = File(context.filesDir, "maps/$key")
+        if (direct.isDirectory) return direct
+        // 2) миграционный поиск: листинг и сравнение нормализованных ключей
+        val wanted = Region.normalizeKey(key)
+        File(context.filesDir, "maps").listFiles()?.forEach { d ->
+            if (d.isDirectory && Region.normalizeKey(d.name) == wanted) return d
+        }
+        return null
     }
 
     /** Создать temp-dir для докачки; готовый регион переносится [commitStaging]→rename. */
@@ -80,6 +126,10 @@ class TileStore(private val context: Context) {
      * Атомарная установка региона:
      * валидация staging-дерева (PNG magic-bytes, сэмплированно) →
      * запись index.json со ready=true (temp+rename) → rename .tmp → <key>.
+     *
+     * Старый каталог с «запятным» ключом (T1.2) удаляется до rename — иначе
+     * миграция оставляла бы два региона на один квадрат.
+     *
      * @return true, если регион принят.
      */
     fun commitStaging(staging: File, region: Region): Boolean {
@@ -88,12 +138,21 @@ class TileStore(private val context: Context) {
         // 1) index.json внутри staging-дерева: temp + rename (атомарно на уровне файла)
         val idx = File(staging, "index.json")
         val idxTmp = File(staging, "index.json.tmp")
-        idxTmp.writeText(region.copy(ready = true).toJson().toString())
+        idxTmp.writeText(region.copy(ready = true, hasOsm = File(staging, "osm.json").isFile).toJson().toString())
         if (!idxTmp.renameTo(idx)) return false
-        // 2) rename всего каталога: полу-регион никогда не виден как готовый
+        // 2) вычищаем старый вариант ключа (миграция запятых)
+        val wanted = Region.normalizeKey(region.key)
+        File(context.filesDir, "maps").listFiles()?.forEach { d ->
+            if (d.isDirectory && !d.name.endsWith(".tmp") && Region.normalizeKey(d.name) == wanted) {
+                d.deleteRecursively()
+            }
+        }
+        // 3) rename всего каталога: полу-регион никогда не виден как готовый
         val target = File(context.filesDir, "maps/${region.key}")
         if (target.exists()) target.deleteRecursively()
-        return staging.renameTo(target)
+        val ok = staging.renameTo(target)
+        if (ok) writeGlobalIndex()
+        return ok
     }
 
     /** Отмена/очистка staging-дерева. */
@@ -101,12 +160,24 @@ class TileStore(private val context: Context) {
         File(context.filesDir, "maps/$key.tmp").deleteRecursively()
     }
 
-    /** Удаление региона (home-ключ заблокирован — защита от удаления « Doma → home»). */
+    /** Удаление региона (home-ключ заблокирован — защита от удаления « home»). */
     fun deleteRegion(key: String): Boolean {
         if (key == HOME_KEY) return false
-        if (region(key) == null) return false
+        val dir = resolveTilesDir(key) ?: return false
         discardStaging(key)
-        return File(context.filesDir, "maps/$key").deleteRecursively()
+        val ok = dir.deleteRecursively()
+        if (ok) writeGlobalIndex()
+        return ok
+    }
+
+    /**
+     * Глобальный индекс ключей: JS получает список регионов одним вызовом
+     * (LN.maps.regions()), без обхода файловой системы на стороне WebView.
+     */
+    private fun writeGlobalIndex() {
+        val keys = org.json.JSONArray(listRegions().map { it.key }).toString()
+        runCatching { File(context.filesDir, "maps/index.json").writeText(keys) }
+            .onFailure { Log.w(TAG, "index.json (global) не записан: ${it.message}") }
     }
 
     // ── Валидация: дешёвая, без полного parse ──────────────────────────────
@@ -114,6 +185,7 @@ class TileStore(private val context: Context) {
     /**
      * exists + size>0 + PNG magic (`‰PNG`, 4 байта), сэмплированно
      * до MAX_CHECK файлов (дорого на тысячах файлов; достаточно структуры).
+     * osm.json не проверяется: регион с рельефом остаётся готовым.
      */
     private fun validateRegion(dir: File): Boolean {
         val dem = File(dir, "dem")
@@ -129,8 +201,17 @@ class TileStore(private val context: Context) {
         /** Зарезервированный ключ «домашнего» региона — удаление заблокировано. */
         const val HOME_KEY = "home"
 
-        /** Диапазон зумов DEM Terrarium (z0–12 по плану Block 05). */
-        val DEFAULT_DEM_ZOOMS = 0..12
+        /**
+         * T1.3: зумы DEM Terrarium z10..14. z10–z12 — общий контекст района,
+         * z13/z14 — реальное разрешение под зум страницы (9.5–19 м/px):
+         * именно их не хватало, из-за чего при pageZoom ≥1.3 появлялось
+         * «DEM ПУСТ». Проверено: 9×9 км = 66 тайлов, 15×15 = 156 при широте
+         * 47.5 — укладывается в предохранитель MAX_TILES = 250.
+         */
+        val DEFAULT_DEM_ZOOMS = 10..14
+
+        /** Зум растра OpenTopoMap (Фаза 4): z12..15. */
+        val DEFAULT_TOPO_ZOOMS = 12..15
 
         /** Сколько тайлов сэмплировать при валидации. */
         private const val MAX_CHECK = 32
@@ -156,11 +237,12 @@ class TileStore(private val context: Context) {
             put("demZmin", demZoomRange.first)
             put("demZmax", demZoomRange.last)
             put("ready", ready)
+            put("hasOsm", hasOsm)
         }
 
         private fun fromJson(json: JSONObject): Region {
-            val zminD = json.optInt("demZmin", 0)
-            val zmaxD = json.optInt("demZmax", 12)
+            val zminD = json.optInt("demZmin", DEFAULT_DEM_ZOOMS.first)
+            val zmaxD = json.optInt("demZmax", DEFAULT_DEM_ZOOMS.last)
             return Region(
                 key = json.optString("key"),
                 lat0 = json.optDouble("lat0", 0.0),
@@ -168,6 +250,7 @@ class TileStore(private val context: Context) {
                 sizeKm = json.optDouble("sizeKm", 9.0),
                 demZoomRange = zminD..zmaxD,
                 ready = json.optBoolean("ready", false),
+                hasOsm = json.optBoolean("hasOsm", false),
             )
         }
     }

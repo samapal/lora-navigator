@@ -25,19 +25,29 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
- * Докачка офлайн-региона (Block 05, Вариант B): CoroutineWorker + отдельный
+ * Единый загрузчик офлайн-региона (Block 05): CoroutineWorker + отдельный
  * FGS dataSync (навигационный FGS connectedDevice|location не трогаем).
  *
- * Пайплайн: DEM Terrarium per-tile GET
- *   https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png
- * (тайлы 256x256, z = 0..12) для bbox региона; жёсткий предохранитель:
- * > MAX_TILES (250) тайлов - отклоняем загрузку. Установка региона - только
- * через [TileStore.commitStaging] (staging -> commit, атомарно).
+ * Что качает для региона:
+ *  1. DEM Terrarium per-tile GET
+ *     https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png
+ *     (тайлы 256×256, T1.3: z = 10..14) для bbox региона. Это ОБЯЗАТЕЛЬНАЯ
+ *     часть: без ни одного тайла регион не считается готовым.
+ *  2. (Фаза 2) OSM-вектор из Overpass POST с ротацией зеркал → osm.json.
+ *     ОПЦИОНАЛЬНО: при его отсутствии карта работает с рельефом без подложки.
+ *  3. (Фаза 4) опционально растр OpenTopoMap z12..15 (топо-слой).
  *
- * Прогресс: setProgress(Data) -> Activity наблюдает WorkInfo ->
- * LN.onDownloadProgress(p) (0..100).
+ * Жёсткий предохранитель: > MAX_TILES (250) DEM-тайлов — отклоняем загрузку.
+ * Установка региона — только через [TileStore.commitStaging]
+ * (staging → commit, атомарно).
+ *
+ * T0.3: HTTP 404 (океан/нет покрытия) ≠ ошибка. Считаем ok/ok404/failed
+ * отдельно; если успешных тайлов НОЛЬ — Result.failure() с сообщением, а не
+ * «ГОТОВ ✓». Прогресс публикует не только pct, но и ok/fail/lastError, чтобы
+ * #mprog показал причину, а не радужный успех.
  */
 class MapDownloader(
     private val context: Context,
@@ -55,16 +65,23 @@ class MapDownloader(
         val lat0 = inputData.getDouble(EXTRA_LAT, DEFAULT_LAT)
         val lon0 = inputData.getDouble(EXTRA_LON, DEFAULT_LON)
         val sizeKm = inputData.getDouble(EXTRA_SIZE_KM, DEFAULT_SIZE_KM)
-        val zooms = inputData.getInt(EXTRA_ZMIN, 0)..inputData.getInt(EXTRA_ZMAX, 12)
+        val zooms = inputData.getInt(EXTRA_ZMIN, TileStore.DEFAULT_DEM_ZOOMS.first)..
+            inputData.getInt(EXTRA_ZMAX, TileStore.DEFAULT_DEM_ZOOMS.last)
+        val wantTopo = inputData.getBoolean(EXTRA_TOPO, false)
 
         // Предохранитель: расчётное количество тайлов
         val demTiles = tilesForBbox(lat0, lon0, sizeKm, (zooms.first..zooms.last))
         if (demTiles.size > MAX_TILES) {
             Log.w(TAG, "регион $key отклонён: ${demTiles.size} тайлов > $MAX_TILES")
+            publishError("Регион слишком большой: ${demTiles.size} тайлов > $MAX_TILES")
             return@withContext Result.failure()
         }
 
         val staging = store.stagingDir(key)
+        var ok = 0
+        var ok404 = 0
+        var failed = 0
+        var lastError = ""
         try {
             setForegroundSafe(progressNotification("Подготовка региона…", 0, demTiles.size))
             val total = demTiles.size
@@ -72,14 +89,36 @@ class MapDownloader(
             for ((z, x, y) in demTiles) {
                 coroutineContext.ensureActive()
                 val out = File(staging, "dem/$z/$x/$y.png")
-                if (TileStore.isPng(out)) { done++; continue }
-                val png = fetchTerrarium(z, x, y)
-                if (png != null) {
-                    out.parentFile?.mkdirs()
-                    out.writeBytes(png)
+                if (TileStore.isPng(out)) { ok++; done++; publish(++done, total, ok, ok404, failed, ""); continue }
+                when (val r = fetchTerrarium(z, x, y)) {
+                    is TileFetch.Data -> {
+                        out.parentFile?.mkdirs()
+                        out.writeBytes(r.bytes)
+                        ok++
+                    }
+                    // 404 — океан/нет покрытия: НЕ ошибка, просто пропускаем
+                    is TileFetch.Missing -> ok404++
+                    is TileFetch.Error -> { failed++; lastError = r.message }
                 }
-                // Terrarium 404 (океан/нет покрытия) - просто пропускаем
-                publish(++done, total)
+                publish(++done, total, ok, ok404, failed, lastError)
+            }
+
+            if (ok == 0) {
+                // T0.3: ни одного тайла — это ПРОВАЛ, а не «готово».
+                val msg = if (lastError.isNotEmpty()) lastError else "нет покрытия DEM (все тайлы 404)"
+                Log.w(TAG, "регион $key: успешных тайлов 0 — $msg")
+                publishError("DEM не скачан: $msg")
+                store.discardStaging(key)
+                return@withContext Result.failure()
+            }
+
+            // Фаза 2: OSM-вектор — опциональная часть региона
+            val osmOk = fetchOsm(staging, lat0, lon0, sizeKm)
+            Log.i(TAG, "регион $key: osm.json ${if (osmOk) "получен" else "не получен (рельеф без подложки)"}")
+
+            // Фаза 4: опциональный растр OpenTopoMap
+            if (wantTopo) {
+                fetchTopo(staging, lat0, lon0, sizeKm, key)
             }
 
             val committed = store.commitStaging(
@@ -89,46 +128,222 @@ class MapDownloader(
                     demZoomRange = zooms,
                 ),
             )
-            if (!committed) return@withContext Result.failure()
+            if (!committed) {
+                publishError("Регион не принят хранилищем (валидация не прошла)")
+                return@withContext Result.failure()
+            }
             setForegroundSafe(progressNotification("Регион готов", total, total))
+            publish(total, total, ok, ok404, failed, "")
             Result.success()
         } catch (ce: CancellationException) {
             store.discardStaging(key)
             throw ce
         } catch (e: Exception) {
             Log.w(TAG, "докачка региона $key прервана: ${e.message}")
+            publishError(e.message ?: e.javaClass.simpleName)
             if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
         }
     }
 
-    // ── Сеть ────────────────────────────────────────────────────────────────
+    // ── Сеть: DEM ───────────────────────────────────────────────────────────
 
-    /** Terrarium DEM: /terrarium/{z}/{x}/{y}.png; null — 404/нет покрытия. */
-    private fun fetchTerrarium(z: Int, x: Int, y: Int): ByteArray? = runCatching {
+    private sealed interface TileFetch {
+        class Data(val bytes: ByteArray) : TileFetch
+        /** 404 / нет покрытия — плановый пропуск, не ошибка. */
+        object Missing : TileFetch
+        /** Сетевая ошибка / таймаут / 5xx — учитывается в failed. */
+        class Error(val message: String) : TileFetch
+    }
+
+    /**
+     * Terrarium DEM: /terrarium/{z}/{x}/{y}.png.
+     * T0.3: 404 отличается от IOException/timeout/5xx.
+     */
+    private fun fetchTerrarium(z: Int, x: Int, y: Int): TileFetch = runCatching {
         val conn = (URL("$TERRARIUM_BASE/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
         }
         try {
-            when (conn.responseCode) {
-                200 -> conn.getInputStream().use { it.readBytes() }
-                else -> null
+            when (val code = conn.responseCode) {
+                200 -> TileFetch.Data(conn.getInputStream().use { it.readBytes() })
+                404 -> TileFetch.Missing
+                else -> TileFetch.Error("terrarium z$z/$x/$y: HTTP $code")
             }
         } finally {
             conn.disconnect()
         }
-    }.getOrNull()
+    }.getOrElse { t ->
+        TileFetch.Error("terrarium z$z/$x/$y: ${t.message ?: t.javaClass.simpleName}")
+    }
 
-    private suspend fun publish(done: Int, total: Int) {
+    // ── Сеть: OSM (Overpass) — Фаза 2.1 ─────────────────────────────────────
+
+    /**
+     * Векторные данные OSM для bbox региона. POST с ротацией зеркал при
+     * 429/504/timeout, backoff, timeout 60 с. Результат — filesDir/maps/<key>/osm.json.
+     *
+     * @return true, если JSON получен и записан.
+     */
+    private suspend fun fetchOsm(staging: File, lat0: Double, lon0: Double, sizeKm: Double): Boolean {
+        val query = overpassQueryImpl(lat0, lon0, sizeKm)
+        var attempt = 0
+        var delayMs = OVERPASS_BACKOFF_MS
+        while (attempt < OSM_MIRRORS.size) {
+            coroutineContext.ensureActive()
+            val mirror = OSM_MIRRORS[attempt]
+            val body = runCatching {
+                val conn = (URL(mirror).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = OVERPASS_TIMEOUT_MS
+                    readTimeout = OVERPASS_TIMEOUT_MS
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("User-Agent", USER_AGENT)
+                }
+                try {
+                    conn.getOutputStream().use { it.write(query.toByteArray(Charsets.UTF_8)) }
+                    when (val code = conn.responseCode) {
+                        200 -> conn.getInputStream().use { it.readBytes() }
+                        429, 502, 503, 504 -> null // ротация зеркала
+                        else -> {
+                            Log.w(TAG, "overpass $mirror: HTTP $code")
+                            null
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrElse { t ->
+                Log.w(TAG, "overpass $mirror: ${t.message ?: t.javaClass.simpleName}")
+                null
+            }
+            if (body != null && body.isNotEmpty()) {
+                // Валидность JSON не проверяем строго: если Overpass вернул
+                // элемент-обёртку, JS разберёт его как osm.elements
+                runCatching {
+                    staging.mkdirs()
+                    File(staging, "osm.json").writeBytes(body)
+                }
+                return true
+            }
+            attempt++
+            if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
+            delayMs = minOf(delayMs * 2, OVERPASS_BACKOFF_MS * 4)
+        }
+        return false
+    }
+
+    /**
+     * OverpassQL для bbox региона. T0.1: ВСЕ фильтры — в виде
+     * `way["building"]`, `way["natural"~"…"]`, `relation["landuse"="forest"]`,
+     * `node["place"]`. Раньше часть фильтров шла без скобок
+     * (`way"building"`, `relation"landuse"="forest"`) — Overpass отвечал 400.
+     */
+    private fun overpassQueryImpl(lat0: Double, lon0: Double, sizeKm: Double): String {
+        val mPerDegLon = (111_320.0 * Math.cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
+        val halfLat = sizeKm / 2.0 / 110.54
+        val halfLon = sizeKm / 2.0 / mPerDegLon
+        val south = lat0 - halfLat
+        val north = lat0 + halfLat
+        val west = lon0 - halfLon
+        val east = lon0 + halfLon
+        val bbox = "%.5f,%.5f,%.5f,%.5f".format(Locale.ROOT, south, west, north, east)
+        return "[out:json][timeout:120];(" +
+            "way[\"highway\"][\"highway\"!~\"footway|path|steps|cycleway|pedestrian|corridor\"]($bbox);" +
+            "way[\"building\"]($bbox);" +
+            "way[\"natural\"~\"water|wood|scrub|heath|bare_rock|scree|wetland\"]($bbox);" +
+            "way[\"landuse\"]($bbox);" +
+            "way[\"waterway\"~\"river|stream|canal\"]($bbox);" +
+            "way[\"leisure\"~\"park|pitch|garden\"]($bbox);" +
+            "relation[\"natural\"~\"water|wood\"]($bbox);" +
+            "relation[\"landuse\"=\"forest\"]($bbox);" +
+            "node[\"place\"]($bbox);" +
+            ");out geom;"
+    }
+
+    // ── Сеть: OpenTopoMap (Фаза 4.1) — опционально ──────────────────────────
+
+    /**
+     * Растр OpenTopoMap z12..15 с жёстким троттлингом ≤1 req/s
+     * (политика проекта: не больше 1 запроса в секунду).
+     * ВАЖНО: тайлы tile.openstreetmap.org НЕ качаются (bulk/offline запрещён).
+     */
+    private suspend fun fetchTopo(
+        staging: File, lat0: Double, lon0: Double, sizeKm: Double, key: String,
+    ) {
+        val zooms = TileStore.DEFAULT_TOPO_ZOOMS
+        val tiles = tilesForBbox(lat0, lon0, sizeKm, zooms)
+        // Растр на все зумы был бы в разы тяжелее DEM: берём два средних зума.
+        val subset = tiles.filter { it.first >= TOPO_ZMIN && it.first <= TOPO_ZMAX }
+        if (subset.isEmpty() || subset.size > MAX_TOPO_TILES) {
+            Log.i(TAG, "topo для $key пропущен: ${subset.size} тайлов")
+            return
+        }
+        var done = 0
+        for ((z, x, y) in subset) {
+            coroutineContext.ensureActive()
+            val out = File(staging, "topo/$z/$x/$y.png")
+            if (!TileStore.isPng(out)) {
+                val bytes = runCatching {
+                    val conn = (URL("$TOPO_BASE/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = TIMEOUT_MS
+                        readTimeout = TIMEOUT_MS
+                        setRequestProperty("User-Agent", USER_AGENT)
+                    }
+                    try {
+                        if (conn.responseCode == 200) conn.getInputStream().use { it.readBytes() } else null
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+                if (bytes != null) {
+                    out.parentFile?.mkdirs()
+                    out.writeBytes(bytes)
+                }
+            }
+            done++
+            publish(done, subset.size, done, 0, 0, "")
+            // ≤1 req/s: пауза между запросами (политика OpenTopoMap)
+            kotlinx.coroutines.delay(TOPO_THROTTLE_MS)
+        }
+    }
+
+    // ── Прогресс / FGS ──────────────────────────────────────────────────────
+
+    private suspend fun publish(done: Int, total: Int, ok: Int, ok404: Int, failed: Int, lastError: String) {
         setProgress(
             Data.Builder()
                 .putInt("done", done)
                 .putInt("total", total)
                 .putInt("pct", if (total > 0) done * 100 / total else 0)
+                .putInt("ok", ok)
+                .putInt("ok404", ok404)
+                .putInt("fail", failed)
+                .putString("error", lastError)
                 .build(),
         )
     }
 
+    private suspend fun publishError(msg: String) {
+        setProgress(
+            Data.Builder()
+                .putInt("pct", 0)
+                .putInt("ok", 0)
+                .putInt("ok404", 0)
+                .putInt("fail", 0)
+                .putString("error", msg)
+                .build(),
+        )
+    }
+
+    /**
+     * setForeground с деградацией: на Android 15 (API 35) старт dataSync-FGS
+     * из Worker может быть запрещён (ForegroundServiceStartNotAllowedException,
+     * приложение в фоне / ограниченное состояние). Тогда продолжаем как
+     * ОБЫЧНЫЙ worker — прогресс всё равно уходит через setProgress →
+     * WorkInfo → LN.onDownloadProgress.
+     */
     private suspend fun setForegroundSafe(n: Notification) {
         val fg = if (Build.VERSION.SDK_INT >= 34) {
             // API 34+: dataSync-FGS без явного типа не стартует
@@ -136,19 +351,96 @@ class MapDownloader(
         } else {
             ForegroundInfo(NOTIF_ID, n)
         }
-        setForeground(fg)
+        runCatching { setForeground(fg) }.onFailure { t ->
+            // ForegroundServiceStartNotAllowedException (API 31+, реально на
+            // Android 15 при ограниченном состоянии приложения). Прямой
+            // класс не импортируем (минSdk 26) — сравниваем по имени.
+            val forbidden = t.javaClass.name.contains("ForegroundServiceStartNotAllowed") ||
+                t.message?.contains("ForegroundServiceStartNotAllowed") == true
+            if (forbidden) {
+                Log.w(TAG, "FGS dataSync запрещён (Android 15) — продолжаем обычным worker")
+            } else {
+                Log.w(TAG, "setForeground не удался: ${t.message}")
+            }
+        }
     }
 
     companion object {
         private const val TAG = "MapDownloader"
+
+        /**
+         * T1.4: публичный тег ВСЕХ задач докачки — по нему Activity
+         * подписывается на прогресс ЛЮБОГО региона одним
+         * getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC).
+         */
+        const val TAG_PUBLIC = "map_download"
         private const val TIMEOUT_MS = 30_000
         private const val MAX_RETRIES = 3
         private const val CHANNEL_ID = "map_download"
         private const val NOTIF_ID = 42
 
+        /** Overpass: timeout 60 с на зеркало. */
+        private const val OVERPASS_TIMEOUT_MS = 60_000
+        private const val OVERPASS_BACKOFF_MS = 2_000L
+
+        /** T0.2/T2.1: зеркала Overpass — ротация при 429/504/timeout. */
+        val OSM_MIRRORS = listOf(
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter",
+        )
+
+        /** T0.2: список эндпоинтов для кнопки «Диагностика» (JS делает HEAD/GET). */
+        val DIAG_TARGETS = listOf(
+            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/12/2503/1266.png",
+            "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/12/2503/1266.png",
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter",
+            "https://a.tile.opentopomap.org/12/2503/1266.png",
+        )
+
+        /**
+         * Публичная точка доступа к OverpassQL для тестов (без Worker-контекста).
+         * Реализация — [overpassQueryImpl] в экземпляре (та же строка запроса).
+         */
+        fun overpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String =
+            buildOverpassQuery(lat0, lon0, sizeKm)
+
+        /** Реализация OverpassQL — чистая функция, без Worker-контекста. */
+        private fun buildOverpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String {
+            val mPerDegLon = (111_320.0 * Math.cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
+            val halfLat = sizeKm / 2.0 / 110.54
+            val halfLon = sizeKm / 2.0 / mPerDegLon
+            val bbox = "%.5f,%.5f,%.5f,%.5f".format(
+                Locale.ROOT, lat0 - halfLat, lon0 - halfLon, lat0 + halfLat, lon0 + halfLon,
+            )
+            return "[out:json][timeout:120];(" +
+                "way[\"highway\"][\"highway\"!~\"footway|path|steps|cycleway|pedestrian|corridor\"]($bbox);" +
+                "way[\"building\"]($bbox);" +
+                "way[\"natural\"~\"water|wood|scrub|heath|bare_rock|scree|wetland\"]($bbox);" +
+                "way[\"landuse\"]($bbox);" +
+                "way[\"waterway\"~\"river|stream|canal\"]($bbox);" +
+                "way[\"leisure\"~\"park|pitch|garden\"]($bbox);" +
+                "relation[\"natural\"~\"water|wood\"]($bbox);" +
+                "relation[\"landuse\"=\"forest\"]($bbox);" +
+                "node[\"place\"]($bbox);" +
+                ");out geom;"
+        }
+
+        const val USER_AGENT = "LoRaNavigator/0.1 (offline maps)"
+
+        /** OpenTopoMap: растр, z12..15, ≤1 req/s (Фаза 4). */
+        const val TOPO_BASE = "https://a.tile.opentopomap.org"
+        private const val TOPO_ZMIN = 12
+        private const val TOPO_ZMAX = 13
+        private const val MAX_TOPO_TILES = 120
+        private const val TOPO_THROTTLE_MS = 1_050L
+
         @Volatile
         private var appContext: Context? = null
 
+        /** T1.1: вызывается из NavApp.onCreate() — не из Activity. */
         fun init(context: Context) {
             appContext = context.applicationContext
         }
@@ -170,6 +462,7 @@ class MapDownloader(
         const val EXTRA_SIZE_KM = "sizeKm"
         const val EXTRA_ZMIN = "zmin"
         const val EXTRA_ZMAX = "zmax"
+        const val EXTRA_TOPO = "topo"
 
         /** AWS Terrarium elevation-tiles (SRTM/3DEP/GMTED2010/ETOPO1). */
         const val TERRARIUM_BASE =
@@ -211,8 +504,24 @@ class MapDownloader(
         /**
          * Постановка задачи докачки: enqueueUniqueWork(regionKey) —
          * параллельные докачки одного региона невозможны.
+         *
+         * T1.4: задача additionally помечается ТЕГОМ региона
+         * (tag = REGION_TAG_PREFIX + key) и общим TAG, чтобы Activity могла
+         * подписаться на прогресс ЛЮБОГО региона через getWorkInfosByTagFlow,
+         * а не только дефолтного.
          */
         fun enqueue(context: Context, key: String, lat: Double, lon: Double, sizeKm: Double) {
+            enqueueInternal(context, key, lat, lon, sizeKm, topo = false)
+        }
+
+        /** То же + растр OpenTopoMap (Фаза 4.1). */
+        fun enqueueWithTopo(context: Context, key: String, lat: Double, lon: Double, sizeKm: Double) {
+            enqueueInternal(context, key, lat, lon, sizeKm, topo = true)
+        }
+
+        private fun enqueueInternal(
+            context: Context, key: String, lat: Double, lon: Double, sizeKm: Double, topo: Boolean,
+        ) {
             val data = Data.Builder()
                 .putString(EXTRA_KEY, key)
                 .putDouble(EXTRA_LAT, lat)
@@ -220,11 +529,16 @@ class MapDownloader(
                 .putDouble(EXTRA_SIZE_KM, sizeKm)
                 .putInt(EXTRA_ZMIN, TileStore.DEFAULT_DEM_ZOOMS.first)
                 .putInt(EXTRA_ZMAX, TileStore.DEFAULT_DEM_ZOOMS.last)
+                .putBoolean(EXTRA_TOPO, topo)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 workName(key),
                 ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<MapDownloader>().setInputData(data).build(),
+                OneTimeWorkRequestBuilder<MapDownloader>()
+                    .setInputData(data)
+                    .addTag(TAG)
+                    .addTag(regionTag(key))
+                    .build(),
             )
         }
 
@@ -238,6 +552,9 @@ class MapDownloader(
         }
 
         fun workName(key: String) = "map_download_$key"
+
+        /** T1.4: тег конкретной задачи по региону. */
+        fun regionTag(key: String) = "map_region_$key"
 
         /** Уведомление FGS: тип dataSync (ForegroundInfo с явным типом на API 34+). */
         fun progressNotification(text: String, done: Int, total: Int): Notification {

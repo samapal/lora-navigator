@@ -1,14 +1,20 @@
 package com.example.lora_navigator
 
 import com.example.loranav.maps.MapDownloader
+import com.example.loranav.maps.TileFileServer
+import com.example.loranav.maps.TileStore
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
- * MapDownloader (адаптация под Block 05, Вариант B): сетка Terrarium-тайлов
- * по bbox (Web Mercator), клампинг к сетке тайлов и предохранитель 250 тайлов.
- * Сеть не поднимается — проверяется чистая логика tilesForBbox.
+ * MapDownloader (Block 05): сетка Terrarium-тайлов по bbox (Web Mercator),
+ * клампинг к сетке тайлов, предохранитель 250 тайлов и зумы T1.3 (z10..14).
+ * Сеть не поднимается — проверяется чистая логика tilesForBbox/overpassQuery.
  */
 class MapDownloaderTest {
 
@@ -36,12 +42,43 @@ class MapDownloaderTest {
     fun `max tiles guard - 250 limit constant`() {
         // Жёсткий предохранитель: > 250 тайлов — загрузка отклоняется
         assertEquals(250, MapDownloader.MAX_TILES)
-        // Дефолтный регион Новочеркасск 9×9 км, z0–12 — укладывается в предохранитель
-        val all = MapDownloader.tilesForBbox(47.4877, 40.0806, 9.0, 0..12)
+    }
+
+    /**
+     * T1.3: дефолтные зумы DEM — z10..14. Проверено по ТЗ: 9×9 км = 66 тайлов,
+     * 15×15 км = 156 при широте 47.5 — укладывается в MAX_TILES = 250.
+     */
+    @Test
+    fun `default DEM zooms are 10 to 14`() {
+        assertEquals(10, TileStore.DEFAULT_DEM_ZOOMS.first)
+        assertEquals(14, TileStore.DEFAULT_DEM_ZOOMS.last)
+    }
+
+    @Test
+    fun `default region 9x9 km fits guard at default zooms`() {
+        val all = MapDownloader.tilesForBbox(47.4877, 40.0806, 9.0, TileStore.DEFAULT_DEM_ZOOMS)
         assertTrue(
             "дефолтный регион: ${all.size} тайлов ≤ ${MapDownloader.MAX_TILES}",
             all.size <= MapDownloader.MAX_TILES,
         )
+        assertTrue("ожидалось ≈66 тайлов, получено ${all.size}", all.size in 40..120)
+    }
+
+    @Test
+    fun `15x15 km fits guard at default zooms`() {
+        val all = MapDownloader.tilesForBbox(47.4877, 40.0806, 15.0, TileStore.DEFAULT_DEM_ZOOMS)
+        assertTrue(
+            "15×15 км: ${all.size} тайлов ≤ ${MapDownloader.MAX_TILES}",
+            all.size <= MapDownloader.MAX_TILES,
+        )
+    }
+
+    @Test
+    fun `highest z14 tiles present in default set`() {
+        val all = MapDownloader.tilesForBbox(47.4877, 40.0806, 9.0, TileStore.DEFAULT_DEM_ZOOMS)
+        val zooms = all.map { it.first }.toSet()
+        assertTrue("z14 должен скачиваться (иначе «DEM ПУСТ» при pageZoom ≥1.3)", 14 in zooms)
+        assertTrue("z13 должен скачиваться", 13 in zooms)
     }
 
     @Test
@@ -49,5 +86,85 @@ class MapDownloaderTest {
         assertEquals(47.4877, MapDownloader.DEFAULT_LAT, 1e-9)
         assertEquals(40.0806, MapDownloader.DEFAULT_LON, 1e-9)
         assertEquals(9.0, MapDownloader.DEFAULT_SIZE_KM, 1e-9)
+    }
+
+    /**
+     * T1.2: ключ региона.locale-независим. На ru-локали String.format без
+     * Locale.ROOT давал «47,488_40,081_9» — другой ключ для того же квадрата.
+     */
+    @Test
+    fun `region key is locale independent`() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("ru", "RU"))
+            val key = TileStore.Region.makeKey(47.4877, 40.0806, 9.0)
+            assertTrue("ключ не должен содержать запятую: $key", !key.contains(','))
+            assertTrue("ключ: $key", key.startsWith("47.488_40.081_9"))
+        } finally {
+            Locale.setDefault(prev)
+        }
+    }
+
+    /** T1.2 миграция: старый «запятный» ключ нормализуется к точечному. */
+    @Test
+    fun `legacy comma key normalizes to dot key`() {
+        assertEquals("47.488_40.081_9", TileStore.Region.normalizeKey("47,488_40,081_9"))
+        assertEquals("47.488_40.081_9", TileStore.Region.normalizeKey("47.488_40.081_9"))
+    }
+
+    /**
+     * T0.1: Overpass-запрос — все фильтры в скобках. Запрос без скобок
+     * (way"building") давал Overpass 400.
+     */
+    @Test
+    fun `overpass query uses bracketed selectors only`() {
+        val q = MapDownloader.overpassQuery(47.4877, 40.0806, 9.0)
+        assertTrue("должен быть way[\"building\"]", q.contains("way[\"building\"]"))
+        assertTrue("должен быть relation[\"landuse\"=\"forest\"]", q.contains("relation[\"landuse\"=\"forest\"]"))
+        assertTrue("должен быть node[\"place\"]", q.contains("node[\"place\"]"))
+        assertTrue("должен быть way[\"natural\"~", q.contains("way[\"natural\"~"))
+        // Никаких селекторов БЕЗ скобок: «way"building»» (Overpass вернул бы 400).
+        // Ищем именно имя типа сразу с кавычкой — т.е. отсутствие «[» после way/node/relation.
+        val withoutBracketed = q.replace(Regex("""(way|node|relation)\["""), "")
+        assertFalse(
+            "селектор без скобок в запросе: $withoutBracketed",
+            Regex("""(^|[^\w])(way|node|relation)""").containsMatchIn(withoutBracketed),
+        )
+        // bbox в формате south,west,north,east с 5 знаками (в круглых скобках селектора)
+        assertTrue("bbox: $q", Regex("""\(-?\d+\.\d{5},-?\d+\.\d{5},-?\d+\.\d{5},-?\d+\.\d{5}\);""").containsMatchIn(q))
+    }
+
+    /** T0.3/T2.1: MIME-контракт всех трёх маршрутов локального сервера. */
+    @Test
+    fun `tile server content types for dem osm topo`() {
+        assertEquals("image/png", TileFileServer.tileContentType("/dem/k/12/2503/1266.png"))
+        assertEquals("image/png", TileFileServer.contentType("/dem/k/12/2503/1266.png"))
+        assertEquals("application/json", TileFileServer.contentType("/osm/k.json"))
+        assertEquals("image/png", TileFileServer.contentType("/topo/k/12/2503/1266.png"))
+        assertNull("чужой путь — 404", TileFileServer.contentType("/etc/passwd"))
+        assertNull("path traversal — 404", TileFileServer.contentType("/osm/../../x.json"))
+        assertNull("не png в /topo/ — 404", TileFileServer.contentType("/topo/k/12/2503/1266.jpg"))
+    }
+
+    /** T0.2: список диагностических эндпоинтов непуст и содержит все источники. */
+    @Test
+    fun `diagnostics targets cover all sources`() {
+        val list = MapDownloader.DIAG_TARGETS
+        assertTrue(list.isNotEmpty())
+        assertTrue(list.any { it.contains("s3.amazonaws.com/elevation-tiles-prod") })
+        assertTrue(list.any { it.contains("elevation-tiles-prod.s3.amazonaws.com") })
+        assertTrue(list.any { it.contains("overpass-api.de") })
+        assertTrue(list.any { it.contains("overpass.kumi.systems") })
+        assertTrue(list.any { it.contains("overpass.private.coffee") })
+        assertTrue(list.any { it.contains("opentopomap.org") })
+    }
+
+    /** T2.1: ротация зеркал Overpass — порядок и наличие трёх зеркал. */
+    @Test
+    fun `overpass mirrors rotation list`() {
+        assertEquals(3, MapDownloader.OSM_MIRRORS.size)
+        assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass-api.de") })
+        assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.kumi.systems") })
+        assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.private.coffee") })
     }
 }

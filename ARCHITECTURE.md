@@ -1,9 +1,8 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
 > Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты,
-> коммит fd957c9 «compass: engine-thread, sensors in service, projection axis, watchdog
-> rx-vs-change»). Всё, что помечено «реализовано», существует в коде; раздел 9
-> отдельно перечисляет спроектированное, но отсутствующее.
+> коммит «offline maps: единый пайплайн (фазы 0/1/2/4)»). Всё, что помечено «реализовано», существует
+> в коде; раздел 9 отдельно перечисляет спроектированное, но отсутствующее.
 
 ## 1. Назначение и стек
 
@@ -22,7 +21,7 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**208 тестов зелёные** (`:app:testDebugUnitTest`).
+**242 теста зелёные** (`:app:testDebugUnitTest`).
 
 > [!IMPORTANT]
 > **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /
@@ -473,9 +472,47 @@ SpatialLocator v2 — двухпроходная сетка, подгонка `n
 адаптивный пинг 8 с с бюджетом и откатом (T2.1); нормированные веса `(σ_r/σ_i)²` во всех фитах (T2.2);
 робастный RayFix IRLS (T2.3); теневой член градиента (T2.4).
 
-**Спроектировано, кода нет:** офлайн-карты v1 (TileStore / PmTilesReader / MapDownloader /
-TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass + тайлы Terrarium
-по сети; Advisor-FSM + Narrator; ParticleFilter; BleChooser / DeviceConfigSync.
+**Офлайн-карты (реализовано, см. §8.1):** `maps/TileStore` (PNG-хранилище регионов),
+`maps/MapDownloader` (единый загрузчик: DEM Terrarium + OSM/Overpass + опциональный
+OpenTopoMap), `maps/TileFileServer` (локальный HTTP 127.0.0.1 для WebView),
+`maps/ElevModel` (декод terrarium, bilinear, profile, buildContours), `maps/MapsFeature`
+(флаг `maps_enabled`). ЛЕГАСИ-prefetch участков 3×3 км в IndexedDB (блок 06) УДАЛЁН —
+единственный загрузчик региона нативный.
+
+**Спроектировано, кода нет:** PmTilesReader (векторные PMTiles), Advisor-FSM + Narrator,
+ParticleFilter, BleChooser / DeviceConfigSync, LOS/«маяк за горой» (TerrainLos).
+
+### 8.1 Офлайн-карты: единый пайплайн (Фазы 0/1/2/4)
+
+```mermaid
+flowchart LR
+  UI["блок 05 · WebView"] -->|"downloadRegion lat,lon,sizeKm"| MD["MapDownloader (CoroutineWorker)"]
+  MD -->|"DEM z10..14 per-tile"| S3["Terrarium S3"]
+  MD -->|"POST Overpass, ротация 3 зеркал"| OV["overpass mirrors"]
+  MD -->|"опц. растр z12..13, ≤1 req/s"| OP["OpenTopoMap"]
+  MD -->|"staging → commitStaging"| TS["TileStore filesDir/maps/<key>"]
+  TS --> TFS["TileFileServer 127.0.0.1:<порт>"]
+  TFS -->|"/dem/, /osm/, /topo/"| UI
+  UI -->|"loadArea: OFFLINE → КЭШ → ОНЛАЙН → ДЕМО"| A["build() → A.Z / A.cols"]
+```
+
+| Элемент | Контракт |
+|---|---|
+| Ключ региона | `TileStore.Region.makeKey` — `String.format(Locale.ROOT, "%.3f_%.3f_%d")`; `normalizeKey` допускает старые «запятные» ключи (ru-локаль) и мигрирует каталог при commit |
+| Зумы DEM | `DEFAULT_DEM_ZOOMS = 10..14` (было 0..12): z13/z14 дают реальное разрешение ≈9.5–19 м/px — без них при `pageZoom ≥ 1.3` было «DEM ПУСТ» |
+| Предохранитель | `MAX_TILES = 250`; 9×9 км = 66 тайлов, 15×15 = 156 при широте 47.5 |
+| Ошибки сети (T0.3) | `TileFetch.Data / Missing (404) / Error`; в прогресс уходят `ok`, `ok404`, `fail`, `error`. Ноль успешных тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
+| FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice|location` НЕ меняется |
+| Прогресс (T1.4) | `WorkManager.getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)` — работает для ЛЮБОГО региона; раньше был `getWorkInfosForUniqueWorkFlow` только по дефолтному Новочеркасску + затычка `mapsWorkObserved` |
+| Инициализация (T1.1) | `MapDownloader.init()` — в `NavApp.onCreate()`, не в `MainActivity` |
+| Cleartext (T1.5) | `res/xml/network_security_config.xml`: `base-config cleartextTrafficPermitted=false`, исключение только для `127.0.0.1` / `localhost` / `::1`; плюс `WebSettings.MIXED_CONTENT_ALWAYS_ALLOW` как страховка |
+| Маршруты сервера | `GET /dem/<key>/<z>/<x>/<y>.png`, `GET /osm/<key>.json` (application/json), `GET /topo/<key>/<z>/<x>/<y>.png`; CORS `*`, 404 без онлайн-fallback, path-traversal через `canonicalFile` |
+| JS local-first (T2.2) | `loadArea()` → `LN.maps.loadOffline()` (регион в пределах 0.25°, DEM z14 + osm.json) → IndexedDB-кэш → онлайн `fetchArea` (ротация зеркал) → демо. Статус: «ОФЛАЙН-РЕГИОН <key>» / «КЭШ» / «ОНЛАЙН» / «ДЕМО» |
+| Рендер (T2.3) | `LN.maps.renderFrame` УДАЛЁН: офлайн-DEM попадает в `A.Z`/`A.cols` штатного `build()`, поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда |
+| Блок 06 (T2.4) | Удалён (`#rg`/`#pre`/`#saved` и обработчик предзагрузки); селектор 3/9/15 км переехал в блок 05 (`#msize`) |
+| UI блока 05 (T1.6/T0.2) | «⬇ Вокруг меня» (`LN._ownPos` из `NavState.ownPosFix`), селектор `#msize`, «Отмена» (`regionCancel`), «Диагностика» (`#mdiagout`: код/ошибка по 6 эндпоинтам, timeout 10 с) |
+| Топо-слой (T4.1) | OpenTopoMap z12..13, ≤1 req/s, `USER_AGENT`; `tile.openstreetmap.org` НЕ качается (bulk/offline запрещён политикой проекта); атрибуция «© OpenStreetMap contributors, SRTM \| © OpenTopoMap (CC-BY-SA)» |
+| Горизонтали (T4.2) | `ElevModel.contours` → `buildContours(model, …)`: реальный `tilesDir` вместо `File(".")`, долгота через `/(111320·cos(lat))`, седло marching squares (`cnt == 4`) разрешается по центру квадрата |
 
 ## 9. Тех-долг / известные проблемы
 
@@ -549,6 +586,23 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 | `buildRegionCache` — синхронные проходы до ~1.6M px блокировали JS/rAF | Полосы ≤64 строк + `setTimeout(0)`; `cacheCanvas` публикуется целиком |
 | `pushUiState` на КАЖДЫЙ пакет (~80 узлов) | Коалесцирование: маяк сразу, остальные ≤500 мс |
 
+### Закрыто офлайн-пайплайном (фазы 0/1/2/4) — не повторять:
+
+| Было | Стало |
+|---|---|
+| Overpass-фильтры без скобок (`way"building"`) → HTTP 400 | все селекторы `way["building"]` / `way["natural"~"…"]` / `relation["landuse"="forest"]` / `node["place"]` (T0.1) + тест на отсутствие «голых» селекторов |
+| 404 и IOException/timeout давали один `null` — провал выглядел успехом | `TileFetch.Data/Missing/Error`; `ok`/`ok404`/`fail`/`error` в прогрессе; 0 успешных → `Result.failure()` (T0.3) |
+| Прогресс только по unique-work имени дефолтного региона | `getWorkInfosByTagFlow(TAG_PUBLIC)` — любой регион, дедуп по `id\|state\|pct\|error` (T1.4) |
+| `MapDownloader.init(activity)` в `startTileServerIfEnabled()` | `init()` в `NavApp.onCreate()` (T1.1) |
+| `makeKey` без локали → на ru-локали «47,488» = другой ключ | `Locale.ROOT` + `normalizeKey`/миграция каталога (T1.2) |
+| DEM z0..12 — при зуме страницы «DEM ПУСТ» | `DEFAULT_DEM_ZOOMS = 10..14` (T1.3) |
+| WebView резал `http://127.0.0.1` (`ERR_CLEARTEXT_NOT_PERMITTED`) | `network_security_config.xml` (loopback-only) + `MIXED_CONTENT_ALWAYS_ALLOW` (T1.5) |
+| Два стека загрузки: легаси-prefetch 3×3 км в IndexedDB + нативный регион | один нативный загрузчик; IndexedDB — только онлайн-кэш; блок 06 удалён (T2.4) |
+| `renderFrame` подменял `drawMap` — при включённых картах пропадали цель/трек/эллипс/«ИДИТЕ» | данные региона идут в `A.Z`/`A.cols` штатного `build()` (T2.3) |
+| `osm.json` не сохранялся — офлайн-карта без подложки | Overpass с ротацией зеркал и backoff → `osm.json`; маршрут `/osm/<key>.json` (T2.1) |
+| `ElevModel.contours` читал `File(".")` и путал долготу | `buildContours(model, …)`, `/cos(lat)`, седло по центру квадрата (T4.2) |
+| `patch_engine.py` / `patch_service.py` в корне репозитория | удалены как разовые скрипты (T4.3) |
+
 ## 10. Тесты и сборка
 
 | Файл | Что покрывает |
@@ -562,12 +616,14 @@ TileFileServer / ElevModel / map.html) — в WebView сейчас OSM Overpass 
 | [SpatialLocatorV2Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorV2Test.kt) | T3.2: восстановление ≤50 м в лесу (`n = 3.8`) и поле (`n = 2.2`), `b > 0` при данных с тенью и `b ≈ 0` без неё, ridge к `b → 0` без курсового разнообразия, совет вдоль большой оси, флаг зеркальной неоднозначности, облако ≥15 / ≤300 гипотез, guard неинформативности |
 | [SpatialLogTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLogTest.kt) | T3.1: 25 пакетов с 8 курсами → все 8 секторов сохранены, 25 пакетов с одним курсом → `MAX_PER_KEY`; лучший сэмпл выживает при децимации; prune по возрасту и по дистанции; `decimate = false` = прежнее кольцо; хронология `snapshot()` |
 | [SonifierTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SonifierTest.kt) | T3.3.3: монотонность S → частота, клампы диапазона, границы нормировки, выбор паттернов (молчание / нет сигнала / добор / цель рядом / треккинг), антидребезг `stateKey` |
+| [MapDownloaderTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/MapDownloaderTest.kt) | сетка `tilesForBbox` (Web Mercator, z0/z12), предохранитель 250, **T1.3 зумы `DEFAULT_DEM_ZOOMS = 10..14` и 66/156 тайлов для 9/15 км**, **T1.2 `Locale.ROOT`-ключ + `normalizeKey` миграции**, **T0.1 OverpassQL со скобочными селекторами**, **T0.3/T2.1 MIME-контракт `/dem/`, `/osm/`, `/topo/` и path-traversal**, **T0.2 список диагностических эндпоинтов**, **T2.1 три зеркала Overpass** |
+| [ElevModelTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/ElevModelTest.kt) | декод terrarium (`R·256+G+B/256−32768`), sentinel ≤ −32000, Мёртвое море −430 м как легитимный no-sentinel, отсутствие DEM-тайлов без падения, `project`/`haversine` |
 | ExampleUnitTest.kt | шаблонный тест (удалить при первом реальном тест-плане) |
 
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 208 тестов, JVM, без устройства
+./gradlew :app:testDebugUnitTest     # 242 теста, JVM, без устройства
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```

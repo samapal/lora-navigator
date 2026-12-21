@@ -11,29 +11,44 @@ app/
 │                                 compileSdk 36; Meshtastic BOM 0.9.1; unitTests.returnDefaultValues
 ├─ src/main/
 │  ├─ AndroidManifest.xml         permissions (BLE_SCAN neverForLocation, BLE_CONNECT,
-│  │                              FINE_LOCATION, FGS_CONNECTED_DEVICE|LOCATION, POST_NOTIFICATIONS,
+│  │                              FINE_LOCATION, FGS_CONNECTED_DEVICE|LOCATION,
+│  │                              FOREGROUND_SERVICE_DATA_SYNC (офлайн-карты), POST_NOTIFICATIONS,
 │  │                              WAKE_LOCK, VIBRATE (T3.3.3 сонификация), INTERNET);
+│  │                              android:networkSecurityConfig=@xml/network_security_config (T1.5);
 │  │                              USB_DEVICE_ATTACHED intent-filter
 │  ├─ proto/meshtastic/           mesh.proto (4003), channel.proto, portnums.proto
 │  ├─ res/xml/device_filter.xml   USB VID/PID пеленгатора
+│  ├─ res/xml/network_security_config.xml  cleartext ТОЛЬКО 127.0.0.1/localhost/::1
+│  │                              (локальный сервер тайлов); весь остальной трафик — HTTPS
 │  ├─ assets/
-│  │  ├─ lora-navigator.html      панели 01–06, компас-canvas #cv, 3D-карта #mv,
+│  │  ├─ lora-navigator.html      панели 01–05 (блок 06 «режим полёта» УДАЛЁН, T2.4),
+│  │  │                           компас-canvas #cv, 3D-карта #mv,
 │  │  │                           бейджи #cmpbadge (T1.7) / #divbadge (T3.3.2 расхождение
 │  │  │                           источников) / #mountbadge (T3.3.4 крепление) /
 │  │  │                           #linkbadge (задача A: «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ
 │  │  │                           ПО ТРЕКУ»); drawMap рисует область маяка (эллипс
 │  │  │                           через G()) и линию «ИДИТЕ ~N м» + подсветку трека
 │  │  │                           при linkLost;
-│  │  │                           легаси-симулятор (OSM Overpass + тайлы Terrarium)
+│  │  │                           панель карт #mapsPanel: #mflag / #mmap / #mtopo (T4.1) /
+│  │  │                           #mdiag (T0.2) / #mnear + #msize + #mcancel (T1.6) /
+│  │  │                           #mprog / #mregion / #mdelete;
+│  │  │                           loadArea() — local-first: ОФЛАЙН-РЕГИОН → КЭШ →
+│  │  │                           ОНЛАЙН → ДЕМО (T2.2); getOsm с ротацией зеркал (T0.1);
+│  │  │                           онлайн-кэш участков в IndexedDB 'lora'/'a'
 │  │  └─ bridge.js                native↔DOM: LN.onState/LN.setNativeHeading/LN.onBleResults,
 │  │                              флаги LN.nativeNav + LN.simNodes, единый писатель стрелки,
 │  │                              LN.setRegion/LN.setWalkLine (задача B, единственный
 │  │                              писатель области и линии «куда идти»), бейдж #linkbadge,
 │  │                              кнопки «Я В 10 М ОТ МАЯКА» (T3.3.1) и «ЗВУК ВКЛ/ВЫКЛ» (T3.3.3),
 │  │                              переключатель хвата АВТО/ПЛОСКИЙ/У ГРУДИ + бейдж «ПЕРЕХОД
-│  │                              ХВАТА» (B4; s.compass: grip/flat/absR8/transition)
+│  │                              ХВАТА» (B4; s.compass: grip/flat/absR8/transition);
+│  │                              LN.maps (офлайн-карты): setPort/onToggle/onRegionList/
+│  │                              regions/loadOffline (T2.2: DEM z14 + osm.json → сетка
+│  │                              Z для штатного build()), onDownloadProgress c ok/fail/error
+│  │                              (T0.3), renderFrame УДАЛЁН (T2.3), LN.setAreaSource
 │  └─ java/com/example/loranav/
-│     ├─ NavApp.kt                Application (пустой: SDK-хуков не требует)
+│     ├─ NavApp.kt                Application: MapDownloader.init() (T1.1 — Application-контекст,
+│     │                           не Activity; иначе гонка с WorkManager и утечка контекста)
 │     ├─ core/                    домен — чистый Kotlin без Android
 │     │  ├─ NavigatorEngine.kt    FSM + арбитраж стрелки + advice + blind + scan-интеграция
 │     │  │                        + SpatialLog/RayFix; T3.3.2 расхождение источников, T3.3.4
@@ -72,11 +87,30 @@ app/
 │     │  ├─ MeshtasticUsb.kt      USB-порты, запрос разрешения, BroadcastReceiver
 │     │  └─ RadioTransports.kt    bleByAddress/usbSerial/bondedBle + кэш рекламных пакетов
 │     │                           (CACHE_TTL_MS) + BleResilience + BleCandidate
+│     ├─ maps/                    ОФЛАЙН-КАРТЫ (Block 05, единый пайплайн):
+│     │  ├─ MapsFeature.kt        флаг maps_enabled (default false); при false — сервер не
+│     │  │                        стартует, задачи WorkManager отменяются, JS получает port=0
+│     │  ├─ TileStore.kt          filesDir/maps/<key>/{index.json, dem/{z}/{x}/{y}.png,
+│     │  │                        osm.json, topo/{z}/{x}/{y}.png}; Region.makeKey через
+│     │  │                        Locale.ROOT + normalizeKey (миграция «запятых» ключей, T1.2);
+│     │  │                        DEFAULT_DEM_ZOOMS = 10..14 (T1.3); staging→commitStaging
+│     │  ├─ MapDownloader.kt      CoroutineWorker: DEM Terrarium per-tile (404 ≠ ошибка, T0.3),
+│     │  │                        Overpass POST с ротацией 3 зеркал → osm.json (T2.1),
+│     │  │                        опц. OpenTopoMap ≤1 req/s (T4.1); прогресс ok/ok404/fail/error;
+│     │  │                        FGS-degrade при ForegroundServiceStartNotAllowed (Android 15);
+│     │  │                        TAG_PUBLIC для getWorkInfosByTagFlow (T1.4)
+│     │  ├─ TileFileServer.kt     GET /dem/, /osm/<key>.json, /topo/ на 127.0.0.1:<порт>,
+│     │  │                        CORS *, 404 без fallback, path-traversal через canonicalFile
+│     │  └─ ElevModel.kt          декод terrarium, bilinear, profile(), buildContours(model,…)
+│     │                           (T4.2: реальный tilesDir, /cos(lat), седло по центру)
 │     ├─ service/NavigatorService.kt  FGS/GPS+retry/ticker 1 Гц/UiState/heading-flow/
 │     │                           autoconnect/bonded-поиск/калибровка/watchdog позиции;
 │     │                           T3.3.3 сонификация (ToneGenerator+Vibrator) и PARTIAL_WAKE_LOCK
 │     └─ ui/MainActivity.kt       сенсоры→азимут/permissions/WebView/bridge/declination-кэш/
-│                                 selectById; команды oneTapCalibrate (T3.3.1) и sonifierToggle (T3.3.3)
+│                                 selectById; команды oneTapCalibrate (T3.3.1) и sonifierToggle (T3.3.3);
+│                                 команды mapsPort/mapsToggle/downloadRegion/regionList/regionCancel/
+│                                 regionDelete; startTileServerIfEnabled + mixedContentMode (T1.5);
+│                                 observeMapsWork по тегу (T1.4, прогресс ЛЮБОГО региона)
 └─ src/test/java/com/example/lora_navigator/
    ├─ CoreMathTest.kt             RayFix, RssiCalibrationWizard, AzimuthEstimator,
    │                              GradientTracker, BlindLocator
@@ -97,7 +131,7 @@ app/
 
 app/src/androidTest/java/com/example/lora_navigator/ExampleInstrumentedTest.kt  (шаблон)
 Корень репозитория: DEBUG_GUIDE.md (online vs live, логи, кнопки), ARCHITECTURE.md,
-patch_engine.py / patch_service.py (разовые патч-скрипты, в сборке не участвуют).
+project_map.md, TZ_V2.md (patch_engine.py / patch_service.py удалены — T4.3).
 ```
 
 ## Таблица модулей
@@ -127,7 +161,7 @@ patch_engine.py / patch_service.py (разовые патч-скрипты, в �
 | **service/NavigatorService** | FGS `connectedDevice|location` (`START_STICKY`, `startForeground` из `onStartCommand`), GPS+retry 5 с, ticker 1 Гц (tick + watchdog позиции 45 с + pushUiState), `UiState`/`heading` flows, BLE-autoconnect по bonded, `BleConn.synced`, полевая калибровка | `selectNode`, `startScan360/stopScan360`, `setHeading`, `setCalibration`, `calibratePoint`, `connectBleByAddress`, `scanBle`, `listUsbPorts`, `connectUsb`, `disconnect`, `pingNow`, `pingAllNodes`, `uiState`, `heading`, `onBleResults/onUsbPorts`, `EXTRA_FGS_BT/EXTRA_FGS_LOCATION` | LinkManager, NavigatorEngine, transports |
 | **ui/MainActivity** | `ROTATION_VECTOR` (fallback `GAME_ROTATION_VECTOR` с пометкой), `trueAzimuthHeld` + `AxisHold`, кэш `cachedDeclination`, `onAccuracyChanged`, permissions → старт FGS, WebView + `Bridge.cmd`, `selectById` (hex `!…` → decimal → имя узла), рейтинг heading 66 мс | `onSensorChanged`, `onAccuracyChanged`, `Bridge.cmd(command, arg)`, `buildStateJs/navJson`, `startNavigationService(btOk, locOk)` | Service, AzimuthEstimator |
 | **assets/bridge.js + html** | рендер панелей 01–06 и компаса; `LN.onState` — единый писатель стрелки/полей; `LN.setNativeHeading`; список онлайн-узлов и счётчики; подсказки скана (`setScanHint`, `pad3`, `SCAN_ALIGN_DEG = 8`); гасит легаси `tick()/agent()` через `LN.nativeNav` | `cmd(c, a)`, `LN.onState(s)`, `LN.setNativeHeading(h)`, `LN.onBleResults(list)`, `LN.onUsbPorts(ports)`, `LN.setBearing/setTarget/setOwn` | MainActivity |
-| **test/** | юнит-тесты ядра (232 теста, зелёные) | CoreMathTest, Scan360Test, SignalMathTest, GoToTest, NavigatorEngineTest, LinkLostAndRegionTest, SpatialLocatorTest, SpatialLocatorV2Test, SpatialLogTest, SonifierTest, OdometerTest, TxBudgetTest, SessionLogTest | core |
+| **test/** | юнит-тесты ядра и офлайн-карт (242 теста, зелёные) | CoreMathTest, Scan360Test, SignalMathTest, GoToTest, NavigatorEngineTest, LinkLostAndRegionTest, SpatialLocatorTest, SpatialLocatorV2Test, SpatialLogTest, SonifierTest, OdometerTest, TxBudgetTest, SessionLogTest | core |
 
 ## Ключевые константы (шпаргалка)
 
@@ -160,15 +194,20 @@ patch_engine.py / patch_service.py (разовые патч-скрипты, в �
 | LinkManager | `PING_PERIOD_S`, `PING_ALL_GAP_MS`, `ONLINE_WINDOW_SEC`, `LIVE_WINDOW_MS` | 12 с, 5 000 мс, 2 ч, 5 мин |
 | NavigatorService | `GPS_RETRY_MS`, `POSITION_WATCHDOG_MS`, `AUTOCONNECT_RETRY_MS`, `BONDED_SCAN_WINDOW_MS` | 5 000 / 45 000 / 15 000 / 12 000 мс |
 | MainActivity | `HEADING_MIN_INTERVAL_MS`, `COMPASS_LOG_INTERVAL_MS` | 66 мс (~15 Гц), 2 000 мс |
+| MapDownloader | `MAX_TILES`, `OVERPASS_TIMEOUT_MS`, `TOPO_THROTTLE_MS` | 250 тайлов, 60 000 мс, 1 050 мс |
+| TileStore | `DEFAULT_DEM_ZOOMS`, `DEFAULT_TOPO_ZOOMS`, `HOME_KEY` | 10..14, 12..15, `home` |
+| TileFileServer | маршруты / MIME | `/dem/`, `/osm/`, `/topo/`; png/json, CORS `*` |
 
 ## Примечания
 
 - **Пакеты тестов не совпадают с namespace**: исходники в `com.example.loranav`, тесты в
   `com.example.lora_navigator` (`app/src/test/java/com/example/lora_navigator/`). Работает,
   потому что тесты импортируют классы явно; при рефакторинге импортов не забыть про это.
-- `NavApp.kt` намеренно пуст: Meshtastic SDK не требует Application-хуков, storage —
-  `InMemoryStorageProvider` внутри `LinkManager`.
-- `patch_engine.py` / `patch_service.py` в корне — разовые скрипты aplicации патчей,
+- `NavApp.kt` вызывает `MapDownloader.init(this)` (T1.1) — Application-контекст нужен
+  воркеру для FGS-уведомления; Meshtastic SDK Application-хуков не требует (storage —
+  `InMemoryStorageProvider` внутри `LinkManager`).
+- `patch_engine.py` / `patch_service.py` УДАЛЕНЫ из корня (T4.3): разовые скрипты aplicации
+  патчей, в сборке не участвовали.
   в Gradle-сборке не участвуют, можно удалять.
 - `ExampleUnitTest.kt` и `ExampleInstrumentedTest.kt` — шаблоны Android Studio.
 - Приложенный в диалоге `Scan360.kt` (`dwellMs` / `refineConfig` / пик-центроид) — **устарел**.

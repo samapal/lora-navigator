@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  T1.5: WebView грузит офлайн-тайлы с ЛОКАЛЬНОГО сервера тайлов
+  http://127.0.0.1:<port>/dem/... . По умолчанию targetSdk 28+ запрещает
+  cleartext-трафик, и WebView обрывает запрос с ERR_CLEARTEXT_NOT_PERMITTED —
+  карта оставалась пустой при включённых «КАРТАХ».
+
+  Разрешаем cleartext ТОЛЬКО для loopback (127.0.0.1 / localhost / ::1);
+  весь остальной трафик (Terrarium S3, Overpass, OpenTopoMap) остаётся
+  строго HTTPS. Базовая конфигурация — cleartextTrafficPermitted="false".
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">::1</domain>
+    </domain-config>
+</network-security-config>
