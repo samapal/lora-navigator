@@ -318,6 +318,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildStateJs(state: NavigatorService.UiState): String {
+        // P2: замер стоимости сборки JSON на main-потоке — полевое лого «frames:
+        // skips=38 за 2000 мс» показывало jank main-thread; если buildStateJs
+        // (§nodes ~60 узлов) тяжелеет, это видно в logcat.
+        val startNs = if (com.example.loranav.BuildConfig.DEBUG) android.os.SystemClock.uptimeMillis() else 0L
         val nav = state.nav
         val nodes = JSONArray()
         state.nodes.forEach { n ->
@@ -369,7 +373,23 @@ class MainActivity : AppCompatActivity() {
                «фиксов нет вовсе»: обе картины выглядели одинаково. */
             state.gpsDiag.let { if (it.isNotEmpty()) put("gpsDiag", it) }
             put("spatialPoints", state.spatialPoints)
+            // B4: хват компаса — переключатель auto/flat/chest, активная ось,
+            // |R[8]| и бейдж «переход хвата» в панели 04 (bridge.js).
+            put(
+                "compass",
+                JSONObject().apply {
+                    put("grip", state.gripMode)
+                    put("flat", state.gripFlat)
+                    put("absR8", state.gripAbsR8)
+                    put("transition", state.gripTransition)
+                }
+            )
             if (nav != null) put("nav", navJson(nav))
+        }
+        // P2: замер стоимости сборки — >50 мс на main-thread это уже вклад в jank.
+        if (com.example.loranav.BuildConfig.DEBUG) {
+            val elapsedMs = android.os.SystemClock.uptimeMillis() - startNs
+            if (elapsedMs > 50) Log.w(TAG, "buildStateJs: ${elapsedMs} мс (main-thread jank)")
         }
         return "window.LN&&LN.onState($root)"
     }
@@ -452,6 +472,35 @@ class MainActivity : AppCompatActivity() {
         nav.goToBlockedReason?.let { put("goToBlocked", it) }
         nav.beaconRejectReason?.let { put("beaconReject", it) }
         if (nav.ownCoarseUsed) put("ownCoarseUsed", true)
+        /* Задача A: потеря связи с маяком — бейдж #linkbadge в bridge.js
+           (красный «вернитесь по треку» / жёлтый «маяк молчит»). */
+        put("linkWarn", nav.linkWarn)
+        put("linkLost", nav.linkLost)
+        nav.rssiAgeMs?.let { put("rssiAge", it) }
+        /* Задача B: область вероятности маяка (эллипс на карте) и линия
+           «куда идти» — рисуется html drawMap() через G(), только нативный писатель. */
+        nav.region?.let { r ->
+            put(
+                "region",
+                JSONObject().apply {
+                    put("source", r.source)
+                    put("lat", r.lat)
+                    put("lon", r.lon)
+                    put("semiMajor", r.semiMajorM)
+                    put("semiMinor", r.semiMinorM)
+                    if (r.azimuthDeg.isFinite()) put("azimuth", r.azimuthDeg)
+                    put("sigma", r.sigmaM)
+                    put("mirror", r.mirror)
+                    put("usedPoints", r.usedPoints)
+                    r.ageS?.let { put("ageS", it) }
+                },
+            )
+        }
+        nav.walkBearingDeg?.let { put("walkBearing", it) }
+        nav.walkDistM?.let { put("walkDist", it) }
+        /* Координаты цели RayFix — проброс для карты (проверка задачи B). */
+        nav.rayFixLat?.let { put("rayLat", it) }
+        nav.rayFixLon?.let { put("rayLon", it) }
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

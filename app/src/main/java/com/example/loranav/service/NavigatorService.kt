@@ -131,6 +131,17 @@ class NavigatorService : Service() {
          * копятся ли точки для вычисления направления маяка.
          */
         val spatialPoints: Int = 0,
+        /**
+         * B4: хват компаса для UI — режим выбора оси ("auto"/"flat"/"chest"),
+         * активная ось (true = плоский +Y, false = «у груди» −Z), |R[8]| (косинус
+         * наклона: ≈0 — телефон вертикален, «уехал» из хвата) и признак перехода
+         * (смена оси < GRIP_TRANSITION_MS назад): на переходе азимут скачет на
+         * 90–180° — UI показывает бейдж вместо «сумасшедшей» стрелки.
+         */
+        val gripMode: String = "auto",
+        val gripFlat: Boolean = true,
+        val gripAbsR8: Float = 0f,
+        val gripTransition: Boolean = false,
     )
 
     private val _uiState = MutableStateFlow(UiState())
@@ -188,6 +199,12 @@ class NavigatorService : Service() {
 
     /** Идентификатор последнего проигранного состояния — смена требует перезапуска паттерна. */
     private var lastPlayedState: String? = null
+
+    /**
+     * Задача A: предыдущее состояние linkLost — для ОДНОКРАТНОГО двойного
+     * гудка+вибро на ВХОД в потерю связи и события link-lost в SessionLog.
+     */
+    private var prevLinkLost = false
 
     /** Момент последнего «подхода» паттерна, мс (тик 1 Гц — интервалы кратны 1 с). */
     private var lastPlayMs = 0L
@@ -530,9 +547,31 @@ class NavigatorService : Service() {
             axisHold.gripOverride = grip
         }
         lastRotationFrameElapsedMs = nowMs
+        // B4: переход хвата — смена оси даёт скачок азимута 90–180° (ортогональные
+        // оси). Не гасим его EMA (τ не трогаем), а КРАТКОВРЕМЕННО ПОМЕЧАЕМ для UI:
+        // пользователь видит «ПЕРЕХОД ХВАТА» вместо «сумасшедшей» стрелки.
+        val flatBefore = axisHold.flatAxis
         val deg = AzimuthEstimator.trueAzimuthHeld(matrix, absR8, declination, axisHold, nowMs)
+        if (axisHold.flatAxis != flatBefore) {
+            gripTransitionUntilMs = System.currentTimeMillis() + GRIP_TRANSITION_MS
+            Log.w(
+                TAG,
+                "compass: смена оси хвата ${if (flatBefore) "+Y(плоский)" else "−Z(у груди)"} → " +
+                    "${if (axisHold.flatAxis) "+Y(плоский)" else "−Z(у груди)"}, absR8=${"%.2f".format(absR8)} " +
+                    "projY=${"%.2f".format(axisHold.projY)} projZ=${"%.2f".format(axisHold.projZ)}",
+            )
+        }
+        lastAbsR8 = absR8
         setHeading(deg, rotationFusionIsGame, rotationAccuracy)
     }
+
+    /** B4: |R[8]| последнего кадра компаса (диагностика хвата для UI). */
+    @Volatile
+    private var lastAbsR8: Float = 0f
+
+    /** B4: wall-дедлайн бейджа «переход хвата» (смена оси < GRIP_TRANSITION_MS назад). */
+    @Volatile
+    private var gripTransitionUntilMs: Long = 0L
 
     /**
      * B2: ручной override хвата для выбора оси азимута.
@@ -1004,6 +1043,16 @@ class NavigatorService : Service() {
        Вся логика «какой паттерн/частота» — в чистом Sonifier; здесь только
        озвучка. Вызывается из тикера 1 Гц (startTicker), отдельного таймера нет. */
     private fun updateSonifier() {
+        /* Задача A: вход в потерю связи — однократный двойной гудок+вибро
+           и событие link-lost в JSONL-лог сессии. Дальше паттерн —
+           «нет сигнала» (NavState.rssiDb == null при linkLost →
+           Sonifier.patternFor сам выбирает редкий одиночный гудок). */
+        val lostNow = engine.linkLost
+        if (lostNow && !prevLinkLost) {
+            logSessionEvent("link-lost")
+            if (sonifierEnabled) playLinkLostAlert()
+        }
+        prevLinkLost = lostNow
         if (!sonifierEnabled) return
         val nav = engine.state()
         /* Вход: сглаженный S (NavState.rssiDb = smoothedRssi). Для сонификации
@@ -1060,6 +1109,46 @@ class NavigatorService : Service() {
         lastPlayMs = now
     }
 
+    /**
+     * Задача A: однократный двойной гудок + вибро на вход в потерю связи.
+     * Отличается от фонового паттерна «нет сигнала» (один гудок раз в 10 с):
+     * это событие-фrontier, пользователь на ходу должен заметить сразу.
+     */
+    private fun playLinkLostAlert() {
+        runCatching {
+            toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
+            engineHandler.postDelayed({
+                runCatching { toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 200) }
+            }, 350L)
+            vibrator?.takeIf { it.hasVibrator() }?.vibrate(
+                VibrationEffect.createWaveform(longArrayOf(0, 180, 120, 180), -1),
+            )
+        }
+    }
+
+    /**
+     * Задача A: ключевое событие (link-lost и т.п.) в JSONL-лог сессии —
+     * та же сериализация, что и у пакетов (Dispatchers.IO, буферизованно).
+     */
+    private fun logSessionEvent(event: String) {
+        val line = sessionLog.serialize(
+            SessionLog.Entry(
+                tMs = System.currentTimeMillis(),
+                nodeNum = engine.selectedNode,
+                mode = engine.logModeName,
+                bearingDeg = engine.logBearingDeg,
+                bearingSource = engine.logBearingSource,
+                event = event,
+            ),
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val w = logFile ?: return@runCatching
+                w.write(line); w.write("\n")
+            }.onFailure { Log.w(TAG, "sessionLog: событие не записано: ${it.message}") }
+        }
+    }
+
     private fun pushUiState(
         connection: String? = null,
         nodes: List<MeshNode>? = null,
@@ -1081,6 +1170,15 @@ class NavigatorService : Service() {
             // каждом пуше (тик 1 Гц), чтобы полевой тест видел, где затык.
             gpsDiag = gpsDiagnosticText(),
             spatialPoints = engine.spatialLogSize,
+            // B4: хват компаса для UI — режим/ось/|R[8]|/переход (панель 04).
+            gripMode = when (axisHold.gripOverride) {
+                true -> "flat"
+                false -> "chest"
+                null -> "auto"
+            },
+            gripFlat = axisHold.flatAxis,
+            gripAbsR8 = lastAbsR8,
+            gripTransition = System.currentTimeMillis() < gripTransitionUntilMs,
         )
     }
 
@@ -1376,6 +1474,9 @@ class NavigatorService : Service() {
 
         /** C2: зазор событий сенсора дольше — лог «compass-gap», мс. */
         private const val COMPASS_GAP_LOG_MS = 500L
+
+        /** B4: длительность бейджа «переход хвата» (смена оси +Y↔−Z), мс. */
+        private const val GRIP_TRANSITION_MS = 2_000L
 
         /** C2: возраст кэша магнитного склонения до пересчёта, мс. */
         private const val DECLINATION_REFRESH_MS = 60_000L
