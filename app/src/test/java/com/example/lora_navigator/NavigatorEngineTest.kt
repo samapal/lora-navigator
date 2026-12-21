@@ -914,7 +914,7 @@ class NavigatorEngineTest {
     fun lowCompassAccuracyMarksUntrustedWithCalibrationHint() {
         val e = NavigatorEngine()
         val now = System.currentTimeMillis()
-        // SENSOR_STATUS_UNRELIABLE (0) — хуже порога 20.
+        // SENSOR_STATUS_UNRELIABLE (0) — хуже порога 2 (шкала 0..3).
         e.setHeading(90.0, accuracy = 0, wallClockMs = now)
         assertTrue("LOW/UNRELIABLE — курсу не верим", e.compassUntrusted)
         assertEquals(0, e.headingAccuracy)

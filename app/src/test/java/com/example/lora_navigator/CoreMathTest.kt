@@ -271,6 +271,54 @@ class CoreMathTest {
     }
 
     /**
+     * B3 (полевой лог 21.12): ОДИНОЧНЫЙ выброс сырого азимута на 165° не должен
+     * двигать сглаженное — median-of-3 отсекает изолированный кадр. Лог: az
+     * 254.5° → 7.1° на 4 с и обратно при flat=true — «роза дёрнулась» на выбросе.
+     */
+    @Test
+    fun smoothAzimuthRejectsSingleLargeOutlier() {
+        val hold = AzimuthEstimator.AxisHold()
+        var t = 0L
+        // Разогрев: стабильные 254.5° на 15 Гц (буфер медианы накоплен).
+        var out = 254.5
+        repeat(5) {
+            out = AzimuthEstimator.smoothAzimuth(254.5, hold, t, 300.0)
+            t += 66L
+        }
+        assertEquals(254.5, out, 0.5)
+        // Одиночный выброс +165°: медиана из 3 кадров его отбрасывает.
+        out = AzimuthEstimator.smoothAzimuth((254.5 + 165.0) % 360.0, hold, t, 300.0)
+        t += 66L
+        assertTrue("выброс не увлёк сглаженное, получено $out", out > 244.5)
+        // Следующий стабильный кадр — кривая не пострадала.
+        out = AzimuthEstimator.smoothAzimuth(254.5, hold, t, 300.0)
+        assertTrue("сглаженное вернулось к 254.5, получено $out", out > 244.5)
+    }
+
+    /**
+     * B3: УСТОЙЧИВЫЙ поворот 90° догоняется за ≤1.5 с — median-of-3 отсекает
+     * только ОДИНОЧНЫЕ кадры: два согласованных кадра делают новое значение
+     * медианой, дальше работает обычный EMA (τ не менялась).
+     */
+    @Test
+    fun smoothAzimuthCatchesSustained90DegTurnWithin1500ms() {
+        val hold = AzimuthEstimator.AxisHold()
+        var t = 0L
+        repeat(5) {
+            AzimuthEstimator.smoothAzimuth(0.0, hold, t, 300.0)
+            t += 66L
+        }
+        // Устойчивый поворот к 90° на 15 Гц; дедлайн — 1.5 с.
+        var out = 0.0
+        val deadlineMs = t + 1_500L
+        while (t <= deadlineMs) {
+            out = AzimuthEstimator.smoothAzimuth(90.0, hold, t, 300.0)
+            t += 66L
+        }
+        assertEquals("догнало за 1.5 с, получено $out", 90.0, out, 2.0)
+    }
+
+    /**
      * trueAzimuthHeld наклонной матрице: при дрейфе |R[8]| вокруг границы
      * выходной азимут НЕ скачет на ~90° (главный полевой регресс).
      *
