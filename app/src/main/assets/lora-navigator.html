@@ -43,7 +43,13 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <div class="read"><div><div class="mid" id="hd">000°</div><div class="lab">КУРС</div></div><div><div class="big" id="dist">—</div><div class="lab">ДО ЦЕЛИ, М</div></div><div><div class="mid" id="brg">---</div><div class="lab">ПЕЛЕНГ</div></div></div>
 <div class="read"><div><div class="mid" id="dbm">—</div><div class="lab">СИГНАЛ, дБм</div></div><div><div class="mid" id="est">—</div><div class="lab">ПО СИГНАЛУ, М</div></div></div>
 <div id="sc"><div id="scb"><div id="scd"></div><i id="scm"></i></div><div class="sl"><span>ДАЛЕКО · СЛАБЫЙ</span><span id="sct">—</span><span>БЛИЗКО · СИЛЬНЫЙ</span></div></div>
-<div id="ag"></div><div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
+<div id="ag"></div>
+<!-- H: состояние GPS-подписки + счётчик точек журнада ходьбы.
+     По полевому тесту провал GNSS был невидим («стрелка прыгает» выглядело
+     как баг алгоритма): здесь сразу видно, есть ли фиксы и копятся ли точки
+     для вычисления направления маяка. Заполняется bridge.js из onState. -->
+<div id="gpsbadge" style="display:none;margin:2px 0 4px;padding:4px 6px;border-radius:4px;font-size:12px;line-height:1.3"></div>
+<div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
 <section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3>
 <!-- Офлайн-карты (Block 05): панель управления TERRARIUM DEM; вне Android-моста скрыта (bridge.js) -->
 <div id="mapsPanel" style="display:none;width:100%;flex-direction:column;gap:6px">

@@ -74,17 +74,31 @@ class MainActivity : AppCompatActivity() {
     private var mapsWorkObserved = false
 
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
             // Сервис стартуем ТОЛЬКО из этого колбэка: requestRuntimePermissions()
             // раньше вызывал старт сразу и не дожидаясь диалога — FGS без выданного
             // BLUETOOTH_CONNECT ронял приложение на Android 14+ (SecurityException /
             // ForegroundServiceDidNotStartInTimeException).
-            val btOk = result
-                .filterKeys {
-                    it == Manifest.permission.BLUETOOTH_SCAN || it == Manifest.permission.BLUETOOTH_CONNECT
-                }
-                .all { it.value }
-            val locOk = result[Manifest.permission.ACCESS_FINE_LOCATION] ?: granted(Manifest.permission.ACCESS_FINE_LOCATION)
+            //
+            // Считаем от ФАКТИЧЕСКИ выданных разрешений (granted()), а не от
+            // result: result содержит только те ключи, что были в запросе. Если
+            // BT-ключей в result нет (их не запрашивали — уже выданы), пустой
+            // filter.all{} даёт «пустую истину» = true, и FGS типа connectedDevice
+            // стартовал без BLUETOOTH_CONNECT. То же для локации: «FINE не было в
+            // запросе» ≠ «FINE выдан».
+            val btOk = PermissionsDecision.btOk(
+                granted(Manifest.permission.BLUETOOTH_CONNECT),
+                granted(Manifest.permission.BLUETOOTH_SCAN),
+            )
+            // Для навигации нужен именно ТОЧНЫЙ фикс: COARSE-only уходит в
+            // engine.ownCoarse (точность > MAX_OWN_ACCURACY_M) и в одометрию
+            // не идёт — по грубому фиксу стрелка прыгает.
+            val locOk = PermissionsDecision.locationOkForNavigation(
+                granted(Manifest.permission.ACCESS_FINE_LOCATION),
+            )
+            // COARSE без FINE — «Приблизительное»: не запускаем пеленгование
+            // молча, просим включить Precise (настройки приложения).
+            warnIfApproximateOnly()
             startNavigationService(btOk, locOk)
         }
 
@@ -166,13 +180,21 @@ class MainActivity : AppCompatActivity() {
      * SecurityException, а система ждёт startForeground() ~5 с и роняет
      * приложение (ForegroundServiceDidNotStartInTimeException).
      *
-     * @param btOk выданы ли BT-разрешения — иначе тип FGS только location
-     *             (и без location сервис не стартует: только bind, без FGS).
-     * @param locOk выдана ли геолокация.
+     * Тип FGS выбирается СТРОГО по фактически выданным разрешениям (btOk/locOk
+     * считаются через granted(), а не берутся из ответа диалога). Если сервис
+     * уже жив в foreground без нужного типа (разрешение выдано ПОСЛЕ старта) —
+     * перезапускаем startForeground с полным типом, иначе GPS-подписка на
+     * Android 14+ не проходит.
+     *
+     * @param btOk выданы ли BT-разрешения — иначе тип FGS только location.
+     * @param locOk выдана ли ТОЧНАЯ геолокация (FINE): только она даёт GNSS-фиксы.
      */
-    private fun startNavigationService(btOk: Boolean = granted(Manifest.permission.BLUETOOTH_CONNECT) ||
-        granted(Manifest.permission.BLUETOOTH_SCAN), locOk: Boolean = granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-        if (btOk || locOk) {
+    private fun startNavigationService(
+        btOk: Boolean = granted(Manifest.permission.BLUETOOTH_CONNECT) ||
+            granted(Manifest.permission.BLUETOOTH_SCAN),
+        locOk: Boolean = granted(Manifest.permission.ACCESS_FINE_LOCATION),
+    ) {
+        if (PermissionsDecision.canStartForeground(btOk, locOk)) {
             val intent = Intent(this, NavigatorService::class.java)
             intent.putExtra(NavigatorService.EXTRA_FGS_BT, btOk)
             intent.putExtra(NavigatorService.EXTRA_FGS_LOCATION, locOk)
@@ -197,6 +219,21 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // C2: регистрация сенсора — в сервисе; здесь только диагностика кадров.
         frameDiagStart()
+        /* Разрешение на точную геолокацию обычно выдают в системном диалоге /
+           настройках, НЕ перезапуская приложение. Без этой проверки сервис
+           оставался бы подписан без GPS весь сеанс: здесь переподнимаем
+           foreground-тип с location и GPS-подписку в момент возврата. */
+        warnIfApproximateOnly()
+        if (bound && granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            val intent = Intent(this, NavigatorService::class.java)
+            intent.putExtra(
+                NavigatorService.EXTRA_FGS_BT,
+                granted(Manifest.permission.BLUETOOTH_CONNECT) ||
+                    granted(Manifest.permission.BLUETOOTH_SCAN),
+            )
+            intent.putExtra(NavigatorService.EXTRA_FGS_LOCATION, true)
+            ContextCompat.startForegroundService(this, intent)
+        }
     }
 
     override fun onPause() {
@@ -327,6 +364,11 @@ class MainActivity : AppCompatActivity() {
                     put("synced", state.ble.synced)
                 }
             )
+            /* H: диагностика GPS-подписки и счётчик точек журнала ходьбы —
+               по полевому тесту «стрелка прыгает» без них было не отличить от
+               «фиксов нет вовсе»: обе картины выглядели одинаково. */
+            state.gpsDiag.let { if (it.isNotEmpty()) put("gpsDiag", it) }
+            put("spatialPoints", state.spatialPoints)
             if (nav != null) put("nav", navJson(nav))
         }
         return "window.LN&&LN.onState($root)"
@@ -432,11 +474,24 @@ class MainActivity : AppCompatActivity() {
 
     // ── Разрешения ──────────────────────────────────────────────────────────
 
+    /**
+     * Запрашивает runtime-разрешения. Геолокация запрашивается ОДНИМ запросом
+     * ОБЕИМ permission (FINE + COARSE): на Android 12+ (targetSdk 31+) система
+     * показывает диалог «Приблизительное / Точное» только когда запрошены оба;
+     * FINE в одиночку трактуется как approximate и точный фикс не выдаётся —
+     * полевой провал режима поиска.
+     */
     private fun requestRuntimePermissions(onAllGranted: () -> Unit) {
         val needed = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) needed += Manifest.permission.ACCESS_FINE_LOCATION
+        // Geolocation: FINE + COARSE парой, если не выдан хотя бы один из них.
+        // Запрашиваем оба, даже если один уже выдан: система иначе не предложит
+        // точный фикс.
+        val fineGranted = granted(Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarseGranted = granted(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (PermissionsDecision.neededLocationPair(fineGranted, coarseGranted)) {
+            needed += Manifest.permission.ACCESS_FINE_LOCATION
+            needed += Manifest.permission.ACCESS_COARSE_LOCATION
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
                 != PackageManager.PERMISSION_GRANTED
@@ -457,6 +512,60 @@ class MainActivity : AppCompatActivity() {
         // ВАЖНО: onAllGranted() вызывается ТОЛЬКО из колбэка permissionLauncher.
         // Прямой вызов здесь гонял старт FGS раньше результата диалога.
         permissionLauncher.launch(needed.toTypedArray())
+    }
+
+    /**
+     * «Приблизительное» (COARSE выдан, FINE нет): молча пеленговать нельзя —
+     * точность ~км уходит в [NavigatorEngine.ownCoarse], одометрия/градиент не
+     * копятся, стрелка прыгает. Показываем постоянный баннер с кнопкой настроек,
+     * где включается «Точное местоположение». Навигация по грубому фиксу НЕ
+     * запускается: тип FGS остаётся connectedDevice, GPS-подписка в сервисе
+     * гейтится FINE.
+     */
+    private fun warnIfApproximateOnly() {
+        val coarseOnly = PermissionsDecision.isApproximateOnly(
+            granted(Manifest.permission.ACCESS_FINE_LOCATION),
+            granted(Manifest.permission.ACCESS_COARSE_LOCATION),
+        )
+        if (!coarseOnly) {
+            preciseBanner?.let { b -> runOnUiThread { b.visibility = android.view.View.GONE } }
+            return
+        }
+        Log.w(TAG, "perm: только COARSE — точный фикс недоступен, показываем баннер «Precise»")
+        runOnUiThread { showPreciseBanner() }
+    }
+
+    /** Постоянный баннер «нужно ТОЧНОЕ местоположение» + кнопка настроек. */
+    private var preciseBanner: android.widget.TextView? = null
+
+    private fun showPreciseBanner() {
+        if (preciseBanner != null) return
+        val banner = android.widget.TextView(this).apply {
+            text = "ДЛЯ ПОИСКА НУЖНО ТОЧНОЕ МЕСТОПОЛОЖЕНИЕ: разрешён только приблизительный фикс — " +
+                "стрелка будет прыгать и точки не накопятся. Нажмите, чтобы включить «Точное» →"
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF8A1F1F.toInt())
+            setPadding(24, 24, 24, 24)
+            isClickable = true
+            setOnClickListener {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", packageName, null),
+                        ),
+                    )
+                }.onFailure { toast("Откройте настройки приложения вручную") }
+            }
+        }
+        (web.parent as? android.view.ViewGroup)?.addView(
+            banner,
+            android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        preciseBanner = banner
     }
 
     // ── USB: подключение пеленгатора по cable ──────────────────────────────

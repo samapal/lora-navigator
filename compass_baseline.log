@@ -1,0 +1,5 @@
+--------- beginning of main
+12-20 18:19:54.602  1042  1042 I LocSvc_GnssInterface: ===> injectLocation line 319 
+12-20 18:19:54.603  1042  1125 I LocSvc_api_v02: ---> locClientSendReq line 2400 QMI_LOC_INJECT_POSITION_REQ_V02
+12-20 18:19:54.603  1042  1990 I LocSvc_ApiV02: <--- globalRespCb line 220 QMI_LOC_INJECT_POSITION_REQ_V02
+12-20 18:19:54.718  1067 10740 I sensors-hal: ssc_conn_event_cb:484, event[0] sensor:stk_stk3a5x Ambient Light Sensor Wakeup msg_id=1025, ts=1457730273607

@@ -11,8 +11,14 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
-    <!-- Позиция пеленгатора (одометрия градиента, GO-TO) -->
+    <!-- Позиция пеленгатора (одометрия градиента, GO-TO).
+         COARSE обязателен РЯДОМ с FINE: на Android 12+ (targetSdk 31+) точный
+         фикс запрашивается только парой FINE+COARSE — FINE в одиночку система
+         трактует как «приблизительное местоположение» и точный фикс не даёт.
+         Полевой провал: без COARSE GNSS-фиксы не приходили вовсе, spatialLog
+         не наполнялся, живая модель круга не копилась — стрелка прыгала. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <!-- Foreground-сервис связи (Android 14+: тип обязателен) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

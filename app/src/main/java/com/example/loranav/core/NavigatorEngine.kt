@@ -86,6 +86,15 @@ class NavigatorEngine {
         private set
 
     /**
+     * G: момент последнего ИЗМЕНЕНИЯ [headingAccuracy], мс; 0 — система точность
+     * не сообщала ни разу. Нужен, чтобы отличать «калибровка помогла, бейдж
+     * погас» от «после калибровки точность залипла в LOW»: без этого
+     * пользователь не может понять, сработала ли «восьмёрка».
+     */
+    var headingAccuracyChangedMs: Long = 0L
+        private set
+
+    /**
      * Момент последнего ИЗМЕНЕНИЯ азимута больше порога, мс; 0 — замеров не было
      * (оба watchdog'а молчат, чтобы не кричать «компас молчит» до первого кадра).
      */
@@ -141,6 +150,13 @@ class NavigatorEngine {
      * [SpatialLocator] строит по нему оценку координат цели из ходьбы.
      */
     private val spatialLog = SpatialLog()
+
+    /**
+     * H: число точек журнала ходьбы — для UI. Гейт [SpatialLocator]: ≥20 точек
+     * при базе ≥50 м. По полевому тесту «стрелка прыгает» без этого счётчика
+     * было не отличить от «фиксы не приходят»: и то и другое выглядит одинаково.
+     */
+    val spatialLogSize: Int get() = spatialLog.size
 
     /**
      * Оценка цели по журналу ходьбы (T8); null — гейт не пройден
@@ -279,7 +295,8 @@ class NavigatorEngine {
      */
     private fun compassNoteForUi(): String? = when {
         headingFusionUnreliable -> "КОМПАС БЕЗ МАГНИТОМЕТРА"
-        compassUntrusted -> "КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"})"
+        compassUntrusted -> "КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}) — " +
+            "восьмёрка 30 с, отойдите от металла/авто/радио"
         headingSilent -> "ПОТОК КОМПАСА ОСТАНОВИЛСЯ"
         headingStale -> "КУРС ЗАЛИП"
         else -> null
@@ -620,7 +637,16 @@ class NavigatorEngine {
         val prev = headingDeg
         headingDeg = deg
         headingFusionUnreliable = fusionIsGame
-        accuracy?.let { headingAccuracy = it }
+        accuracy?.let {
+        // G: фиксируем момент смены точности — для «не залипает ли LOW после
+        // калибровки». Кадры setHeading идут 15 Гц; logcat шуметь не должен,
+        // поэтому смену пишем только при реальном изменении значения.
+        if (headingAccuracy != it) {
+            headingAccuracyChangedMs = wallClockMs
+            Log.w(TAG, "compass: точность SENSOR_STATUS $headingAccuracy → $it")
+        }
+        headingAccuracy = it
+    }
         // A6: приём кадра фиксируется КАЖДЫЙ вызов — silent считает от него.
         headingLastRxMs = now
         // Watchdog курса: считаем «изменился» только сдвиг больше порога — иначе
@@ -1718,8 +1744,14 @@ class NavigatorEngine {
             own == null && ownCoarse == null ->
                 " [СВОЕЙ ПОЗИЦИИ НЕТ: ждём первый GNSS-фикс — включите геолокацию " +
                     "и выйдите на открытое место; без координат живая модель круга не копится]"
+            // D: COARSE-only («Приблизительное») — фикс есть, но точность ~км:
+            // он уходит в ownCoarse и в одометрию НЕ идёт, точки журнала не
+            // копятся, стрелка прыгает. Причина должна быть названа явно —
+            // иначе выглядит как баг алгоритма, а не как разрешение.
             ownCoarse != null && own == null ->
-                " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — нет GNSS-фиксации]"
+                " [СВОЯ ПОЗИЦИЯ ГРУБАЯ (±${"%.0f".format(ownCoarse!!.accuracyM)} м): нет GNSS-фиксации — " +
+                    "включите ТОЧНОЕ местоположение (не «Приблизительное»); " +
+                    "точки для вычисления направления не копятся]"
             else -> ""
         }
         /* Компас: раньше о недостоверном курсе пользователь не узнавал вообще —
@@ -1732,7 +1764,9 @@ class NavigatorEngine {
                     "ориентируйтесь по бинам живого круга и по росту сигнала]"
             compassUntrusted ->
                 " [КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}): " +
-                    "сделайте «восьмёрку» в приложении-компасе, подальше от металла и авто]"
+                    "сделайте «восьмёрку» 30 секунд, отойдите от металла, авто и радио; " +
+                    "ведомый скан и пеленг по градиенту при этом ЗАПРЕЩЕНЫ — " +
+                    "ориентируйтесь по бинам живого круга и по росту сигнала]"
             headingSilent ->
                 " [ПОТОК КОМПАСА ОСТАНОВИЛСЯ: курс не поступал — вернитесь в приложение]"
             headingStale ->
@@ -1775,7 +1809,7 @@ class NavigatorEngine {
                 " [GO_TO выключен: σ≈${"%.0f".format(it.sigmaM)} м > ${"%.0f".format(GO_TO_SIGMA_M)} м — маскировка приватности/мало спутников]"
             } ?: ""
             return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig).$distNote$ageNote RSSI — валидатор." +
-                "$coarseNote$sigmaNote$abortNote"
+                "$coarseNote$sigmaNote$abortNote$ownNote"
         }
         if (mode == NavMode.CLOSE) {
             val sb = when (scan.phase) {
@@ -1806,13 +1840,14 @@ class NavigatorEngine {
                     "градиент достоверен (Δ${"%.1f".format(grad.deltaDb)} дБ / ${grad.baseM.toInt()} м)"
                 else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
                 return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м. " +
-                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс.$abortNote$divergenceNote$mountNoteUi"
+                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс." +
+                    "$abortNote$divergenceNote$mountNoteUi$ownNote"
             }
             else -> {
                 // RayFix: «приблизительные координаты по одному сигналу»
-                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote$mountNoteUi" }
-                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote$mountNoteUi" }
-                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote$mountNoteUi"
+                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote$mountNoteUi$ownNote" }
+                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote$mountNoteUi$ownNote" }
+                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote$mountNoteUi$ownNote"
             }
         }
     }
@@ -2067,7 +2102,18 @@ class NavigatorEngine {
         /** Азимут не поступал дольше — поток сенсора остановился. */
         const val HEADING_SILENT_MS = 3_000L
 
-        /** Точность SENSOR_STATUS ниже этого — курсу не верим (LOW = 10). */
+        /**
+         * Точность SENSOR_STATUS ниже этого — курсу не верим (LOW = 10).
+         *
+         * G: порог НАМЕРЕННО строгий и НЕ снижается. SENSOR_STATUS_ACCURATE(30)
+         * — единственный уровень, на котором fusion-азимут привязан к магнитному
+         * северу с точностью, годной для пеленга; MEDIUM(20) на Poco/MIUI
+         * типично означает «магнитометр не откалиброван / рядом железо», и
+         * ослабление порога вернуло бы ровно тот баг, который чинил T1.5:
+         * «повернул на запад — стрелка на востоке». Правильное действие
+         * пользователя — калибровка (бейдж #cmpbadge + инструкция в advice),
+         * а не доверие сырому курсу.
+         */
         const val SENSOR_ACCURACY_MIN = 20
 
         /** Рейт-лимит строки лога курса в logcat, мс. */

@@ -520,6 +520,26 @@
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
 
+    /* H: диагностика GPS-подписки — «нет разрешения» / «геолокация выключена» /
+       «подписка ok, фиксов нет N с» / «фиксы приходят». По полевому тесту
+       провал GNSS был невидим: стрелка прыгала, а в UI не было ни причины,
+       ни признака жизни. Показываем постоянно, пока состояние не OK. */
+    (function updateGpsBadge() {
+      var g = document.getElementById("gpsbadge");
+      if (!g) return;
+      var txt = s.gpsDiag;
+      var pts = s.spatialPoints;
+      if (txt) {
+        /* Счётчик точек журнада ходьбы рядом: гейт SpatialLocator ≥ 20 точек
+           при базе ≥ 50 м — сразу видно, копятся ли они для пеленга. */
+        g.textContent = txt + (typeof pts === "number" ? " · точек " + pts : "");
+        g.style.display = "block";
+        g.style.background = txt.indexOf("фиксы приходят") >= 0 ? "#123a1e" : "#5a1414";
+      } else {
+        g.style.display = "none";
+      }
+    })();
+
     /* Синхронизация выбранного маяка. ВАЖНО: только отражаем состояние.
        1) pick() (режим поиска, цели, пины) зовём ИСКЛЮЧИТЕЛЬНО по действию
           пользователя — иначе маяк из прошлой сессии «захватывался» сам;

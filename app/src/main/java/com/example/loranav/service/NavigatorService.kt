@@ -119,6 +119,18 @@ class NavigatorService : Service() {
         val selected: Long? = null,
         val ownPosFix: OwnFix? = null,
         val ble: BleConn = BleConn(),
+        /**
+         * H: диагностика GPS-подписки («нет разрешения» / «подписка ok, фиксов нет» /
+         * «геолокация выключена»). По полевому тесту без неё провал GNSS был
+         * невидим: стрелка прыгала, а причины в UI не было.
+         */
+        val gpsDiag: String = "",
+        /**
+         * H: число точек журнала ходьбы ([com.example.loranav.core.SpatialLog]):
+         * гейт SpatialLocator — ≥20 точек при базе ≥50 м. Счётчик сразу показывает,
+         * копятся ли точки для вычисления направления маяка.
+         */
+        val spatialPoints: Int = 0,
     )
 
     private val _uiState = MutableStateFlow(UiState())
@@ -309,12 +321,33 @@ class NavigatorService : Service() {
             val btOk = intent?.getBooleanExtra(EXTRA_FGS_BT, false) == true
             val locOk = intent?.getBooleanExtra(EXTRA_FGS_LOCATION, false) == true
             if (btOk || locOk) {
-                runCatching { startForegroundCompatInternal(btOk, locOk) }
-                    .onFailure { toast("foreground: ${it.message}") }
+                // extras могут отстать от реальности: разрешение на геолокацию
+                // выдают уже ПОСЛЕ старта сервиса, а тип FGS потом не апгрейдится
+                // сам. Пересчитываем тип по фактически выданным разрешениям —
+                // иначе на Android 14+ requestLocationUpdates отвалится по
+                // SecurityException и GPS будет молчать весь сеанс.
+                val realBt = currentBtOk()
+                val realLoc = currentLocOk()
+                if (realBt || realLoc) {
+                    runCatching { startForegroundCompatInternal(realBt, realLoc) }
+                        .onFailure { toast("foreground: ${it.message}") }
+                }
             }
         }
         return START_STICKY
     }
+
+    /** BT-разрешения фактически выданы (для типа FGS, а не «поextras») */
+    private fun currentBtOk(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** ТОЧНАЯ геолокация выдана (FINE): только она даёт GNSS-фиксы для навигации. */
+    private fun currentLocOk(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     override fun onDestroy() {
         // C2: снимаем сенсорный листенер ДО отмены scope и остановки потока —
@@ -1044,6 +1077,10 @@ class NavigatorService : Service() {
             selected = engine.selectedNode,
             ownPosFix = ownPosFix ?: cur.ownPosFix,
             ble = ble ?: cur.ble,
+            // H: диагностика GPS и счётчик точек ходьбы — пересчитываются на
+            // каждом пуше (тик 1 Гц), чтобы полевой тест видел, где затык.
+            gpsDiag = gpsDiagnosticText(),
+            spatialPoints = engine.spatialLogSize,
         )
     }
 
@@ -1054,6 +1091,35 @@ class NavigatorService : Service() {
     private var gpsRetryJob: Job? = null
 
     /**
+     * Состояние GPS-подписки для UI/диагностики (H): по полевому тесту было
+     * не отличить «нет разрешения» / «подписка есть, но провайдер выключен» /
+     * «подписка есть, но фиксов не было N с» — стрелка просто прыгала.
+     */
+    enum class GpsState {
+        /** Разрешения нет — фиксов не будет, пока пользователь не выдаст. */
+        NO_PERMISSION,
+
+        /** Геолокация выключена в настройках телефона (MODE_LOCATION_OFF). */
+        PROVIDERS_OFF,
+
+        /** Подписка зарегистрирована, но фиксов ещё не приходило. */
+        SUBSCRIBED_NO_FIX,
+
+        /** Фиксы приходят (хотя бы один за сеанс). */
+        OK,
+    }
+
+    /** Текущее состояние GPS-подписки — читается тикером и пушится в UI. */
+    @Volatile
+    private var gpsState: GpsState = GpsState.SUBSCRIBED_NO_FIX
+
+    /** Подписка хоть на одном провайдере реально зарегистрирована. */
+    private var gpsSubscribed: Boolean = false
+
+    /** Проваленные провайдеры при последней попытке — для строки диагностики. */
+    private var gpsFailedProviders: String = ""
+
+    /**
      * Подписка на GPS. Если разрешения ещё нет — НЕ выходим молча: стартуем
      * retry-цикл, т.к. разрешение обычно выдаётся уже после старта сервиса
      * (диалог в MainActivity). Без этого GPS не запрашивался вообще весь
@@ -1061,9 +1127,15 @@ class NavigatorService : Service() {
      */
     private fun startGps() {
         if (gpsStarted) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        // E: тип FGS апгрейдим ДО подписки. На Android 14+ FGS без типа
+        // location (или с type=0, если extra пришёл false) не даёт
+        // requestLocationUpdates — сервис «висит в foreground», а фиксов нет.
+        if (currentLocOk() && !currentBtOk()) {
+            runCatching { startForegroundCompatInternal(btOk = false, locOk = true) }
+                .onFailure { Log.w(TAG, "gps: апгрейд FGS на location провалился: ${it.message}") }
+        }
+        if (!currentLocOk()) {
+            gpsState = GpsState.NO_PERMISSION
             gpsRetryJob?.cancel()
             gpsRetryJob = scope.launch {
                 while (!gpsStarted) {
@@ -1077,7 +1149,14 @@ class NavigatorService : Service() {
                     }
                 }
             }
-            Log.w(TAG, "gps: нет разрешения ACCESS_FINE_LOCATION — повтор через ${GPS_RETRY_MS / 1000} с")
+            // E: явная причина вместо молчаливого вечного retry — COARSE-only
+            // тоже сюда попадает: точный фикс (FINE) для навигации обязателен.
+            Log.w(
+                TAG,
+                "gps: нет разрешения ACCESS_FINE_LOCATION (coarse=" +
+                    "${ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED}" +
+                    ") — GNSS-фиксов не будет; повтор через ${GPS_RETRY_MS / 1000} с",
+            )
             return
         }
         gpsStarted = true
@@ -1090,8 +1169,23 @@ class NavigatorService : Service() {
             scheduleGpsRetry()
             return
         }
+        // H: геолокация выключена в настройках телефона — requestLocationUpdates
+        // бросит IllegalArgumentException на ОБЕИХ провайдерах, а причина была
+        // не видна. Гасим подписку сразу и говорим это пользователю.
+        val gpsOn = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(true)
+        val netOn = runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(true)
+        if (!gpsOn && !netOn) {
+            gpsState = GpsState.PROVIDERS_OFF
+            gpsStarted = false
+            Log.w(TAG, "gps: геолокация телефона ВЫКЛЮЧЕНА (GPS=$gpsOn, network=$netOn) — подписка отложена")
+            toast("Геолокация выключена — включите GPS для поиска маяка")
+            scheduleGpsRetry()
+            return
+        }
         locationManager = lm
         val listener = LocationListener { loc ->
+            // H: первый фикс переводит диагностику из «подписка без фиксов» в OK.
+            gpsState = GpsState.OK
             engine.onOwnFix(
                 OwnFix(
                     lat = loc.latitude,
@@ -1112,6 +1206,7 @@ class NavigatorService : Service() {
            выключен в настройках) gpsStarted оставался true, повторной попытки
            не было, и координаты не запрашивались весь сеанс. */
         var subscribed = false
+        val failed = ArrayList<String>()
         for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
             val minTime = if (provider == LocationManager.GPS_PROVIDER) 1_000L else 2_000L
             val minDist = if (provider == LocationManager.GPS_PROVIDER) 0f else 10f
@@ -1121,12 +1216,16 @@ class NavigatorService : Service() {
                 // мутит движок, а он живёт на engine-thread (инвариант C).
                 lm.requestLocationUpdates(provider, minTime, minDist, listener, engineHandler.looper)
                 subscribed = true
-                Log.i(TAG, "gps: подписка $provider ok")
+                Log.i(TAG, "gps: подписка GPS_PROVIDER ok ($provider)")
             } catch (t: Throwable) {
                 // provider выключен в настройках — не фатально, пробуем следующий.
+                failed += provider
                 Log.w(TAG, "gps: подписка $provider провалена: ${t.javaClass.simpleName}: ${t.message}")
             }
         }
+        gpsSubscribed = subscribed
+        gpsFailedProviders = failed.joinToString(",")
+        gpsState = if (subscribed) GpsState.SUBSCRIBED_NO_FIX else GpsState.PROVIDERS_OFF
         if (!subscribed) {
             // Ни один провайдер не подписался: снимаем флаг и повторяем,
             // вместо вечного молчания «координаты не запрашиваются».
@@ -1160,8 +1259,28 @@ class NavigatorService : Service() {
         }
     }
 
+    /**
+     * H: человекочитаемое состояние GPS-подписки для UI (строка диагностики):
+     * «нет разрешения» / «провайдер выключен» / «подписка ок, фиксов нет N с» /
+     * «фиксы приходят». По полевому тесту без неё было не отличить провал
+     * подписки от того, что «точки просто не накапливаются».
+     */
+    fun gpsDiagnosticText(): String = when (gpsState) {
+        GpsState.NO_PERMISSION -> "GPS: нет разрешения (нужно ТОЧНОЕ местоположение)"
+        GpsState.PROVIDERS_OFF -> "GPS: геолокация телефона выключена" +
+            (gpsFailedProviders.takeIf { it.isNotEmpty() }?.let { " (провалились: $it)" } ?: "")
+        GpsState.SUBSCRIBED_NO_FIX -> {
+            val ageS = if (engine.lastOwnFixMs > 0) {
+                (System.currentTimeMillis() - engine.lastOwnFixMs) / 1000
+            } else null
+            "GPS: подписка ok, фиксов нет" + (ageS?.let { " (последний $it с назад)" } ?: "")
+        }
+        GpsState.OK -> "GPS: фиксы приходят"
+    }
+
     private fun stopGps() {
         gpsStarted = false
+        gpsSubscribed = false
         gpsRetryJob?.cancel()
         gpsRetryJob = null
         gpsListener?.let { runCatching { locationManager?.removeUpdates(it) } }

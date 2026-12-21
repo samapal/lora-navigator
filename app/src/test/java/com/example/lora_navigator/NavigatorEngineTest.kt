@@ -824,4 +824,120 @@ class NavigatorEngineTest {
         assertFalse("короткое стояние — тихо", e.headingSilent)
         assertFalse("stale только > 8 с", e.headingStale)
     }
+
+    // ── H: диагностика GPS/точек — почему «стрелка прыгает» ─────────────────
+    // Полевой провал режима поиска: за 5–10 минут ходьбы не было ни обращения
+    // к GPS, ни накопленных точек, а в UI не было ничего, что это показало бы.
+    // spatialLogSize — прямой счётчик «копятся ли точки для пеленга».
+
+    /**
+     * Хороший GNSS-фикс (точность < MAX_OWN_ACCURACY_M) → журнал ТОЛСТЕЕТ
+     * на каждом пакете: это штатный путь, при котором SpatialLocator получает
+     * материал для оценки направления.
+     */
+    @Test
+    fun spatialLogGrowsOnGoodOwnFix() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = 1_700_000_000L * 1000L
+        e.setHeading(90.0)
+        assertEquals("старт — журнал пуст", 0, e.spatialLogSize)
+        for (k in 0 until 5) {
+            e.onOwnFix(fix(45.0 + k * 20.0 / 110540.0, 35.0, t0 + k * 12_000L))
+            e.onSample(beaconSample(rssi = -100), nowMs = t0 + k * 12_000L)
+        }
+        assertEquals("хороший фикс — точки копятся", 5, e.spatialLogSize)
+        assertTrue("журнал не пуст", e.spatialLogSize > 0)
+    }
+
+    /**
+     * ГРУБЫЙ фикс («Приблизительное» местоположение, accuracy > 150 м) уходит
+     * в ownCoarse и в журнал НЕ попадает: точка без GNSS-фиксации бесполезна
+     * для МНК. Ключевой тест регрессии: без точного разрешения режим поиска
+     * молча не накапливал точки, а пользователь видел только прыгающую стрелку.
+     */
+    @Test
+    fun spatialLogStaysEmptyOnCoarseOnlyFix() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = 1_700_000_000L * 1000L
+        e.setHeading(90.0)
+        for (k in 0 until 5) {
+            e.onOwnFix(
+                OwnFix(
+                    lat = 45.0 + k * 100.0 / 110540.0,
+                    lon = 35.0,
+                    accuracyM = 2_000f,
+                    speedMps = 0f,
+                    tsMs = t0 + k * 12_000L,
+                ),
+            )
+            e.onSample(beaconSample(rssi = -100), nowMs = t0 + k * 12_000L)
+        }
+        assertEquals("грубый фикс — журнал не наполняется", 0, e.spatialLogSize)
+        assertNull("хорошего фикса нет", e.own)
+        assertNotNull("грубый фикс есть (на карту показывается)", e.ownCoarse)
+        assertTrue("счётчик для UI честно нулевой", e.spatialLogSize == 0)
+    }
+
+    /**
+     * advice при COARSE-only прямо требует ТОЧНОЕ местоположение.
+     * adviceText пересчитывается в tick() — эмулируем тик после фикса.
+     */
+    @Test
+    fun coarseOnlyAdviceAsksForPreciseLocation() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = 1_700_000_000L * 1000L
+        e.onOwnFix(
+            OwnFix(lat = 45.0, lon = 35.0, accuracyM = 2_000f, speedMps = 0f, tsMs = t0),
+        )
+        e.onSample(beaconSample(rssi = -100), nowMs = t0)
+        e.tick(t0 + 1_000L)
+        val advice = e.state().advice
+        assertTrue(
+            "advice обязан называть причину (coarse-only): '$advice'",
+            advice.contains("ГРУБАЯ") && advice.contains("ТОЧНОЕ"),
+        )
+    }
+
+    // ── G: компас — честный гейт и сигнал о калибровке ─────────────────────
+
+    /**
+     * Точность SENSOR_STATUS ниже SENSOR_ACCURACY_MIN → курсу не верим
+     * (компасUntrusted) и UI получает явную инструкцию калибровки.
+     * Не «отключаем гейт», а объясняем пользователю, что делать.
+     */
+    @Test
+    fun lowCompassAccuracyMarksUntrustedWithCalibrationHint() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+        // SENSOR_STATUS_UNRELIABLE (0) — хуже порога 20.
+        e.setHeading(90.0, accuracy = 0, wallClockMs = now)
+        assertTrue("LOW/UNRELIABLE — курсу не верим", e.compassUntrusted)
+        assertEquals(0, e.headingAccuracy)
+        val note = e.state().compassNote
+        assertNotNull("причина должна доходить до UI", note)
+        assertTrue("в note есть инструкция калибровки: $note", note!!.contains("восьмёрка"))
+    }
+
+    /** Смена точности фиксируется во времени — «не залипла ли LOW после калибровки». */
+    @Test
+    fun headingAccuracyChangeIsTimestamped() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+        assertEquals("система точность не сообщала", 0L, e.headingAccuracyChangedMs)
+        e.setHeading(90.0, accuracy = 30, wallClockMs = now)
+        assertEquals("момент смены — wallClock кадра", now, e.headingAccuracyChangedMs)
+        assertFalse("ACCURATE — курсу верим", e.compassUntrusted)
+        e.setHeading(91.0, accuracy = 10, wallClockMs = now + 1_000L)
+        assertEquals("момент смены обновился", now + 1_000L, e.headingAccuracyChangedMs)
+        assertTrue("LOW — курсу не верим", e.compassUntrusted)
+    }
+
+    /** Порог точности компаса не ослаблен (иначе вернётся «запад вместо востока»). */
+    @Test
+    fun compassAccuracyThresholdKeptStrict() {
+        assertEquals(20, NavigatorEngine.SENSOR_ACCURACY_MIN)
+    }
 }
