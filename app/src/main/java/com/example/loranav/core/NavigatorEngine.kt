@@ -238,11 +238,18 @@ class NavigatorEngine {
         private set
 
     /**
-     * A: вход в lost поднят на этом вызове state() — по этому фронту сервис
-     * играет однократный двойной гудок + вибро (NavigatorService.updateSonifier).
+     * A: вход в lost поднят — сервис по этому признаку играет однократный
+     * двойной гудок + вибро и пишет событие link-lost в SessionLog
+     * (NavigatorService.updateSonifier); после обработки сервис вызывает
+     * [consumeLinkLostRaised].
      */
     var linkLostJustRaised: Boolean = false
         private set
+
+    /** A: погасить фронт «вход в lost» (вызывает сервис после реакции). */
+    fun consumeLinkLostRaised() {
+        linkLostJustRaised = false
+    }
 
     /**
      * Момент приёма позиции маяка (принятой beacon.accept), мс; 0 — не принималась.

@@ -74,7 +74,16 @@ object Sonifier {
         val durationMs: Long,
         val repeats: Int,
         val vibrate: Boolean,
-    )
+    ) {
+        companion object {
+            /**
+             * A: «связь потеряна» — серия из 2 гудков на цикл (слышится как
+             * двойной) с вибро; одинокое «цель молчит» (1 гудок/10 с) и
+             * потеря связи обязаны звучать РАЗНО.
+             */
+            const val LOST_REPEATS = 2
+        }
+    }
 
     /**
      * Выбор паттерна по простым входам — БЕЗ зависимостей от Android и от
@@ -97,8 +106,20 @@ object Sonifier {
         scanRunning: Boolean,
         binsFilled: Int,
         binsTotal: Int,
+        linkLost: Boolean = false,
     ): SonifierPattern = when {
         mode == null -> SonifierPattern(SILENT, SILENT, 0, vibrate = false)
+
+        // A: связь потеряна — паттерн «нет сигнала» ВАЖНЕЕ всех остальных:
+        // экран на груди не виден, пользователь обязан услышать «связи нет,
+        // вернитесь по треку» — иначе треккинг молчал бы, а sDb == null
+        // звучал бы как «линк жив, но цель молчит» (1 гудок/10 с).
+        linkLost -> SonifierPattern(
+            NO_SIGNAL_INTERVAL_MS,
+            NO_SIGNAL_DURATION_MS,
+            SonifierPattern.LOST_REPEATS,
+            vibrate = true,
+        )
 
         sDb == null -> // «нет сигнала»: редкий одиночный гудок раз в 10 с —
             // «линк жив, но цель молчит», не тревога.
@@ -126,11 +147,11 @@ object Sonifier {
      * из режима + кванта S (3 дБ ≈ одна ступень на слух — мельче не различимы).
      * Совпал с прошлым — паттерн не перезапускать, тон плавно «живой».
      */
-    fun stateKey(mode: NavMode?, sDb: Double?, scanRunning: Boolean, binsFilled: Int, binsTotal: Int): String {
+    fun stateKey(mode: NavMode?, sDb: Double?, scanRunning: Boolean, binsFilled: Int, binsTotal: Int, linkLost: Boolean = false): String {
         val filled = binsFilled >= binsTotal
-        val p = patternFor(mode, sDb, scanRunning, binsFilled, binsTotal)
+        val p = patternFor(mode, sDb, scanRunning, binsFilled, binsTotal, linkLost)
         val quantum = sDb?.let { (it / 3.0).toInt() }
-        return "${mode ?: "IDLE"}/${p.intervalMs}/${quantum ?: "null"}/${scanRunning && !filled}"
+        return "${mode ?: "IDLE"}/${p.intervalMs}/${quantum ?: "null"}/${scanRunning && !filled}/lost=$linkLost"
     }
 
     // ── Тайминги паттернов (мс) ────────────────────────────────────────────────

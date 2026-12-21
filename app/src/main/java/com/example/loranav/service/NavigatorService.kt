@@ -890,6 +890,69 @@ class NavigatorService : Service() {
     }
 
     /**
+     * A: событие потери связи в JSONL сессии (task «SessionLog: событие link-lost»).
+     * Пишется ОДИН раз на вход в lost (фронт engine.linkLostJustRaised).
+     */
+    private fun logLinkEvent(event: String) {
+        val now = System.currentTimeMillis()
+        val entry = SessionLog.Entry(
+            tMs = now,
+            nodeNum = engine.selectedNode,
+            mode = engine.logModeName,
+            bearingDeg = engine.logBearingDeg,
+            bearingSource = engine.logBearingSource,
+            lat = engine.own?.lat,
+            lon = engine.own?.lon,
+            accM = engine.own?.accuracyM,
+            event = event,
+        )
+        val line = sessionLog.serialize(entry)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val w = logFile ?: return@runCatching
+                w.write(line); w.write("\n")
+                logBytes += line.length + 1
+            }.onFailure { Log.w(TAG, "sessionLog: $event не записан: ${it.message}") }
+        }
+    }
+
+    /**
+     * A: однократный ДВОЙНОЙ гудок + вибро на вход в потерю связи:
+     * два коротких тона с паузой и двойной вибро-импульс. Отличается от
+     * «цель молчит» (1 гудок/10 с) и от треккинга (непрерывный тон).
+     */
+    private fun playDoubleBeep() {
+        // Низ диапазона нормировки −120 дБм = «нет сигнала» в сонификации.
+        val hz = Sonifier.frequencyHz(Sonifier.BOTTOM_DBM)
+        runCatching { toneGen?.startTone(hz, Sonifier.NO_SIGNAL_DURATION_MS.toInt()) }
+        scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(330)
+            runCatching { toneGen?.startTone(hz, Sonifier.NO_SIGNAL_DURATION_MS.toInt()) }
+        }
+        vibrator?.let { v ->
+            if (v.hasVibrator()) {
+                // Двойной вибро-импульс: API 31+ — Waveform, иначе два
+                // последовательных OneShot (тот же эффект 120/120/120 мс).
+                runCatching {
+                    if (android.os.Build.VERSION.SDK_INT >= 31) {
+                        v.vibrate(
+                            VibrationEffect.createWaveform(
+                                longArrayOf(0, 120, 120, 120, 120),
+                                intArrayOf(-1, 120, -1, 120, -1),
+                                2,
+                            ),
+                        )
+                    } else {
+                        v.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+                        @Suppress("DEPRECATION")
+                        v.vibrate(120)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Путь последнего файла лога (для экспорта через FileProvider).
      * null — лог ещё не открыт.
      */
@@ -1038,6 +1101,14 @@ class NavigatorService : Service() {
     private fun updateSonifier() {
         if (!sonifierEnabled) return
         val nav = engine.state()
+        /* A: однократный ДВОЙНОЙ гудок + вибро на ВХОД в потерю связи
+           (фронт linkLostJustRaised выставляется движком один раз на вход;
+           сбрасываем здесь же — паттерн «нет сигнала» дальше играет сам). */
+        if (engine.linkLostJustRaised) {
+            engine.consumeLinkLostRaised()
+            logLinkEvent("link-lost")
+            playDoubleBeep()
+        }
         /* Вход: сглаженный S (NavState.rssiDb = smoothedRssi). Для сонификации
            сглаженное УМЕСТНО — тон обязан быть плавным, тремор пакетного
            уровня звучал бы как треск. Запрет ТЗ на smoothedRssi касается
@@ -1046,7 +1117,7 @@ class NavigatorService : Service() {
         // «Добраны ли бины»: покрывает ли окно скана ≥ bootstrapMinBins (5/8).
         val binsFilled = nav.scanFilledBins
         val binsTotal = if (nav.scanBinsTotal > 0) nav.scanBinsTotal else 8
-        val key = Sonifier.stateKey(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal)
+        val key = Sonifier.stateKey(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal, nav.linkLost)
         val now = System.currentTimeMillis()
         if (key != lastPlayedState) {
             // Состояние сменилось — паттерн начинается с нуля.
@@ -1055,7 +1126,7 @@ class NavigatorService : Service() {
             lastPlayMs = 0L
             return
         }
-        val pattern = Sonifier.patternFor(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal)
+        val pattern = Sonifier.patternFor(nav.mode, sDb, engine.scanRunningNow, binsFilled, binsTotal, nav.linkLost)
         if (pattern.repeats <= 0) {
             // Треккинг (repeats=0): непрерывный тон с частотой ∝ S.
             val hz = sDb?.let { Sonifier.frequencyHz(it) } ?: return
