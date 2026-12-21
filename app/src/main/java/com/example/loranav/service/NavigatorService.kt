@@ -69,18 +69,30 @@ private const val TAG = "NavigatorService"
 class NavigatorService : Service() {
 
     /* C1: выделенный engine-thread. ВСЕ мутации NavigatorEngine (не
-       потокобезопасен), сенсорные события, тикер и BLE-парсинг живут на ОДНОМ
-       потоке: под нагрузкой пакетов main-тред больше не застревает — сенсоры
-       и rAF WebView не тормозят вместе с движком (корень «залипания компаса
-       во время поиска»).
+       потокобезопасен), сенсорные события и тикер живут на ОДНОМ потоке:
+       под нагрузкой main-тред больше не застревает — сенсоры и rAF WebView
+       не тормозят вместе с движком (корень «залипания компаса во время поиска»).
        Таблица часов: sensor event.timestamp — МONOТОННОЕ время (B4);
-       wall-clock остаётся у scanOnHeading/SessionLog/watchdog'ов. */
+       wall-clock остаётся у scanOnHeading/SessionLog/watchdog'ов.
+
+       P0-fix (голодание компаса после потери маяка): BLE/линк-работа больше
+       НЕ живёт на nav-engine. LinkManager получает ioDispatcher (транспорт,
+       scan, ping, flood node-db, конвертация пакетов — Dispatchers.IO) и
+       отдаёт в движок только короткие посты (onSample/tick) через
+       engineHandler. Раньше reconnect-скан (BleScanner до 12 с), flood
+       node-db (~200 узлов MeshConvert+rebuildOnline) и ping-петля крутились
+       на ТОМ ЖЕ Handler'е, что сенсорные колбэки компаса: кадры голодали,
+       gap > RESET_GAP_MS (1.5 с) → axisHold.reset() + EMA reset → неверная
+       ось/рывок азимута ровно «после потери связи и переподключения». */
     private val engineThread = android.os.HandlerThread("nav-engine").apply { start() }
     private val engineHandler = android.os.Handler(engineThread.looper)
     private val engineDispatcher = engineHandler.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + engineDispatcher)
 
-    val link = LinkManager(scope)
+    /** P0-fix: весь радио-I/O — на Dispatchers.IO, отдельный от nav-engine. */
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val link = LinkManager(ioScope, engineHandler)
     val engine = NavigatorEngine()
     private val ble = MeshtasticBle()
     private lateinit var usb: MeshtasticUsb
@@ -267,7 +279,12 @@ class NavigatorService : Service() {
      * не навязываемся до перезапуска сервиса.
      */
     private fun autoConnectBonded() {
-        autoConnectJob = scope.launch {
+        /* P0-fix: findBondedRadio зовёт BleScanner.scan (до 12 с) и
+           link.connect (GATT handshake + flood node-db). На nav-engine это
+           голодало компас ровно в момент «потеря маяка → автоподключение».
+           Цикл уводим на ioScope; сам LinkManager.connect после реформы
+           не блокирует looper движка (транспорт живёт на IO). */
+        autoConnectJob = ioScope.launch {
             while (true) {
                 if (autoConnectStopped) return@launch
                 val status = link.status.value
@@ -369,6 +386,8 @@ class NavigatorService : Service() {
         runCatching { vibrator?.cancel() }
         // BLE должен закрыться даже при отмене scope: disconnect в NonCancellable
         // (иначе scope.cancel() убивал корутину до client.disconnect()).
+        // P0-fix: ioScope гасим синхронно, потом ждём хвост disconnect.
+        ioScope.cancel()
         runCatching {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
                 withContext(NonCancellable) { link.disconnect() }
@@ -389,9 +408,11 @@ class NavigatorService : Service() {
         link.connect(identity, provider, "BLE $address")
     }
 
-    /** Сканировать BLE [timeoutMs] и вернуть только реально вещающие станции. */
+    /** Сканировать BLE [timeoutMs] и вернуть только реально вещающие станции.
+     * P0-fix: BleScanner (до 10 с в looper'е) уведён на ioScope — на nav-engine
+     * больше не вытесняет сенсорные колбэки компаса при reconnect-сканах. */
     fun scanBle(timeoutMs: Long = 10000) {
-        scope.launch {
+        ioScope.launch {
             val list = mutableListOf<BleCandidate>()
             val seen = mutableSetOf<String>()
             val scanDeadline = System.currentTimeMillis() + timeoutMs
@@ -521,13 +542,19 @@ class NavigatorService : Service() {
      */
     fun onRotationMatrix(matrix: FloatArray, absR8: Float, declination: Double, nowMs: Long) {
         // Разрыв потока > RESET_GAP_MS: AxisHold сбрасывает EMA внутри
-        // smoothAzimuth, но выбор оси должен начать заново с дефолта.
+        // smoothAzimuth, но выбор оси должен начаться ЗАНОВО.
         // gripOverride (B2) при разрыве НЕ сбрасываем — это решение
         // пользователя, а не состояние потока.
+        /* P0-fix: после reset НЕ дефолтный flatAxis=true, а ось по ТЕКУЩИМ
+           проекциям кадра (max(projY, projZ)): gap при вертикальном хвате
+           (chest) давал рывок ~90° на первом кадре после разрыва. */
         if (lastRotationFrameElapsedMs != 0L && nowMs - lastRotationFrameElapsedMs > AzimuthEstimator.RESET_GAP_MS) {
             val grip = axisHold.gripOverride
             axisHold.reset()
             axisHold.gripOverride = grip
+            val projY = kotlin.math.hypot(matrix[1].toDouble(), matrix[4].toDouble())
+            val projZ = kotlin.math.hypot(matrix[2].toDouble(), matrix[5].toDouble())
+            axisHold.reseedAxisFromProjections(projY, projZ)
         }
         lastRotationFrameElapsedMs = nowMs
         val deg = AzimuthEstimator.trueAzimuthHeld(matrix, absR8, declination, axisHold, nowMs)
@@ -777,8 +804,13 @@ class NavigatorService : Service() {
 
     // ── Внутреннее ──────────────────────────────────────────────────────────
 
+    /* P0-fix: runIo — ВНЕШНИЙ ввод (connect/disconnect/калибровка) — на ioScope
+       (Dispatchers.IO), объявлен в шапке класса рядом с engineScope.
+       Раньше scope.launch уводил эти команды НА nav-engine — тот же Handler,
+       что несёт сенсорные колбэки компаса (голодание компаса при reconnect). */
+
     private inline fun runIo(crossinline block: suspend () -> Unit) {
-        scope.launch { runCatching { block() }.onFailure { toast("линк: ${it.message}") } }
+        ioScope.launch { runCatching { block() }.onFailure { toast("линк: ${it.message}") } }
     }
 
     // ── T1.6: JSONL-логгер сессии ──────────────────────────────────────────
@@ -871,29 +903,29 @@ class NavigatorService : Service() {
     private var lastSamplePushMs = 0L
 
     private fun wireFlows() {
-        scope.launch {
-            link.samples.collect { sample ->
-                engine.onSample(sample)
-                // T1.6: JSONL — только пакеты выбранного маяка; сырые поля
-                // пакета + снимок контекста движка. Пишется и при выключенном
-                // экране (FGS живёт — запись внутри launch(IO)).
-                if (sample.nodeNum.toLong() == engine.selectedNode) logPacket(sample)
-                /* A7: коалесцирование pushUiState. В сети ~60 узлов — пакеты
-                   идут пачками; полный onState с JSON узлов на КАЖДЫЙ пакет —
-                   лишняя нагрузка и на main, и на JS (каждый onState — это
-                   evaluateJavascript с полным деревом). Пушим значимое:
-                   пакет выбранного маяка СРАЗУ (его уровень нужен на ходу),
-                   остальное — не чаще раза в 500 мс. Свежесть списков узлов
-                   обеспечивают onlineNodes/allNodes-коллекторы ниже. */
-                val nowMs = System.currentTimeMillis()
-                if (sample.nodeNum.toLong() == engine.selectedNode ||
-                    nowMs - lastSamplePushMs >= UI_PUSH_MIN_INTERVAL_MS
-                ) {
-                    lastSamplePushMs = nowMs
-                    pushUiState()
-                }
+        /* P0-fix: готовый sample приходит из LinkManager (IO-поток) коротким
+           постом НА nav-engine — движок мутит только со своего потока
+           (инвариант «одного писателя» сохранён). Раньше samples-collect
+           крутился на движковом scope и competed с сенсорными кадрами. */
+        link.setSampleSink { sample ->
+            engine.onSample(sample)
+            // T1.6: JSONL — только пакеты выбранного маяка; запись внутри launch(IO).
+            if (sample.nodeNum.toLong() == engine.selectedNode) logPacket(sample)
+            /* A7: коалесцирование pushUiState — как было: пакет выбранного
+               маяка СРАЗУ, остальное не чаще 500 мс. */
+            val nowMs = System.currentTimeMillis()
+            if (sample.nodeNum.toLong() == engine.selectedNode ||
+                nowMs - lastSamplePushMs >= UI_PUSH_MIN_INTERVAL_MS
+            ) {
+                lastSamplePushMs = nowMs
+                pushUiState()
             }
         }
+        /* P0-fix (троттлинг): flood node-db при reconnect пересобирает
+           onlineNodes пачками. StateFlow сам коалесцирует быстрые значения,
+           а тикер 1 Гц и так пушит полный UI — отдельный «пачковый» троттлер
+           здесь не нужен; критичное — что rebuildOnline/MeshConvert живут
+           на IO (LinkManager), а не на nav-engine. */
         scope.launch {
             link.onlineNodes.collect { nodes ->
                 pushUiState(nodes = nodes)

@@ -212,6 +212,39 @@ class NavigatorEngine {
     private var smoothedRssi: Double? = null
 
     /**
+     * A: момент приёма последнего ПРЯМОГО пакета маяка (hops=0, с rx_rssi), мс;
+     * 0 — ни одного прямого пакета за сеанс. Watchdog тишины
+     * ([updateLinkWatchdog]) считает от него: warn после [LINK_WARN_MS],
+     * lost после [LINK_LOST_MS].
+     */
+    private var lastDirectPacketMs = 0L
+
+    /**
+     * A: маяк молчит дольше [LINK_WARN_MS] — сигнал устаревает; шкала ещё жива.
+     * UI: жёлтый бейдж «МАЯК МОЛЧИТ N с». Сбрасывается первым свежим пакетом.
+     */
+    var linkWarn: Boolean = false
+        private set
+
+    /**
+     * A: маяк молчит дольше [LINK_LOST_MS] — связь потеряна.
+     * При входе в lost RF-тракт очищается (smoothedRssi, медианное окно,
+     * тренд, lastSnr); live-RF источники стрелки (градиент/скан/blind)
+     * запрещены; advice — «НЕТ СВЯЗИ … ВЕРНИТЕСЬ ПО ТРЕКУ».
+     * FOUND не сбрасывается; координатные оценки (GPS маяка, RayFix,
+     * SpatialLocator) продолжают питать стрелку.
+     */
+    var linkLost: Boolean = false
+        private set
+
+    /**
+     * A: вход в lost поднят на этом вызове state() — по этому фронту сервис
+     * играет однократный двойной гудок + вибро (NavigatorService.updateSonifier).
+     */
+    var linkLostJustRaised: Boolean = false
+        private set
+
+    /**
      * Момент приёма позиции маяка (принятой beacon.accept), мс; 0 — не принималась.
      * G0/G7: watchdog опроса позиции в сервисе.
      */
@@ -734,6 +767,13 @@ class NavigatorEngine {
         rawWindow.clear()
         lastRawS = null
         lastSnr = null
+        // A: другой маяк — другой сеанс связи: watchdog тишины стартует заново.
+        lastDirectPacketMs = 0L
+        linkWarn = false
+        linkLost = false
+        linkLostJustRaised = false
+        rawS = null
+        rawSAtMs = 0L
         mode = NavMode.COLD
         bearing = null
         deltaDb = null
@@ -841,6 +881,15 @@ class NavigatorEngine {
             return
         }
 
+        /* A: watchdog тишины — ПРЯМОЙ пакет маяка (hops=0) обновляет момент
+           последнего контакта ([lastDirectPacketMs]). Переход warn/lost и
+           очистку RF-тракта делает ЕДИНСТВЕННЫЙ писатель —
+           [updateLinkWatchdog] (tick 1 Гц): здесь только метка времени. */
+        if (s.hops == 0) {
+            if (linkLost) Log.w(TAG, "link: прямой пакет маяка принят — потеря связи снята")
+            lastDirectPacketMs = nowMs
+        }
+
         /* G1: координаты НЕ зависят от числа хопов и наличия rx_rssi. Позиция,
            пришедшая через ретранслятор (обычное дело на дистанции), валидна:
            раньше ранние return по hops/rssiDb обрывали весь пакет и фикс
@@ -893,6 +942,13 @@ class NavigatorEngine {
            используются» упирается именно сюда: сглаженное живёт минуты. */
         rawS = sTrue
         rawSAtMs = nowMs
+        lastSampleMs = nowMs
+
+        /* A: watchdog тишины — прямой пакет с rx_rssi обновляет момент
+           последнего ПРЯМОГО контакта; warn/lost гасит updateLinkWatchdog
+           (tick 1 Гц): сброс здесь был бы частичным — RF-тракт чистится
+           только при переходе в lost, а не при первом пакете. */
+        lastDirectPacketMs = nowMs
 
         /* T3.3.4: watchdog крепления — на КАЖДОМ прямом пакете (hops=0):
            ретрансляция проходит по другому пути, и «скачок» там — смена
@@ -1237,9 +1293,62 @@ class NavigatorEngine {
         if (scan.cfg.sigmaR != calibration.sigmaR) {
             scan.cfg = scan.cfg.copy(sigmaR = calibration.sigmaR)
         }
+        // A: watchdog тишины — ДО recompute: warn/lost обязаны менять
+        // advise/шкалу в том же тике, когда порог тишины пройден.
+        updateLinkWatchdog(nowMs)
         tickScan(nowMs)
         recomputeSpatial(nowMs)
         recompute(nowMs)
+    }
+
+    /**
+     * A: watchdog тишины маяка. Считает от последнего ПРЯМОГО пакета
+     * ([lastDirectPacketMs], обновляется в onSample при hops=0 с rx_rssi).
+     *
+     *  - молчание ≥ [LINK_WARN_MS] → [linkWarn] (шкала ещё жива);
+     *  - молчание ≥ [LINK_LOST_MS] → [linkLost]: RF-тракт очищается
+     *    (smoothedRssi, smoother, rawWindow/тренд, lastSnr, rawS);
+     *    координатные оценки (GPS маяка, RayFix, SpatialLocator) НЕ трогаются —
+     *    стрелка обязана оставаться на маяке («вернитесь по треку»).
+     *
+     * Вызывается из [tick] 1 Гц — ЕДИНСТВЕННЫЙ писатель warn/lost; onSample
+     * только обновляет [lastDirectPacketMs], первый свежий пакет гасит оба
+     * флага здесь же (по свежей метке).
+     */
+    private fun updateLinkWatchdog(nowMs: Long) {
+        // До первого пакета маяка молчание не считаем: warn/lost — про
+        // ВЫБРАННЫЙ маяк, который когда-то отвечал.
+        if (lastDirectPacketMs == 0L) return
+        val ageMs = nowMs - lastDirectPacketMs
+        if (ageMs >= LINK_LOST_MS) {
+            if (!linkLost) {
+                linkLost = true
+                linkLostJustRaised = true
+                // Очистка RF-тракта: сглаженное/окна/тренд больше не связаны
+                // с текущей картиной сигнала — UI обязан показать «—».
+                smoothedRssi = null
+                smoother.reset()
+                rawWindow.clear()
+                rssiHistory.clear()
+                lastSnr = null
+                rawS = null
+                rawSAtMs = 0L
+                Log.w(TAG, "link: ПОТЕРЯ СВЯЗИ — маяк молчит ${ageMs / 1000} с; RF-тракт очищен, стрелку ведут координатные оценки")
+            }
+            linkWarn = true
+            return
+        }
+        if (ageMs >= LINK_WARN_MS) {
+            if (!linkWarn) Log.w(TAG, "link: маяк молчит ${ageMs / 1000} с (warn > ${LINK_WARN_MS / 1000} с)")
+            linkWarn = true
+            return
+        }
+        // Пакеты снова идут — сброс по свежей метке (восстановление связи).
+        if (linkWarn || linkLost) {
+            Log.w(TAG, "link: связь восстановлена после ${ageMs / 1000} с — warn/lost сброшены")
+        }
+        linkWarn = false
+        linkLost = false
     }
 
     /** Момент последнего пересчёта пространственной оценки, мс (рейт-лимит). */
@@ -1600,11 +1709,16 @@ class NavigatorEngine {
         }
 
         val scanR = scan.result
+        /* A: при потере связи blindLocator.recommend НЕ зовём с live-RF входами
+           (scan φ, градиент, smoothedRssi) — их сэмплы устарели вместе с
+           последним пакетом. recommend(null…) вернёт фазу «направления нет»
+           без方向的 выбора; координатные кандидаты (лучи/пространственная
+           оценка) ниже по-прежнему разрешены. */
         val rec = blindLocator.recommend(
-            scanBearing = scanR?.bearingDeg,
-            scanConfidence = scanR?.confidence ?: 0.0,
-            gradientBearing = grad?.bearingDeg,
-            gradientReliable = grad?.reliable == true && !compassUntrusted,
+            scanBearing = if (linkLost) null else scanR?.bearingDeg,
+            scanConfidence = if (linkLost) 0.0 else scanR?.confidence ?: 0.0,
+            gradientBearing = if (linkLost) null else grad?.bearingDeg,
+            gradientReliable = !linkLost && grad?.reliable == true && !compassUntrusted,
             smoothedRssi = smoothedRssi,
             rssiEstM = estM,
             headingDeg = headingDeg,
@@ -1636,11 +1750,13 @@ class NavigatorEngine {
             val fixBrg = if (raysOk) {
                 o?.let { blindLocator.bearingToFix(it.lat, it.lon, raySolution, true) }
             } else null
-            val scanBrg = scanR?.takeIf {
+            /* A: при linkLost скан/градиент запрещены (live-RF), разрешены
+               ТОЛЬКО координатные оценки: лучи (RayFix) и SpatialLocator. */
+            val scanBrg = if (linkLost) null else scanR?.takeIf {
                 it.confidence > 0.3 &&
                     !(it.passive && o != null && scan.windowStale(o.lat, o.lon))
             }?.bearingDeg
-            val gradOk = grad != null && grad.reliable && !headingFusionUnreliable && !compassUntrusted &&
+            val gradOk = !linkLost && grad != null && grad.reliable && !headingFusionUnreliable && !compassUntrusted &&
                 (estM ?: Double.MAX_VALUE) <= GRADIENT_CONE_M &&
                 !(wedgeBearing != null && Geo.angularDistance(grad.bearingDeg, wedgeBearing!!) < 90.0)
             val gradBrg = if (gradOk) grad.bearingDeg else null
@@ -1653,7 +1769,10 @@ class NavigatorEngine {
             val spatialBrg = if (spatialOk && o != null) {
                 Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
             } else null
-            val chosen = fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: rec.bearingDeg
+            /* A: при linkLost rec.bearingDeg (blind-подсказка по сигналу)
+               ЗАПРЕЩЁН — без координатной оценки стрелки нет вовсе:
+               стрелка ВСЕГДА только на маяк, не на трек. */
+            val chosen = fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: if (linkLost) null else rec.bearingDeg
             blindArrowActive = chosen != null
             return chosen
         }
@@ -1671,8 +1790,11 @@ class NavigatorEngine {
         /* «Стоп-и-смотри» Скан-360°: пока скан идёт, стрелка ведёт НЕ на маяк,
            а на центр ближайшего незаполненного бина — пользователь поворачивается
            вместе с телефоном/пеленгатором и замирает, когда стрелка встанет.
-           Авто-отключение режима — при полном покрытии (Scan360.finish). */
-        if (scan.phase == Scan360.Phase.RUNNING) {
+           Авто-отключение режима — при полном покрытии (Scan360.finish).
+           A: при потере связи скан НЕ запущен (пакетов нет — бин не копится),
+           но целевой бин отработанного скана был бы live-RF подсказкой по
+          signalу, которого больше нет: при linkLost запрещаем. */
+        if (scan.phase == Scan360.Phase.RUNNING && !linkLost) {
             return scanPrompt?.targetDeg
         }
         /* G0: ownCoarseUsed — стрелка идёт от грубого own или от хорошего own.
@@ -1695,7 +1817,9 @@ class NavigatorEngine {
             // 3. Градиент — основной пеленг при движении: стрелка РЕАГИРУЕТ
             //    на ходьбу (полевой провал: застывший scan.result перекрывал
             //    живой градиент). Теневой клин по-прежнему вето.
-            grad != null && grad.reliable -> {
+            //    A: при linkLost градиент ЗАПРЕЩЁН — live-RF источник: его
+            //    сэмплы устарели вместе с последним пакетом маяка.
+            !linkLost && grad != null && grad.reliable -> {
                 val range = estM ?: dist ?: Double.MAX_VALUE
                 if (range <= GRADIENT_CONE_M) {
                     val w = wedgeBearing
@@ -1709,7 +1833,8 @@ class NavigatorEngine {
             //    (gate ≥ MEDIUM, компас достоверен). Пассивный результат
             //    устаревает: ушли от точки привязки окна на > 20 м — φ
             //    больше не отражает текущую позицию, не ведём стрелку.
-            scan.result != null &&
+            //    A: при linkLost scan.result ЗАПРЕЩЁН — live-RF источник.
+            !linkLost && scan.result != null &&
                 scan.result!!.gate != Scan360.Gate.LOW && !compassUntrusted &&
                 !(scan.result!!.passive && own != null && scan.windowStale(own!!.lat, own!!.lon)) ->
                 return scan.result!!.bearingDeg
@@ -1727,6 +1852,17 @@ class NavigatorEngine {
         grad: GradientTracker.Gradient?,
     ): String {
         if (selectedNode == null) return "Выберите узел-маяк (панель 02)"
+        /* A: потеря связи — ВСЕГДА первый приоритет advice (выше FOUND не
+           ставим: FOUND не сбрасываем, но при потере связи пользователь
+           должен знать первым делом). Стрелка при этом всё равно может
+           вести на маяк по координатным оценкам — но advising «вернитесь
+           по треку» честнее: живых RF-подсказок больше нет. */
+        if (linkLost) {
+            val lostS = if (lastDirectPacketMs > 0) {
+                (System.currentTimeMillis() - lastDirectPacketMs) / 1000
+            } else 0L
+            return "НЕТ СВЯЗИ С МАЯКОМ $lostS с — ВЕРНИТЕСЬ ПО ТРЕКУ на карте"
+        }
         /* G2: проверку sm == null ПЕРЕНЕСЛИ ниже GO_TO — «ОЖИДАНИЕ ПАКЕТОВ…»
            больше не гасит advice режима GO_TO (валидный фикс + пакет без
            rx_rssi через ретранслятор — штатный сценарий на дистанции). */
@@ -1923,6 +2059,9 @@ class NavigatorEngine {
         val fix = beacon.currentFix()
         /* G6: distanceM для GO_TO — от ownDisplay (включая грубый own). */
         val o = if (mode == NavMode.GO_TO) ownDisplay else own
+        /* A: при linkLost RF-тракт уже очищен в updateLinkWatchdog (smoothedRssi=
+           null, rssiHistory очищено), но defensively гасим и здесь: rssiDb=null,
+           quality=0.0, trend=STEADY — шкала и «—» в UI. */
         val sm = smoothedRssi
         val dist = if (fix != null && o != null) Geo.distance(o.lat, o.lon, fix.lat, fix.lon) else null
         val estM = sm?.let { if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it) }
@@ -1945,18 +2084,28 @@ class NavigatorEngine {
         val quality = if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0 * divergencePenalty
         // Тренд: если градиента нет, но есть хотя бы два замера — сравниваем их между собой
         val trend2 = if (grad == null || grad.baseM < 10.0) rssiTrend() else trend
+        /* A: при потере связи шкала качества ОБЯЗАНА быть нулевой — живого
+           сигнала нет, любая полоска была бы правдой. FOUND не сбрасываем
+           (цель могла быть обнаружена прямо перед потерей пакетов), но
+           quality=0 важнее: пользователь уходит по треку. */
+        val finalQuality = if (linkLost) 0.0 else quality
+        val finalTrend = if (linkLost) "STEADY" else trend2
+        val rssiAgeMs = lastDirectPacketMs.takeIf { it > 0 }
+            ?.let { System.currentTimeMillis() - it }
 
         return NavState(
             mode = mode,
             targetLat = fix?.lat,
             targetLon = fix?.lon,
             distanceM = dist,
-            rssiEstM = estM,
+            /* A: при linkLost rssiEstM=null — оценки по сигналу нет. */
+            rssiEstM = if (linkLost) null else estM,
             bearingDeg = bearing,
-            rssiDb = sm,
+            /* A: при linkLost rssiDb=null — шкала и «—» в UI. */
+            rssiDb = if (linkLost) null else sm,
             snr = lastSnr,
-            quality = quality,
-            trend = trend2,
+            quality = finalQuality,
+            trend = finalTrend,
             deltaDb = deltaDb,
             gradientReliable = grad?.reliable == true,
             beaconSigmaM = fix?.sigmaM,
@@ -2037,7 +2186,102 @@ class NavigatorEngine {
             // ── T3.3.4: watchdog крепления ──
             mountSuspect = mountSuspect,
             mountNote = mountNote,
+            // ── A: потеря связи ──
+            rssiAgeMs = rssiAgeMs,
+            linkWarn = linkWarn,
+            linkLost = linkLost,
+            // ── B: область вероятности + линия «куда идти» ──
+            region = buildRegion(fix),
+            walkBearingDeg = bearing,
+            walkDistM = walkDist(fix, dist),
         )
+    }
+
+    /**
+     * B: область вероятности координат маяка — ОДИН источник за раз.
+     *
+     * Приоритет:
+     *  1. `gps` — свежий GPS маяка (σ ≤ [GO_TO_SIGMA_M]): круг (полуоси = σ).
+     *  2. `ray` — RayFix: σ ≤ 150 м и разнос базы ≥ 30° (как raysOk в
+     *     слепом арбитраже: вырожденное пересечение на карте врёт).
+     *  3. `spatial` — SpatialLocator: informative и σ ≤ 300 м
+     *     ([SpatialLocator.UNINFORMATIVE_SIGMA_M] — гейт «оценке можно верить»).
+     *
+     * При linkLost источник НЕ меняется (оценка живёт дальше — это координатная
+     * память сеанса, а не live-RF), но ageS честно показывает давность.
+     */
+    private fun buildRegion(fix: BeaconTracker.BeaconFix?): Region? {
+        // 1. Свежий GPS маяка — самый точный источник.
+        if (fix != null && fix.sigmaM <= GO_TO_SIGMA_M) {
+            return Region(
+                source = "gps",
+                lat = fix.lat,
+                lon = fix.lon,
+                semiMajorM = fix.sigmaM,
+                semiMinorM = fix.sigmaM,
+                azimuthDeg = Double.NaN,
+                sigmaM = fix.sigmaM,
+                usedPoints = fix.sats,
+                ageS = fix.ageS,
+            )
+        }
+        // 2. RayFix: σ-эллипс пересечения лучей.
+        val ray = raySolution
+        if (ray != null && ray.sigmaMajorM <= 150.0 && ray.baseSpreadDeg >= 30.0) {
+            return Region(
+                source = "ray",
+                lat = ray.lat,
+                lon = ray.lon,
+                semiMajorM = ray.sigmaMajorM,
+                semiMinorM = ray.sigmaMinorM,
+                azimuthDeg = Double.NaN,
+                sigmaM = ray.sigmaMajorM,
+                usedPoints = rayFix.size(),
+                ageS = 0.0,
+            )
+        }
+        // 3. SpatialLocator: эллипс облака гипотез (гейт informative).
+        val sp = spatialFix
+        if (sp != null && sp.informative && sp.sigmaM <= 300.0) {
+            return Region(
+                source = "spatial",
+                lat = sp.lat,
+                lon = sp.lon,
+                semiMajorM = sp.majorAxisM,
+                semiMinorM = sp.minorAxisM,
+                azimuthDeg = sp.majorAxisBearingDeg,
+                sigmaM = sp.sigmaM,
+                mirror = sp.bimodal,
+                usedPoints = sp.usedPoints,
+                ageS = if (lastSpatialFixMs > 0) {
+                    (System.currentTimeMillis() - lastSpatialFixMs) / 1000.0
+                } else 0.0,
+            )
+        }
+        return null
+    }
+
+    /**
+     * B: длина шага линии «куда идти», м.
+     *
+     *  - GO_TO → дистанция до GPS-точки маяка (idти прямо к ней);
+     *  - spatial → совет вдоль большой оси ([SpatialLocator.Fix.adviceM]);
+     *  - ray → дистанция до точки пересечения лучей;
+     *  - иначе → clamp(50..100 м): «шаг проверки» при отсутствии оценок.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun walkDist(fix: BeaconTracker.BeaconFix?, dist: Double?): Double? {
+        val o = ownDisplay ?: return null
+        if (mode == NavMode.GO_TO && dist != null) return dist
+        val sp = spatialFix
+        if (sp != null && sp.informative && sp.sigmaM <= 300.0 && sp.adviceM > 0.0) {
+            return sp.adviceM
+        }
+        val ray = raySolution
+        if (ray != null && ray.sigmaMajorM <= 150.0 && ray.baseSpreadDeg >= 30.0) {
+            return Geo.distance(o.lat, o.lon, ray.lat, ray.lon)
+        }
+        return 75.0 // clamp(50..100): середина — «шаг проверки» без оценок
     }
 
     companion object {
@@ -2046,6 +2290,21 @@ class NavigatorEngine {
         /** T2.1: периоды пинга (мс): 8 с ускоренный (во время скана), 12 с базовый. */
         const val SCAN_FAST_PING_PERIOD_MS = 8_000L
         const val SCAN_SLOW_PING_PERIOD_MS = 12_000L
+
+        /**
+         * A: маяк молчит дольше этого — предупреждение «МАЯК МОЛЧИТ N с».
+         * 18 с ≈ 1.5 периода пинга (12 с): один потерянный пакет — ещё не
+         * потеря связи, два подряд — сигнал уже устаревает.
+         */
+        const val LINK_WARN_MS = 18_000L
+
+        /**
+         * A: маяк молчит дольше этого — связь потеряна: RF-тракт очищается,
+         * live-RF источники стрелки запрещены, advice «вернитесь по треку».
+         * 36 с = ровно 2×[LINK_WARN_MS] и 3 периода пинга — потеря
+         * подтверждена, случайным пропаданиям пакетов не реагируем.
+         */
+        const val LINK_LOST_MS = 36_000L
 
         /** Пакеты не выбранного узла — для редкой диагностики. */
         /** Радиус, внутри которого градиент на всенаправленных ещё что-то знает. */

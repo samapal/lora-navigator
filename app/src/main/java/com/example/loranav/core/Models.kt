@@ -42,8 +42,7 @@ data class MeshSample(
  * @property lastHeardSec last_heard из node-db — epoch-секунды, когда узел был услышан
  *   ЛЮБОЙ станцией сети (не обязательно нашим радио). Именно по нему приложение
  *   Meshtastic рисует «online» и поэтому не нужно ничего ждать после подключения.
- * @property hopsAway hops_away из node-db — ретрансляции до узла (0 = прямой сосед);
- *   null — неизвестно.
+ * @property hopsAway hops_away из node-db (0 = прямой сосед); null — неизвестно.
  * @property liveRssiDb rx_rssi последнего пакета, принятого НАШИМ приёмником в этой сессии;
  *   null — в этой сессии его не слышали (узел известен только из node-db).
  * @property live true — пакет узла принят нашим радио в этой сессии (годен для пеленга).
@@ -263,4 +262,66 @@ data class NavState(
     val mountSuspect: Boolean = false,
     /** Подсказка «проверьте крепление пеленгатора»; null — подозрений нет. */
     val mountNote: String? = null,
+
+    // ── A: потеря связи с маяком (watchdog тишины по прямым пакетам) ─────────
+    /** Давность последнего ПРЯМОГО пакета маяка, мс (null — ни одного за сеанс). */
+    val rssiAgeMs: Long? = null,
+    /**
+     * Маяк молчит дольше [NavigatorEngine.LINK_WARN_MS]: сигнал устаревает,
+     * шкала ещё жива. UI показывает жёлтый бейдж «МАЯК МОЛЧИТ N с».
+     */
+    val linkWarn: Boolean = false,
+    /**
+     * Маяк молчит дольше [NavigatorEngine.LINK_LOST_MS]: связь потеряна.
+     * rssiDb/rssiEstM = null, quality = 0, trend = STEADY; живые RF-источники
+     * стрелки (градиент/скан/blind) ЗАПРЕЩЕНЫ, координатные оценки (GPS маяка,
+     * RayFix, SpatialLocator) — разрешены. advice: «вернитесь по треку».
+     */
+    val linkLost: Boolean = false,
+
+    // ── B: область вероятности цели для карты ────────────────────────────────
+    /**
+     * Эллипс области, где находится маяк (один за раз, с подписью источника).
+     * null — ни один источник не прошёл свой гейт.
+     */
+    val region: Region? = null,
+    /**
+     * Азимут линии «куда идти» от своей позиции, градусы (0 = север).
+     * Единый писатель — текущий bearing стрелки; null — стрелки нет.
+     */
+    val walkBearingDeg: Double? = null,
+    /** Длина шага «куда идти», м (null — шага нет). */
+    val walkDistM: Double? = null,
+)
+
+/**
+ * Область вероятности координат маяка (задача B).
+ *
+ * Источники и гейты ([NavigatorEngine]):
+ *  - `gps` — свежий GPS маяка (σ ≤ GO_TO_SIGMA_M): круг, полуоси равны sigmaM;
+ *  - `ray` — RayFix (σ ≤ 150 м, разнос ≥ 30°): σ-эллипс пересечения лучей;
+ *  - `spatial` — SpatialLocator (informative, σ ≤ 300 м): эллипс облака.
+ *
+ * @property mirror Zеркальная неоднозначность (2 гипотезы) — UI подписывает.
+ * @property ageS Давность оценки, с (при linkLost — «по старым замерам»).
+ */
+data class Region(
+    /** Источник оценки: "gps" / "ray" / "spatial". */
+    val source: String,
+    val lat: Double,
+    val lon: Double,
+    /** Большая полуось эллипса, м. */
+    val semiMajorM: Double,
+    /** Малая полуось эллипса, м. */
+    val semiMinorM: Double,
+    /** Азимут большой оси, градусы (0 = север); NaN — ось не определена. */
+    val azimuthDeg: Double,
+    /** Сигма оценки, м (гейт качества источника). */
+    val sigmaM: Double,
+    /** Зеркальная неоднозначность (flag «ЗЕРКАЛО: 2 гипотезы»). */
+    val mirror: Boolean = false,
+    /** Число точек/лучей, вошедших в оценку. */
+    val usedPoints: Int = 0,
+    /** Давность оценки, с. */
+    val ageS: Double = 0.0,
 )

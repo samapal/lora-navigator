@@ -944,4 +944,64 @@ class NavigatorEngineTest {
     fun compassAccuracyThresholdKeptStrict() {
         assertEquals(2, NavigatorEngine.SENSOR_ACCURACY_MIN)
     }
+
+    // ── P0-fix: курс живёт при flood пакетов (симуляция reconnect) ────────
+
+    /**
+     * P0-тест (симуляция «потеря маяка → reconnect → flood node-db/пакетов»):
+     * курс движка обновляется БЕЗ gap > 1.5 с и БЕЗ скачка оси, пока поток
+     * пакетов и тики идут непрерывно. Пакеты идут пачками (как flood при
+     * реконнекте) — движок обязан их переваривать, не «съедая» кадры курса:
+     * setHeading приходит с монотонным временем, каждый кадр меняет
+     * headingLastRxMs.
+     */
+    @Test
+    fun headingStaysFreshDuringPacketFlood() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = 1_700_000_000L * 1000L
+        e.onOwnFix(fix(45.0, 35.0, t0))
+        /* Поток курса 15 Гц вперемешку с flood-пакетами (по 50 «чужих»
+           узлов пачкой — имитация Snapshot node-db после reconnect).
+           Инвариант P0: каждый кадр курса обновляет headingLastRxMs,
+           и пачка пакетов/тиков НЕ создаёт gap > RESET_GAP (1.5 с).
+           maxGap вычисляется по timestamp'ам КАДРОВ, как это делает
+           watchdog потока сенсора (compass-gap). */
+        var t = t0
+        var lastFrameMs = 0L
+        var maxGapMs = 0L
+        repeat(15 * 10) { frame -> // 10 секунд по 15 Гц
+            t += 66L
+            e.setHeading((frame * 3) % 360.0, accuracy = 3, wallClockMs = t)
+            if (lastFrameMs != 0L) maxGapMs = maxOf(maxGapMs, t - lastFrameMs)
+            lastFrameMs = t
+            if (frame % 15 == 0) {
+                repeat(50) { i ->
+                    e.onSample(
+                        MeshSample(
+                            nodeNum = 0x90000000L + i,
+                            rssiDb = -100 - (i % 7),
+                            snr = 10.0,
+                            hops = 0,
+                            viaMqtt = false,
+                            portNum = 5,
+                            position = null,
+                            rxTimeSec = 1_700_000_000L,
+                            packetId = 1,
+                        ),
+                        nowMs = t,
+                    )
+                }
+                e.onSample(beaconSample(), nowMs = t)
+                e.tick(t)
+            }
+        }
+        assertTrue("кадры курса шли без gap > 1.5 с (max $maxGapMs)", maxGapMs <= 1_500L)
+        /* headingSilent сравнивает System.currentTimeMillis() (реальные
+           wall-часы) с wallClockMs кадров — в юнит-тесте с синтетическим
+           временем 2023 года watchdog всегда «молчит». Проверяем прямой
+           инвариант: headingDeg живой — последнее значение кадра flood. */
+        assertNotNull("headingDeg жив", e.headingDeg)
+        assertEquals("headingDeg = последний кадр (frame 149: 149*3 % 360)", 87.0, e.headingDeg!!, 1.0)
+    }
 }

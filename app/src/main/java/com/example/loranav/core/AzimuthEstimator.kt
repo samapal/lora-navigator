@@ -298,5 +298,19 @@ object AzimuthEstimator {
             lastMs = 0L
             rawBuffer.clear()
         }
+
+        /**
+         * P0-fix: переустановка оси по ТЕКУЩИМ проекциям после gap (голодание
+         * потока / настоящий разрыв сенсора). Дефолтный flatAxis=true после
+         * reset() давал рывок ~90°, если телефон реально держали вертикально
+         * (хват у груди): первое кадра «смотрело» ось +Y, хотя проекция −Z
+         * больше. Вызывается ПЕРЕД trueAzimuthHeld с проекциями текущего
+         * кадра — выбор оси начинается с фактически доминирующей, а не с
+         * догадки.
+         */
+        fun reseedAxisFromProjections(projY: Double, projZ: Double) {
+            if (projY == 0.0 && projZ == 0.0) return
+            flatAxis = projY >= projZ
+        }
     }
 }

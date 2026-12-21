@@ -48,7 +48,35 @@ private const val TAG = "LinkManager"
  * Транспорт передаётся как [TransportIdentity] + [RadioTransportProvider] (фабрика):
  * SDK открывает свежий транспорт на каждую авто-реконнекцию.
  */
-class LinkManager(private val scope: CoroutineScope) {
+class LinkManager(
+    /** Контекст радио-I/O (Dispatchers.IO сервиса): транспорт, scan, ping,
+     * flood node-db, MeshConvert, колбэки SDK. */
+    private val ioScope: CoroutineScope,
+    /** Handler nav-engine: СЮДА постятся только короткие результаты для
+     * движка (engine.onSample) — никогда блокирующая I/O-работа. */
+    private val engineHandler: android.os.Handler,
+) {
+
+    /* P0-fix (голодание компаса после потери маяка): колбэки SDK
+       (connection/packets/nodes/ownNode) и все циклы (connect, ping, janitor,
+       pingAllNodes) живут НА IO. В nav-engine (тот же Handler, что несёт
+       сенсорные кадры COMPASS) отдаётся только engine.onSample — короткие
+       посты engineHandler.post из onPacket. Раньше reconnect-скан (BleScanner
+       до 12 с) + flood node-db (~200 узлов: MeshConvert + rebuildOnline) +
+       ping-петля крутились на ОДНОМ Handler'е с компасом: кадры COMPASS
+       голодали → gap > RESET_GAP_MS → axisHold.reset() + EMA reset →
+       рывок/залипание оси «после переподключения». */
+
+    /** Куда постить готовые MeshSample на nav-engine (engine.onSample).
+     * Регистрируется сервисом в onCreate ДО любого connect. */
+    @Volatile
+    private var onSampleToEngine: ((MeshSample) -> Unit)? = null
+
+    /** Регистрация коллбэка «готовый sample → движок» (сервис: engine.onSample
+     * на nav-engine). */
+    fun setSampleSink(sink: (MeshSample) -> Unit) {
+        onSampleToEngine = sink
+    }
 
     sealed interface Status {
         data object Disconnected : Status
@@ -129,14 +157,16 @@ class LinkManager(private val scope: CoroutineScope) {
         client = c
         _status.value = Status.Connecting(label)
 
-        jobs += scope.launch { c.connection.collect { onConnectionState(it, label) } }
-        jobs += scope.launch {
+        jobs += ioScope.launch { c.connection.collect { onConnectionState(it, label) } }
+        jobs += ioScope.launch {
             c.packets.collect { p ->
+                // MeshConvert — CPU-работа, остаётся НА IO; в движок уходит
+                // готовый MeshSample коротким постом (engineHandler.post).
                 runCatching { MeshConvert.toSample(p) }.getOrNull()?.let { s -> onPacket(s) }
             }
         }
-        jobs += scope.launch { c.nodes.collect { onNodeChange(it) } }
-        jobs += scope.launch {
+        jobs += ioScope.launch { c.nodes.collect { onNodeChange(it) } }
+        jobs += ioScope.launch {
             c.ownNode.collect { ni ->
                 ownNodeNum = ni?.num?.toUInt()?.toLong()
                 _ownNode.value = ownNodeNum?.let { _allNodes.value[it] }
@@ -201,6 +231,9 @@ class LinkManager(private val scope: CoroutineScope) {
         if (s.nodeNum != ownNodeNum && s.nodeNum !in _allNodes.value) upsertFromSample(s)
         rebuildOnline()
         _samples.tryEmit(s)
+        /* P0-fix: готовый sample — в движок КОРОТКИМ ПОСТОМ на nav-engine.
+           Вся работа выше (MeshConvert, rebuildOnline) осталась на IO. */
+        engineHandler.post { onSampleToEngine?.invoke(s) }
     }
 
     /** Узел впервые встречен: заводим запись (имя подтянется из NODEINFO позже). */
@@ -231,7 +264,7 @@ class LinkManager(private val scope: CoroutineScope) {
      */
     fun startPingLoop(nodeNum: Long, channelIdx: Int = 0) {
         stopPings()
-        pingJob = scope.launch {
+        pingJob = ioScope.launch {
             while (isActive) {
                 val c = client ?: return@launch
                 /* T2.1: период пересчитывается на КАЖДОЙ итерации — решение
@@ -317,7 +350,7 @@ class LinkManager(private val scope: CoroutineScope) {
         val targets = onlineNodes.value.filter { it.id != ownNodeNum }
         Log.d(TAG, "📡 pingOnline: ${targets.size} online nodes")
         if (targets.isEmpty()) return
-        scope.launch {
+        ioScope.launch {
             targets.forEach { node ->
                 runCatching {
                     c.requestPosition(NodeId(node.id.toUInt().toInt()), ChannelIndex(0))
@@ -332,7 +365,7 @@ class LinkManager(private val scope: CoroutineScope) {
 
     /** Раз в [JANITOR_PERIOD_MS] пересобираем список: записи «протухают» сами. */
     private fun startOnlineJanitor() {
-        jobs += scope.launch {
+        jobs += ioScope.launch {
             while (isActive) {
                 delay(JANITOR_PERIOD_MS)
                 if (isActive) rebuildOnline()
@@ -404,7 +437,7 @@ class LinkManager(private val scope: CoroutineScope) {
                 _status.value = Status.Connected(label, client?.ownNode?.value?.num?.toUInt()?.toLong())
                 /* T2.1: профиль радио читаем на каждом подключении; пинг-петля
                    (если идёт) на следующей итерации подхватит новый период. */
-                scope.launch { refreshRadioProfile() }
+                ioScope.launch { refreshRadioProfile() }
             }
             is ConnectionState.Connecting -> _status.value = Status.Connecting(label)
             is ConnectionState.Configuring -> _status.value = Status.Connecting("$label (handshake)…")
@@ -421,9 +454,18 @@ class LinkManager(private val scope: CoroutineScope) {
     private fun onNodeChange(ch: org.meshtastic.sdk.NodeChange) {
         when (ch) {
             is org.meshtastic.sdk.NodeChange.Snapshot -> {
+                /* P0-fix (flood node-db): конвертация ~200 узлов — CPU-работа
+                   НА IO (этот коллбэк уже io-поток). Замер busy: при flood
+                   видно, сколько мс поток был занят и совпал ли это с
+                   compass-gap в логе компаса. */
+                val t0 = android.os.SystemClock.uptimeMillis()
                 val map = ch.nodes.values.mapNotNull { n ->
                     runCatching { MeshConvert.toNode(n) }.getOrNull()
                 }.associateBy { it.id }
+                val busyMs = android.os.SystemClock.uptimeMillis() - t0
+                if (busyMs > NODE_DB_BUSY_LOG_MS) {
+                    Log.w(TAG, "engine-busy: node-db snapshot ${map.size} узлов = $busyMs мс")
+                }
                 _allNodes.value = map
                 Log.d(TAG, "📋 Snapshot: ${map.size} nodes from device node-db")
                 // ONLINE доступен сразу — ждать радио-пакеты не нужно
@@ -502,5 +544,9 @@ class LinkManager(private val scope: CoroutineScope) {
 
         /** Период пересборки онлайн-списка (окно в 2 часа — чаще не нужно). */
         private const val JANITOR_PERIOD_MS = 60_000L
+
+        /** P0-fix: flood node-db дольше — логируем busy (диагностика голодания
+         * компаса в полевым логе; на nav-engine больше не влияет). */
+        private const val NODE_DB_BUSY_LOG_MS = 100L
     }
 }

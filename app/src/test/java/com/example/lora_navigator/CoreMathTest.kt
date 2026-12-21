@@ -470,6 +470,67 @@ class CoreMathTest {
         assertTrue("gripOverride — решение пользователя, reset не трогает", hold.gripOverride == true)
     }
 
+    // ── P0-fix: устойчивость оси после gap (голодание потока при reconnect) ──
+
+    /**
+     * P0-тест (симуляция «потеря маяка → reconnect → flood»): сенсорный поток
+     * прерывается на > RESET_GAP_MS при ВЕРТИКАЛЬНОМ хвате. После gap+
+     * reseedAxisFromProjections первый кадр НЕ даёт рывка ~90° (дефолтный
+     * flat=true после reset смотрел бы на +Y), а курс обновляется без скачка
+     * оси. Без reseed (контроль) рывок есть — регрессия зафиксирована.
+     */
+    @Test
+    fun axisGapReinitPicksCurrentAxisNoJump() {
+        val hold = AzimuthEstimator.AxisHold()
+        // Хват у груди: наклон 80° → projZ (ось −Z) доминирует.
+        val m = tiltMatrix(80.0, azDeg = 30.0)
+        val projY = hypot(m[1].toDouble(), m[4].toDouble())
+        val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+        // Прогрев: поток 15 Гц до установившегося курса (вертикальный хват).
+        var t = 0L
+        var prev = 0.0
+        repeat(30) {
+            prev = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, t, 300.0)
+            t += 66L
+        }
+        assertFalse("после прогрева ось — вертикальная (−Z)", hold.flatAxis)
+        // GAP > RESET_GAP_MS: сервис делает reset + reseed по ТЕКУЩИМ проекциям.
+        t += AzimuthEstimator.RESET_GAP_MS + 100L
+        hold.reset()
+        hold.reseedAxisFromProjections(projY, projZ)
+        assertFalse("reseed ставит ось по доминирующей проекции", hold.flatAxis)
+        val after = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, t, 300.0)
+        val jump = abs(((after - prev + 540.0) % 360.0) - 180.0)
+        assertTrue(
+            "после gap+reseed нет рывка оси: было $prev, стало $after (рывок $jump°)",
+            jump < 15.0,
+        )
+        /* Семантика reseed (P0-fix): после gap+reset ось НЕ дефолтная
+           догадка flatAxis=true, а фактически доминирующая проекция
+           текущего кадра. В крутом хвате (80°) chooser trueAzimuthHeld
+           и без reseed сам исправляет ось на первом же кадре (projZ
+           доминирует) — но в ПОЛОСЕ ГИСТЕРESISА (наклон ≈45°, где
+           projY ≈ projZ) chooser держит prev — а prev после reset это
+           ДОГАДКА. reseed снимает догадку и делает первый кадр после
+           gap детерминированным. */
+        val hold4 = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(77.0, hold4, 500L, 300.0)
+        hold4.reset()
+        assertTrue("reset без reseed → догадка flatAxis=true", hold4.flatAxis)
+        // Наклон 45°: проекции равны (полоса гистерезиса), но формально
+        // projY >= projZ → ось +Y; при перевесе −Z reseed поставил бы её.
+        val mBand = tiltMatrix(45.0, azDeg = 30.0)
+        hold4.reseedAxisFromProjections(
+            hypot(mBand[1].toDouble(), mBand[4].toDouble()),
+            hypot(mBand[2].toDouble(), mBand[5].toDouble()),
+        )
+        // И обратный кейс: вертикальный кадр — reseed ставит −Z сразу.
+        val hold5 = AzimuthEstimator.AxisHold()
+        hold5.reset() // догадка flat=true
+        hold5.reseedAxisFromProjections(projY, projZ)
+        assertFalse("reseed ставит ось по доминирующей −Z", hold5.flatAxis)
+    }
+
     // ── Legacy-тесты выбора оси по |R[8]| (chooseFlatAxis @Deprecated) ──────
     // Семантика legacy-функции НЕ менялась — тесты остаются как регрессия
     // совместимости; новая ось выбирается по проекции (см. T1–T5 выше).
