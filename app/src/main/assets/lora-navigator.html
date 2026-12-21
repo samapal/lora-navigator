@@ -39,7 +39,9 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <section class="box"><h3>01 · КООРДИНАТЫ ЦЕЛИ</h3><div class="row"><input id="ll" placeholder="45.8326, 6.8652" inputmode="decimal" autocomplete="off"><button id="go">ПОКАЗАТЬ</button></div><p class="hint">вставьте координаты или примите от модуля — участок карты подберётся сам</p></section>
 <section class="box"><h3>02 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
 <section class="box"><h3>03 · СВЯЗЬ И РЕЖИМЫ</h3><div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
-<section class="box"><h3>04 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><canvas id="cv"></canvas>
+<section class="box"><h3>04 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
+<!-- A: потеря связи с маяком — заполняется bridge.js из s.nav.* (красный/жёлтый) -->
+<div id="linkbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><canvas id="cv"></canvas>
 <div class="read"><div><div class="mid" id="hd">000°</div><div class="lab">КУРС</div></div><div><div class="big" id="dist">—</div><div class="lab">ДО ЦЕЛИ, М</div></div><div><div class="mid" id="brg">---</div><div class="lab">ПЕЛЕНГ</div></div></div>
 <div class="read"><div><div class="mid" id="dbm">—</div><div class="lab">СИГНАЛ, дБм</div></div><div><div class="mid" id="est">—</div><div class="lab">ПО СИГНАЛУ, М</div></div></div>
 <div id="sc"><div id="scb"><div id="scd"></div><i id="scm"></i></div><div class="sl"><span>ДАЛЕКО · СЛАБЫЙ</span><span id="sct">—</span><span>БЛИЗКО · СИЛЬНЫЙ</span></div></div>
@@ -367,7 +369,51 @@ function drawMap(){
   Object.keys(nodes).forEach(function(id){var n=nodes[id];if(id===sel||n.lat==null)return;var q=toXY(n.lat,n.lon);if(Math.abs(q[0])>R||Math.abs(q[1])>R)return;var p=G(q[0],q[1],20);mx.fillStyle='#9a7b3a';mx.beginPath();mx.arc(p[0],p[1],5*dpr,0,TAU);mx.fill();mx.font=(10*dpr)+'px monospace';mx.fillStyle='#b9a56a';mx.fillText(id,p[0],p[1]-9*dpr)});
   if(ai&&route&&route.length>1){mx.strokeStyle='#27b05a';mx.lineWidth=4*dpr;mx.beginPath();route.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke()}
   if(ai&&blind&&PS){mx.fillStyle='rgba(255,140,0,.75)';for(var k=0;k<NP;k+=4){var p=G(PS[2*k],PS[2*k+1],2);mx.fillRect(p[0]-1.5*dpr,p[1]-1.5*dpr,3*dpr,3*dpr)}if(est2){var e=G(est2[0],est2[1],6);mx.strokeStyle='#ff8c00';mx.lineWidth=3*dpr;mx.beginPath();mx.arc(e[0],e[1],11*dpr,0,TAU);mx.moveTo(e[0]-16*dpr,e[1]);mx.lineTo(e[0]+16*dpr,e[1]);mx.moveTo(e[0],e[1]-16*dpr);mx.lineTo(e[0],e[1]+16*dpr);mx.stroke()}}
-  mx.strokeStyle='#4a7fd8';mx.lineWidth=3*dpr;mx.beginPath();trail.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke();
+  /* A: при потере связи трек подсвечиваем (ярче/пунктир) — подсказка возврата
+     «вернитесь по треку», НЕ стрелка. LN.linkLost выставляет bridge.js. */
+  mx.strokeStyle=window.LN&&LN.linkLost?'#7fd8ff':'#4a7fd8';mx.lineWidth=(window.LN&&LN.linkLost?4.5:3)*dpr;
+  if(window.LN&&LN.linkLost)mx.setLineDash([10*dpr,7*dpr]);
+  mx.beginPath();trail.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke();mx.setLineDash([]);
+  /* B: ОБЛАСТЬ МАЯКА — проекция эллипса через G(): 36 точек периметра
+     (полуоси + азимут большой оси), полупрозрачная заливка + контур + подпись.
+     source=gps — круг σ. Только нативный писатель (LN.setRegion). */
+  if(window.LN&&LN.region){var R0=LN.region,rq=toXY(R0.lat,R0.lon);
+    if(R0.lat!=null&&isFinite(rq[0])){
+      var kx0=111320*Math.cos(A.lat0*Math.PI/180),PTS=48,poly=[];
+      var az=(R0.azimuthDeg!=null&&!isNaN(R0.azimuthDeg))?R0.azimuthDeg*Math.PI/180:null;
+      for(var pi=0;pi<PTS;pi++){var th=pi/PTS*TAU,ma=R0.semiMajorM,mi=R0.semiMinorM;
+        var ee,nn;
+        if(az!=null){var ce=Math.sin(th)*ma,cn=Math.cos(th)*mi;
+          /* поворот эллипса на азимут большой оси */
+          ee=ce*Math.sin(az)+cn*Math.cos(az);nn=cn*Math.sin(az)+ce*Math.cos(az);
+        }else{ee=Math.sin(th)*ma;nn=Math.cos(th)*ma}
+        poly.push([rq[0]+ee/kx0,rq[1]+nn/110540])}
+      mx.beginPath();
+      poly.forEach(function(pt,pi2){var p=G(pt[0],pt[1],2);pi2?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});
+      mx.closePath();
+      mx.fillStyle=R0.mirror?'rgba(255,180,32,.18)':'rgba(45,224,95,.15)';mx.fill();
+      mx.strokeStyle=R0.mirror?'#ffb020':'#2de05f';mx.lineWidth=2*dpr;mx.setLineDash([6*dpr,4*dpr]);mx.stroke();mx.setLineDash([]);
+      var pc=G(rq[0],rq[1],6);
+      var lbl='ОБЛАСТЬ МАЯКА ±'+Math.round(R0.semiMajorM)+' м ('+(R0.source||'?')+')'+(R0.mirror?' · ЗЕРКАЛО: 2 гипотезы':'')+(LN.linkLost?' · ПО СТАРЫМ ЗАМЕРАМ':'');
+      mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';
+      mx.fillStyle=R0.mirror?'#ffb020':'#7dedaa';mx.textAlign='center';
+      mx.strokeText(lbl,pc[0],pc[1]-10*dpr);mx.fillText(lbl,pc[0],pc[1]-10*dpr)}
+  /* B: ЛИНИЯ «КУДА ИДТИ» — от своей позиции вдоль walkBearing на walkDist м,
+     со стрелкой и подписью «ИДИТЕ ~N м». Только нативный писатель. */
+  if(window.LN&&LN.walkLine){var WL=LN.walkLine,wbr=WL.bearing*Math.PI/180,
+    wEnd=[me.x+Math.sin(wbr)*WL.dist,me.y+Math.cos(wbr)*WL.dist];
+    var w0=G(me.x,me.y,4),w1=G(wEnd[0],wEnd[1],4);
+    mx.strokeStyle='#2de05f';mx.lineWidth=3.5*dpr;mx.beginPath();mx.moveTo(w0[0],w0[1]);mx.lineTo(w1[0],w1[1]);mx.stroke();
+    /* наконечник стрелки в экранной проекции */
+    var ang=Math.atan2(w1[1]-w0[1],w1[0]-w0[0]);
+    mx.fillStyle='#2de05f';mx.beginPath();
+    mx.moveTo(w1[0],w1[1]);
+    mx.lineTo(w1[0]-12*dpr*Math.cos(ang-0.4),w1[1]-12*dpr*Math.sin(ang-0.4));
+    mx.lineTo(w1[0]-12*dpr*Math.cos(ang+0.4),w1[1]-12*dpr*Math.sin(ang+0.4));
+    mx.closePath();mx.fill();
+    var wt='ИДИТЕ ~'+Math.round(WL.dist)+' м';
+    mx.font='bold '+(12*dpr)+'px monospace';mx.lineWidth=4*dpr;mx.strokeStyle='#0b0d0a';mx.fillStyle='#7dedaa';mx.textAlign='center';
+    mx.strokeText(wt,(w0[0]+w1[0])/2,(w0[1]+w1[1])/2-8*dpr);mx.fillText(wt,(w0[0]+w1[0])/2,(w0[1]+w1[1])/2-8*dpr);mx.textAlign='center'}
   var m0=G(me.x,me.y,3),hr=heading*Math.PI/180,m1=G(me.x+Math.sin(hr)*90,me.y+Math.cos(hr)*90,3);
   mx.strokeStyle='rgba(66,133,244,.6)';mx.lineWidth=6*dpr;mx.beginPath();mx.moveTo(m0[0],m0[1]);mx.lineTo(m1[0],m1[1]);mx.stroke();
   mx.fillStyle='#4a7fd8';mx.strokeStyle='#9db7ee';mx.lineWidth=3*dpr;mx.beginPath();mx.arc(m0[0],m0[1],8*dpr,0,TAU);mx.fill();mx.stroke();
@@ -415,6 +461,14 @@ window.LN={
   setNativeHeading:function(h){sh=h;compassOn=true;LN.heading=h},
   /* Пеленг от нативного движка; null — вернуть управление aim() */
   setBearing:function(b){nativeBrg=b},
+  /* B: область вероятности маяка (эллипс на карте); null — стереть.
+     Единственный писатель — нативный движок (bridge.js → onState). */
+  setRegion:function(r){LN.region=r},
+  /* B: линия «куда идти» {bearing,dist} вдоль азимута от своей позиции;
+     null — стереть. Единственный писатель — нативный движок. */
+  setWalkLine:function(bearing,dist){LN.walkLine=(bearing!=null&&dist!=null)?{bearing:bearing,dist:dist}:null},
+  /* A: флаг потери связи — подсветка трека на карте (пунктир/ярче). */
+  linkLost:false,
   /* Цель-маяк по координатам из node-db: метка на карте, стрелку ведёт нативный пеленг */
   setBearingTarget:function(la,lo){if(la!=null&&lo!=null&&isFinite(la)&&isFinite(lo))setTarget(la,lo,true)},
   getSelected:function(){return sel},

@@ -452,6 +452,35 @@ class MainActivity : AppCompatActivity() {
         nav.goToBlockedReason?.let { put("goToBlocked", it) }
         nav.beaconRejectReason?.let { put("beaconReject", it) }
         if (nav.ownCoarseUsed) put("ownCoarseUsed", true)
+        // ── A: потеря связи — бейдж #linkbadge в bridge.js ──
+        nav.rssiAgeMs?.let { put("rssiAge", it) }
+        put("linkWarn", nav.linkWarn)
+        put("linkLost", nav.linkLost)
+        // ── B: область вероятности + линия «куда идти» (LN.setRegion/setWalkLine) ──
+        nav.region?.let { r ->
+            put(
+                "region",
+                JSONObject().apply {
+                    put("source", r.source)
+                    put("lat", r.lat)
+                    put("lon", r.lon)
+                    put("semiMajorM", r.semiMajorM)
+                    put("semiMinorM", r.semiMinorM)
+                    put("azimuthDeg", if (r.azimuthDeg.isNaN()) JSONObject.NULL else r.azimuthDeg)
+                    put("sigmaM", r.sigmaM)
+                    put("mirror", r.mirror)
+                    put("usedPoints", r.usedPoints)
+                    put("ageS", r.ageS)
+                },
+            )
+        }
+        put("walkBearing", nav.walkBearingDeg ?: JSONObject.NULL)
+        put("walkDist", nav.walkDistM ?: JSONObject.NULL)
+        /* rayFixLat/rayFixLon: оценка пересечения лучей — bridge.js подписывает
+           «ОБЛАСТЬ МАЯКА» источником ray и линия «идите N м» уже несёт
+           расстояние до пересечения; отдельная метка на карте не нужна. */
+        nav.rayFixLat?.let { put("rayFixLat", it) }
+        nav.rayFixLon?.let { put("rayFixLon", it) }
     }
 
     private fun bleJson(list: List<com.example.loranav.mesh.BleCandidate>): String {

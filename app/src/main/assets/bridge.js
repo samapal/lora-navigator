@@ -423,6 +423,16 @@
   function setScale(q, trend) {
     var scd = $('scd'), scm = $('scm'), sct = $('sct');
     if (!scd || q == null) return;
+    /* A: при потере связи шкала = 0, подпись «НЕТ СВЯЗИ» красным.
+       Нативный движок отдаёт quality=0/quality=null — но подпись важнее:
+       linkLost выставляется в onState ДО вызова setScale. */
+    if (LN.linkLost) {
+      scd.style.width = '100%';
+      scm.style.left = 'calc(0% - 1px)';
+      sct.style.color = '#ff2a2a';
+      sct.textContent = 'НЕТ СВЯЗИ';
+      return;
+    }
     scd.style.width = (100 - q * 100) + '%';
     scm.style.left = 'calc(' + (q * 100) + '% - 1px)';
     var col = q < .33 ? '#ff3030' : q < .66 ? '#ffd400' : '#2de05f';
@@ -516,6 +526,32 @@
       }
     })();
 
+    /* A: бейдж ПОТЕРИ СВЯЗИ — читается строго из s.nav.*:
+       linkLost (красный): «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ»;
+       linkWarn (жёлтый): «МАЯК МОЛЧИТ N с». Возраст — rssiAge (мс). */
+    (function updateLinkBadge() {
+      var b = document.getElementById("linkbadge");
+      if (!b) return;
+      var nav0 = s.nav || {};
+      var lost = !!nav0.linkLost, warn = !!nav0.linkWarn;
+      LN.linkLost = lost;
+      var ageS = nav0.rssiAge != null ? Math.max(0, Math.round(nav0.rssiAge / 1000)) : null;
+      if (lost) {
+        b.textContent = 'НЕТ СВЯЗИ' + (ageS != null ? ' · ' + ageS + ' с' : '') +
+          ' — ВЕРНИТЕСЬ ПО ТРЕКУ';
+        b.style.display = 'block';
+        b.style.border = '1px solid #ff2a2a';
+        b.style.color = '#ff2a2a';
+      } else if (warn) {
+        b.textContent = 'МАЯК МОЛЧИТ' + (ageS != null ? ' ' + ageS + ' с' : '');
+        b.style.display = 'block';
+        b.style.border = '1px solid #ffd400';
+        b.style.color = '#ffd400';
+      } else {
+        b.style.display = 'none';
+      }
+    })();
+
     /* «Моя позиция»: только GPS/A-GPS телефона (ownPos) */
     var fix = s.ownPos;
     if (fix && fix.lat != null) LN.setOwn(fix.lat, fix.lon);
@@ -577,6 +613,15 @@
     $('dist').textContent = dist != null ? (dist < 15 ? '0' : String(Math.round(dist))) : '—';
     $('est').textContent = est != null ? (est < 15 ? '0' : String(Math.round(est))) : '—';
     setScale(nav.quality, nav.trend);
+
+    /* B: ОБЛАСТЬ МАЯКА + ЛИНИЯ «КУДА ИДТИ» — строго из s.nav.* (нативный
+       движок: приоритет gps > ray > spatial, гейты внутри). При linkLost
+       регион помечаем «по старым замерам» (подпись рисует drawMap по
+       LN.linkLost). null — стереть с карты. */
+    LN.setRegion(nav.region || null);
+    LN.setWalkLine(
+      nav.walkBearing != null ? nav.walkBearing : null,
+      nav.walkDist != null ? nav.walkDist : null);
 
     /* Слепой поиск («ПОИСК БЕЗ КООРДИНАТ»): подсвечиваем кнопку и показываем
        фазу.Advice (nav.advice) уже содержит пошаговую инструкцию движка. */
