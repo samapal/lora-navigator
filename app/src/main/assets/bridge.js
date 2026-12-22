@@ -1158,9 +1158,18 @@
   }
 
   async function loadOfflineArea(lat, lon) {
-    if (PORT <= 0) return null;
+    var dlog = window.LN_DEBUG
+      ? function (m) { console.warn('offline:', m); } : function () {};
+    dlog('loadOfflineArea(' + lat + ',' + lon + ') PORT=' + PORT +
+      ' регионов=' + regionList.length + ' готовых=' +
+      regionList.filter(function (r) { return r.ready; }).length);
+    if (PORT <= 0) { dlog('нет PORT'); return null; }
     var region = nearestRegion(lat, lon);
-    if (!region) return null;
+    if (!region) {
+      dlog('ближайший регион не найден (порог 0.25°)');
+      return null;
+    }
+    dlog('регион ' + region.key + ' z14');
     var Z = 14; // T1.3/T2.2: максимальное скачанное разрешение ≈ 9.5 м/px при 47.5°
     var RR = 1500, NN = 110, WW = NN + 1; // те же константы, что в lora-navigator.html
     var k = 111320 * Math.cos(lat * Math.PI / 180);
@@ -1169,7 +1178,10 @@
     var x0 = Math.floor(pxX(lon - dLo, Z) / 256), x1 = Math.floor(pxX(lon + dLo, Z) / 256);
     var y0 = Math.floor(pxY(lat + dLa, Z) / 256), y1 = Math.floor(pxY(lat - dLa, Z) / 256);
     var spanX = x1 - x0 + 1, spanY = y1 - y0 + 1;
-    if (spanX > 8 || spanY > 8) return null; // страховка: некачественный выбор
+    if (spanX > 8 || spanY > 8) {
+      dlog('область тайлов ' + spanX + '×' + spanY + ' > 8 — отказ');
+      return null; // страховка: некачественный выбор
+    }
     var cv = document.createElement('canvas');
     cv.width = spanX * 256; cv.height = spanY * 256;
     var c = cv.getContext('2d');
@@ -1208,7 +1220,7 @@
         Zg[j * WW + i] = h;
       }
     }
-    if (!any) return null;
+    if (!any) { dlog('DEM пуст после выборки'); return null; }
     /* osm.json — опционально (404 = регион без подложки) */
     var osm = { elements: [] };
     try {

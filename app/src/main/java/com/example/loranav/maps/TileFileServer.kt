@@ -118,6 +118,7 @@ class TileFileServer(private val store: TileStore) {
      * защита от path traversal каноническими путями.
      */
     private fun serveTile(path: String, out: OutputStream) {
+        if (DEBUG_LOG) Log.i(TAG, "req: $path")
         if (!path.startsWith(DEM_PREFIX)) {
             // Фаза 2: /osm/<key>.json — векторные OSM-данные региона
             if (path.startsWith(OSM_PREFIX)) {
@@ -208,9 +209,17 @@ class TileFileServer(private val store: TileStore) {
     private fun respondFile(f: File, base: File, out: OutputStream, contentType: String) {
         val canonBase = base.canonicalFile
         val canonF = runCatching { f.canonicalFile }.getOrNull()
-        if (canonF == null || !canonF.isFile ||
-            !canonF.path.startsWith(canonBase.path + File.separator)
-        ) {
+        val ok = canonF != null && canonF.isFile &&
+            canonF.path.startsWith(canonBase.path + File.separator)
+        if (!ok) {
+            // Диагностика полевых 404 «файл есть, а сервер отдаёт 404»: без этого
+            // лога нельзя отличить «тайла нет» от «путь не тот»/«нет доступа».
+            Log.w(
+                TAG,
+                "404: ${f.path} exists=${f.isFile} canRead=${f.canRead()} " +
+                    "len=${if (f.isFile) f.length() else -1} " +
+                    "base=${canonBase.path} canon=${canonF?.path} (null=${canonF == null})",
+            )
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
@@ -245,6 +254,12 @@ class TileFileServer(private val store: TileStore) {
 
     companion object {
         private const val TAG = "TileFileServer"
+
+        /**
+         * Диагностика полевых 404 (тест офлайн-карт): логируем каждый запрос
+         * и причину отказа. На проде можно выключить.
+         */
+        private const val DEBUG_LOG = true
         const val DEM_PREFIX = "/dem/"
 
         /** Фаза 2: GET /osm/<key>.json → filesDir/maps/<key>/osm.json. */

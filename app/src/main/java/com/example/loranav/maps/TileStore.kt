@@ -109,9 +109,14 @@ class TileStore(private val context: Context) {
         if (direct.isDirectory) return direct
         // 2) миграционный поиск: листинг и сравнение нормализованных ключей
         val wanted = Region.normalizeKey(key)
-        File(context.filesDir, "maps").listFiles()?.forEach { d ->
-            if (d.isDirectory && Region.normalizeKey(d.name) == wanted) return d
+        val root = File(context.filesDir, "maps")
+        val found = root.listFiles()?.firstOrNull { d ->
+            d.isDirectory && Region.normalizeKey(d.name) == wanted
         }
+        if (found != null) return found
+        // Диагностика: ключ не найден — видно, что реально лежит в maps/
+        Log.w(TAG, "resolveTilesDir: регион '$key' не найден в ${root.path}; " +
+            "есть: ${root.listFiles()?.joinToString { it.name } ?: "нет каталога maps"}")
         return null
     }
 
