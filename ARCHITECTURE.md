@@ -428,6 +428,16 @@ outlier-гейт пассивного окна **по предсказанию �
   (`CACHE_TTL_MS = 60 с`), иначе скан-окно `BONDED_SCAN_WINDOW_MS = 12 с`; паузы 10/15 с;
   после ручного `disconnect()` автоподключение останавливается. `connect/disconnect`
   через `runIo {}`; в `onDestroy()` — `NonCancellable` на `Dispatchers.IO`.
+- **Диагностика конкуренции сборок** (com.example.loranav vs .debug): две установленные
+  сборки конкурируют за единственный BLE-линк узла — проигравшая видит «система:
+  подключено», но её сканы пусты (узел не advertising). Видимость без смены поведения:
+  3 пустых скан-окна подряд при непустом bonded-списке → `pushUiState(connection =
+  "спаренный узел не вещает — …другая сборка…")` + `Log.w` (порог
+  `SILENT_NODE_WARN_WINDOWS = 3`, счётчик сбрасывается при успехе/смене bonded-состава);
+  `LinkManager.onConnectionState` и `Bridge.cmd` логируют статус/команды под
+  `BuildConfig.DEBUG` (уровень W — MIUI режет D/V); `Bridge.cmd` при `service == null`
+  показывает toast «Сервис не подключён» вместо тихого no-op; `bridge.js updateBle`
+  при `ble.connected == false` показывает `s.connection` в `#bleInfo` под кнопкой.
 - **FGS**: тип строго по выданным разрешениям (`connectedDevice | location`),
   `startForeground()` **из `onStartCommand`** (Android 14+), extras `EXTRA_FGS_BT` /
   `EXTRA_FGS_LOCATION` от MainActivity, `START_STICKY`. Старт сервиса — только из колбэка

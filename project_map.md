@@ -105,12 +105,15 @@ app/
 │     │                           (T4.2: реальный tilesDir, /cos(lat), седло по центру)
 │     ├─ service/NavigatorService.kt  FGS/GPS+retry/ticker 1 Гц/UiState/heading-flow/
 │     │                           autoconnect/bonded-поиск/калибровка/watchdog позиции;
-│     │                           T3.3.3 сонификация (ToneGenerator+Vibrator) и PARTIAL_WAKE_LOCK
+│     │                           T3.3.3 сонификация (ToneGenerator+Vibrator) и PARTIAL_WAKE_LOCK;
+│     │                           диагностика конкуренции сборок (3 пустых скан-окна →
+│     │                           «узел занят другой сборкой» в connection + Log.w)
 │     └─ ui/MainActivity.kt       сенсоры→азимут/permissions/WebView/bridge/declination-кэш/
 │                                 selectById; команды oneTapCalibrate (T3.3.1) и sonifierToggle (T3.3.3);
 │                                 команды mapsPort/mapsToggle/downloadRegion/regionList/regionCancel/
 │                                 regionDelete; startTileServerIfEnabled + mixedContentMode (T1.5);
-│                                 observeMapsWork по тегу (T1.4, прогресс ЛЮБОГО региона)
+│                                 observeMapsWork по тегу (T1.4, прогресс ЛЮБОГО региона);
+│                                 Bridge.cmd: Log.w + toast при service==null
 └─ src/test/java/com/example/lora_navigator/
    ├─ CoreMathTest.kt             RayFix, RssiCalibrationWizard, AzimuthEstimator,
    │                              GradientTracker, BlindLocator
@@ -158,7 +161,7 @@ project_map.md, TZ_V2.md (patch_engine.py / patch_service.py удалены — 
 | **core/Sonifier** | T3.3.3: ЧИСТАЯ логика сонификации (экран на груди не виден на ходу). Нормировка S по −120…−40 дБм, логарифмический маппинг в 200…2000 Гц (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `stateKey` — антидребезг (квант 3 дБ) | `frequencyHz(sDb)`, `normalize(sDb)`, `patternFor(mode, sDb, scanRunning, binsFilled, binsTotal)`, `stateKey(...)`, `MIN_HZ/MAX_HZ/TOP_DBM/BOTTOM_DBM` | RssiModel |
 | **core/Models** | контракты данных и снимок состояния | `MeshSample`, `MeshNode` (+`hexId`, `displayName`, `networkAgeSec`), `MeshPosition`, `OwnFix`, `NavState` (~60 полей), `NavMode`, `LocSource`, `NavRegion` | — |
 | **core/NavigatorEngine** | FSM режимов, приём позиций до фильтров hops/RSSI, кросс-валидация G5, Δ-тест G4, арбитраж стрелки + `publishBearing` (гистерезис источника + EMA + slew), слепой арбитраж T4, градиент-лучи, интеграция Scan360 и SpatialLocator, advice с честными причинами; задача A: linkWarn/linkLost по последнему прямому пакету; задача B: приоритет региона gps>ray>spatial + «куда идти» | `onSample(s, nowMs)`, `onOwnFix(f)`, `setHeading(deg, fusionIsGame, accuracy)`, `scanOnHeading(ts, deg)`, `tick(nowMs)`, `startScan360/stopScan360`, `setBlindMode(on)`, `resetForNode()`, `state(): NavState`, `calibration`, `selectedNode`, `own/ownCoarse/ownDisplay`, `headingDeg`, `compassUntrusted`, `headingStale/Silent`, `rawS`, `relativeSector`, `scanRunning`, `scanPrompt`, `blindPhase`, `linkWarn/linkLost/rssiAgeMs`, + диагностика `*Debug` | весь core |
-| **service/NavigatorService** | FGS `connectedDevice|location` (`START_STICKY`, `startForeground` из `onStartCommand`), GPS+retry 5 с, ticker 1 Гц (tick + watchdog позиции 45 с + pushUiState), `UiState`/`heading` flows, BLE-autoconnect по bonded, `BleConn.synced`, полевая калибровка | `selectNode`, `startScan360/stopScan360`, `setHeading`, `setCalibration`, `calibratePoint`, `connectBleByAddress`, `scanBle`, `listUsbPorts`, `connectUsb`, `disconnect`, `pingNow`, `pingAllNodes`, `uiState`, `heading`, `onBleResults/onUsbPorts`, `EXTRA_FGS_BT/EXTRA_FGS_LOCATION` | LinkManager, NavigatorEngine, transports |
+| **service/NavigatorService** | FGS `connectedDevice|location` (`START_STICKY`, `startForeground` из `onStartCommand`), GPS+retry 5 с, ticker 1 Гц (tick + watchdog позиции 45 с + pushUiState), `UiState`/`heading` flows, BLE-autoconnect по bonded, `BleConn.synced`, полевая калибровка; диагностика конкуренции сборок: 3 пустых скан-окна подряд при непустом bonded → «узел, вероятно, подключён к другой сборке» в `connection` + `Log.w` (`SILENT_NODE_WARN_WINDOWS`) | `selectNode`, `startScan360/stopScan360`, `setHeading`, `setCalibration`, `calibratePoint`, `connectBleByAddress`, `scanBle`, `listUsbPorts`, `connectUsb`, `disconnect`, `pingNow`, `pingAllNodes`, `uiState`, `heading`, `onBleResults/onUsbPorts`, `EXTRA_FGS_BT/EXTRA_FGS_LOCATION` | LinkManager, NavigatorEngine, transports |
 | **ui/MainActivity** | `ROTATION_VECTOR` (fallback `GAME_ROTATION_VECTOR` с пометкой), `trueAzimuthHeld` + `AxisHold`, кэш `cachedDeclination`, `onAccuracyChanged`, permissions → старт FGS, WebView + `Bridge.cmd`, `selectById` (hex `!…` → decimal → имя узла), рейтинг heading 66 мс | `onSensorChanged`, `onAccuracyChanged`, `Bridge.cmd(command, arg)`, `buildStateJs/navJson`, `startNavigationService(btOk, locOk)` | Service, AzimuthEstimator |
 | **assets/bridge.js + html** | рендер панелей 01–06 и компаса; `LN.onState` — единый писатель стрелки/полей; `LN.setNativeHeading`; список онлайн-узлов и счётчики; подсказки скана (`setScanHint`, `pad3`, `SCAN_ALIGN_DEG = 8`); гасит легаси `tick()/agent()` через `LN.nativeNav` | `cmd(c, a)`, `LN.onState(s)`, `LN.setNativeHeading(h)`, `LN.onBleResults(list)`, `LN.onUsbPorts(ports)`, `LN.setBearing/setTarget/setOwn` | MainActivity |
 | **test/** | юнит-тесты ядра и офлайн-карт (242 теста, зелёные) | CoreMathTest, Scan360Test, SignalMathTest, GoToTest, NavigatorEngineTest, LinkLostAndRegionTest, SpatialLocatorTest, SpatialLocatorV2Test, SpatialLogTest, SonifierTest, OdometerTest, TxBudgetTest, SessionLogTest | core |
@@ -193,6 +196,7 @@ project_map.md, TZ_V2.md (patch_engine.py / patch_service.py удалены — 
 | NavigatorEngine | `RAY_REGION_SIGMA_M`, `RAY_REGION_BASE_DEG`, `SPATIAL_REGION_SIGMA_M`, `WALK_DIST_MIN_M/MAX_M` (задача B) | 150 м, 30°, 300 м, 50/100 м |
 | LinkManager | `PING_PERIOD_S`, `PING_ALL_GAP_MS`, `ONLINE_WINDOW_SEC`, `LIVE_WINDOW_MS` | 12 с, 5 000 мс, 2 ч, 5 мин |
 | NavigatorService | `GPS_RETRY_MS`, `POSITION_WATCHDOG_MS`, `AUTOCONNECT_RETRY_MS`, `BONDED_SCAN_WINDOW_MS` | 5 000 / 45 000 / 15 000 / 12 000 мс |
+| NavigatorService | `SILENT_NODE_WARN_WINDOWS` (конкуренция сборок) | 3 пустых скан-окна |
 | MainActivity | `HEADING_MIN_INTERVAL_MS`, `COMPASS_LOG_INTERVAL_MS` | 66 мс (~15 Гц), 2 000 мс |
 | MapDownloader | `MAX_TILES`, `OVERPASS_TIMEOUT_MS`, `TOPO_THROTTLE_MS` | 250 тайлов, 60 000 мс, 1 050 мс |
 | TileStore | `DEFAULT_DEM_ZOOMS`, `DEFAULT_TOPO_ZOOMS`, `HOME_KEY` | 10..14, 12..15, `home` |

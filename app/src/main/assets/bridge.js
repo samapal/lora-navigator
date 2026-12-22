@@ -367,9 +367,12 @@
      получен): имя/номер станции и размер базы узлов. */
   var lastBleSig = '';
   function updateBle(s) {
+    // Диагностика состояния BLE в консоль WebView (chrome://inspect).
+    console.warn('ble-state:', JSON.stringify(s && s.ble));
     if (!bleBtn) return;
     var b = s.ble;
-    var sig = b ? (b.connected ? '1' + (b.label || '') + (b.synced ? '1' : '0') + (ownName || '') : '0') : 'x';
+    var conn = s && s.connection ? String(s.connection) : '';
+    var sig = b ? (b.connected ? '1' + (b.label || '') + (b.synced ? '1' : '0') + (ownName || '') : '0' + conn) : 'x';
     if (sig === lastBleSig) return;
     lastBleSig = sig;
     var info = $('bleInfo');
@@ -384,7 +387,10 @@
       if (info) { info.textContent = txt; info.style.color = b.synced ? '#2de05f' : '#d9a13b'; }
     } else {
       bleBtn.classList.remove('on');
-      if (info) { info.textContent = 'BLE не подключён — нажмите BLE для поиска станции'; info.style.color = ''; }
+      /* Причина видимости под кнопкой: s.connection несёт статус линка из
+         NavigatorService (включая «спаренный узел не вещает — …другая сборка»). */
+      var msg = conn ? ('BLE не подключён — ' + conn) : 'BLE не подключён — нажмите BLE для поиска станции';
+      if (info) { info.textContent = msg; info.style.color = ''; }
     }
   }
 

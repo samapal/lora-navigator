@@ -285,15 +285,31 @@ class NavigatorService : Service() {
      */
     private fun autoConnectBonded() {
         autoConnectJob = scope.launch {
+            /* Диагностика конкуренции двух сборок (com.example.loranav vs .debug):
+               узел не advertising, пока держит GATT-линк другой процесс/сборка.
+               3 пустых скан-окна подряд → причина видна и в UI (connection),
+               и в logcat. Счётчик сбрасывается при успехе или смене bonded-состава. */
+            var emptyScanWindows = 0
+            var lastBondedKey: String? = null
             while (true) {
                 if (autoConnectStopped) return@launch
                 val status = link.status.value
+                val bondedNow = RadioTransports.bondedBle(this@NavigatorService).map { it.address }
+                if (com.example.loranav.BuildConfig.DEBUG) {
+                    Log.w(TAG, "autoconnect: status=$status bonded=$bondedNow")
+                }
+                val bondedKey = bondedNow.sorted().joinToString(",")
+                if (bondedKey != lastBondedKey) {
+                    lastBondedKey = bondedKey
+                    emptyScanWindows = 0
+                }
                 if (status is LinkManager.Status.Connected || status is LinkManager.Status.Connecting) {
                     delay(5_000)
                     continue
                 }
                 val address = findBondedRadio()
                 if (address != null) {
+                    emptyScanWindows = 0
                     pushUiState(connection = "BLE $address — подключение…")
                     runCatching {
                         val pair = RadioTransports.bleByAddress(address)
@@ -301,6 +317,17 @@ class NavigatorService : Service() {
                     }.onFailure {
                         pushUiState(connection = "автоподключение: узел не в эфире, повтор…")
                     }
+                } else if (bondedNow.isNotEmpty()) {
+                    // Bonded-узел есть, но эфир пуст: 3 скан-окна подряд без рекламы.
+                    emptyScanWindows++
+                    if (emptyScanWindows >= SILENT_NODE_WARN_WINDOWS) {
+                        val msg = "спаренный узел не вещает — вероятно, подключён к другой сборке/приложению " +
+                            "(проверьте com.example.loranav vs .debug), force-stop конкурента или передёрните питание узла"
+                        Log.w(TAG, "autoconnect: $msg (bonded=$bondedNow, пусто $emptyScanWindows окон)")
+                        pushUiState(connection = msg)
+                    }
+                } else {
+                    emptyScanWindows = 0
                 }
                 delay(if (address != null) 10_000 else AUTOCONNECT_RETRY_MS)
             }
@@ -1453,6 +1480,9 @@ class NavigatorService : Service() {
 
         /** Окно скана в поиске рекламы спаренной станции. */
         private const val BONDED_SCAN_WINDOW_MS = 12_000L
+
+        /** Сколько пустых скан-окон подряд → сообщение «узел, вероятно, занят другой сборкой». */
+        private const val SILENT_NODE_WARN_WINDOWS = 3
 
         /** Пауза повторной попытки GPS до выдачи разрешения. */
         private const val GPS_RETRY_MS = 5_000L

@@ -399,6 +399,9 @@ class LinkManager(private val scope: CoroutineScope) {
     }
 
     private fun onConnectionState(st: ConnectionState, label: String) {
+        // Диагностика конкуренции сборок (com.example.loranav vs .debug): смена
+        // статуса линка видна в logcat под BuildConfig.DEBUG (MIUI режет D/V).
+        if (com.example.loranav.BuildConfig.DEBUG) Log.w(TAG, "link-status: $st")
         when (st) {
             is ConnectionState.Connected -> {
                 _status.value = Status.Connected(label, client?.ownNode?.value?.num?.toUInt()?.toLong())

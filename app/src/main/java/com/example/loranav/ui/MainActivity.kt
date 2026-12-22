@@ -655,6 +655,12 @@ class MainActivity : AppCompatActivity() {
     inner class Bridge {
         @JavascriptInterface
         fun cmd(command: String, arg: String) {
+            // Диагностика (MIUI режет D/V): команда от WebView + привязка сервиса.
+            // service==null больше не тихий no-op — пользователь видит toast.
+            Log.w(TAG, "cmd('$command','$arg') service=${service != null}")
+            if (service == null) {
+                runOnUiThread { toast("Сервис не подключён") }
+            }
             Log.d(TAG, "🕵️ cmd('$command', '$arg')", Throwable("cmd-trace"))
             runOnUiThread {
                 when (command) {
