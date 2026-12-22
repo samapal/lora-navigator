@@ -618,6 +618,12 @@
     }
 
     var nav = s.nav;
+    /* T2.5: нативная цель исчезла («✕ сбросить маяк» → nav.targetLat=null) —
+       сбрасываем только НАТИВНУЮ цель (LN._tgtNative): иначе старая цель
+       вечно держит камеру и блокирует карту вокруг пеленгатора.
+       Ручную цель (ввод в блоке 01, go/ll input) не сбрасываем.
+       При !nav цель не трогаем — это не признак сброса маяка. */
+    if (nav && nav.targetLat == null && LN._tgtNative) LN.clearTarget();
     if (!nav) return;
     navDiag(nav);
 
@@ -803,7 +809,12 @@
       relTxt +
       '\n' + (nav.advice || '') + scanTxt;
 
-    if (nav.targetLat != null && nav.targetLon != null) LN.setTarget(nav.targetLat, nav.targetLon, true);
+    if (nav.targetLat != null && nav.targetLon != null) {
+      /* T2.5: помечаем цель как нативную — при исчезновении nav.targetLat
+         её сбросит LN.clearTarget() (см. начало onState). */
+      LN._tgtNative = true;
+      LN.setTarget(nav.targetLat, nav.targetLon, true);
+    }
   };
 
   /* Список станций BLE — это станции-пеленгаторы, а не mesh-узлы: отдельная строка. */

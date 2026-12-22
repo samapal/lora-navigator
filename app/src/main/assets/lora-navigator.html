@@ -175,6 +175,20 @@ async function loadArea(lat,lon){
   if(window.LN&&LN.setAreaSource)LN.setAreaSource(src);
   build(cl,co,d,off);
 }
+/* Карта вокруг пеленгатора ДО появления координат цели. setOwn приходит 1 Гц —
+   guard areaLoading запрещает рестартовать loadArea (loadSeq) каждый фикс,
+   force=true обходит кулдаун для первого фикса / ухода >1200 м от центра A.
+   Кулдаун 30 с: дрожание GPS не спамит загрузки (перецентрирование ≤1 раз/30 с). */
+var areaLoading=false,lastOwnLoad=0;
+function ensureAreaAround(la,lo,force){
+  var now=Date.now();
+  if(areaLoading||(!force&&now-lastOwnLoad<30000))return;
+  areaLoading=true;lastOwnLoad=now;
+  /* loadSeq-гонки не ломаем: флаг снимаем по СЕРИИ (my) — если loadArea
+     перезапустили, эта загрузка уже не актуальна и флаг не трогаем. */
+  var my=loadSeq;
+  loadArea(la,lo).finally(function(){if(my===loadSeq)areaLoading=false});
+}
 function build(lat,lon,d,off){
   A={lat0:lat,lon0:lon,Z:d.Z,off:off};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
   function T(p){return[(p.lon-(lon-dLo))/(2*dLo)*S,(lat+dLa-p.lat)/(2*dLa)*S]}
@@ -206,7 +220,7 @@ function build(lat,lon,d,off){
   A.cols=cols;A.zmin=zmin;A.zmax=zmax;A.labels=labels;A.cls=cls;order=null;PS=null;route=null;planTo=null;
   var o=[];if(cnt.b>600)o.push('город');else if(cnt.b>40)o.push('село / посёлок');else o.push('вне населённых пунктов');if(cnt.w)o.push('лес');if(cnt.r)o.push('река / ручей');if(cnt.v)o.push('водоём');if(cnt.h)o.push('дорог: '+cnt.h);
   $('info').textContent=(off?'КАРТЫ НЕТ В ПАМЯТИ, показан демо-рельеф — скачайте район заранее: ':'УЧАСТОК: ')+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
-  if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('УЧАСТОК ЗАГРУЖЕН');
+  if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('КАРТА ВОКРУГ ПЕЛЕНГАТОРА — цель не выбрана');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}
 /* T2.4: легаси-предзагрузка участков (блок 06) удалена — единственный
@@ -411,9 +425,25 @@ function drawTerrain(w,h){
 var orderA=null;
 function drawMap(){
   dpr=fit(mv);var w=mv.width,h=mv.height;mx.setTransform(1,0,0,1,0,0);
-  if(!A){mx.fillStyle='#0b0d0a';mx.fillRect(0,0,w,h);mx.fillStyle='#6b7440';mx.font=(13*dpr)+'px monospace';mx.textAlign='center';mx.fillText('ОЖИДАНИЕ КООРДИНАТ ЦЕЛИ…',w/2,h/2);return}
+  /* Заглушка при !A: geoMode (есть GPS-фикс) → грузим участок вокруг пеленгатора;
+     иначе честное ожидание без сетевых запросов. */
+  if(!A){mx.fillStyle='#0b0d0a';mx.fillRect(0,0,w,h);mx.fillStyle='#6b7440';mx.font=(13*dpr)+'px monospace';mx.textAlign='center';mx.fillText(geoMode?'ЗАГРУЗКА УЧАСТКА ВОКРУГ ПЕЛЕНГАТОРА…':'ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА ИЛИ КООРДИНАТ ЦЕЛИ…',w/2,h/2);return}
   sc=zoom*w/3300;ox=w/2;oy=h*.62;
-  if(camOn){var g2=(tgt&&tgt.x!=null&&!tgt.hidden)?[tgt.x,tgt.y]:est2;if(g2){var dz2=Math.hypot(g2[0]-me.x,g2[1]-me.y);cx0+=((me.x+g2[0])/2-cx0)*.08;cy0+=((me.y+g2[1])/2-cy0)*.08;zoom+=(Math.max(.8,Math.min(3.2,2300/(dz2+450)))-zoom)*.06;sc=zoom*w/3300}}
+  /* Авто-кадр: без цели и без оценки — центрируем на себе с фиксированным
+     обзором zoom 1.4 (формула 2300/(dz2+450) при dz2=0 давала 3.2 — отброшено).
+     При появлении цели/оценки штатное кадрирование перехватывает; camOff
+     (ручной пан/щипок/зум) авто-кадр выключает как и раньше. */
+  if(camOn){var hasTgt=(tgt&&tgt.x!=null&&!tgt.hidden);
+    if(hasTgt||est2){
+      var g2=hasTgt?[tgt.x,tgt.y]:est2;
+      var dz2=Math.hypot(g2[0]-me.x,g2[1]-me.y);
+      cx0+=((me.x+g2[0])/2-cx0)*.08;cy0+=((me.y+g2[1])/2-cy0)*.08;
+      zoom+=(Math.max(.8,Math.min(3.2,2300/(dz2+450)))-zoom)*.06;
+    }else if(geoMode){
+      cx0+=(me.x-cx0)*.08;cy0+=(me.y-cy0)*.08;
+      zoom+=(1.4-zoom)*.06;
+    }
+    sc=zoom*w/3300}
   var key=[yaw.toFixed(3),pitch.toFixed(3),zoom.toFixed(3),Math.round(cx0),Math.round(cy0),w,h].join();
   if(key!==tkey||tA!==A){tkey=key;tA=A;drawTerrain(w,h)}
   mx.drawImage(tcv,0,0);
@@ -502,12 +532,24 @@ window.LN={
   /* Своя позиция от нативного GPS: выключает симуляцию движения */
   setOwn:function(la,lo){me.lat=la;me.lon=lo;geoMode=true;
     if(A){var q=toXY(la,lo);me.x=q[0];me.y=q[1];
-      var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}},
+      var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}
+    /* Карта вокруг пеленгатора: при !A — принудительная загрузка вокруг фикса
+       (обходит кулдаун), при уходе >1200 м от центра A — с кулдауном 30 с.
+       Guards (areaLoading + кулдаун) внутри ensureAreaAround; при tgt!=null
+       участок по-прежнему выбирает setTarget — сюда не лезем. */
+    if(!tgt){
+      if(!A)ensureAreaAround(la,lo,true);
+      else if(Math.max(Math.abs((lo-A.lon0)*kx()),Math.abs((la-A.lat0)*110540))>1200)ensureAreaAround(la,lo,false);
+    }},
   /* Азимут с нативного компаса (rotation vector). Пишем в LN.heading —
      bridge.js сравнивает его с целевым бином Скан-360° («повернитесь/замерь»). */
   setNativeHeading:function(h){sh=h;compassOn=true;LN.heading=h},
   /* Пеленг от нативного движка; null — вернуть управление aim() */
   setBearing:function(b){nativeBrg=b},
+  /* T2.5: сброс НАТИВНОЙ цели (bridge.js: «✕ сбросить маяк», nav.targetLat стал null).
+     tgt=null; участок A НЕ сбрасываем; флаг нативности снимаем. Ручную цель
+     (ввод в блоке 01) этот метод не трогает — её bridge.js не сбрасывает. */
+  clearTarget:function(){tgt=null;LN._tgtNative=false},
   /* Цель-маяк по координатам из node-db: метка на карте, стрелку ведёт нативный пеленг */
   setBearingTarget:function(la,lo){if(la!=null&&lo!=null&&isFinite(la)&&isFinite(lo))setTarget(la,lo,true)},
   getSelected:function(){return sel},
