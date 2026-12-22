@@ -61,7 +61,9 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 │   (НЕ потокобезопасен: все мутации — на engine-thread)               │
 │ Scan360  SignalMath  RssiModel(+GradientTracker)  Odometer  Geo      │
 │ BeaconTracker  RayFix  BlindLocator  SpatialLog + SpatialLocator     │
-│ AzimuthEstimator (выбор оси ПО ПРОЕКЦИЯМ)  RssiCalibrationWizard     │
+│ AzimuthEstimator (выбор оси ПО ПРОЕКЦИЯМ + временной гистерезис B5) │
+│ MagneticHealth (норма поля)  RotationFreezeDetector (залипание B5)  │
+│ RssiCalibrationWizard                                               │
 │ Models (MeshSample/MeshNode/OwnFix/NavState/NavMode/MeshPosition)    │
 └──────────────▲───────────────────────────────────────────────────────┘
                │ proto → domain
@@ -77,9 +79,11 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 - [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 782 строки
 - [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 436 строк
 - [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1107 строк
-- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1263 строки
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2145 строк
-- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 285 строк
+- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1681 строк
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2439 строк
+- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 400 строк
+- [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — 73 строки (B5/Т2)
+- [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — 87 строк (B5/Т3)
 - [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1085 строк
 
 ## 3. Потоки данных
@@ -114,8 +118,10 @@ flowchart TD
   PS --> MA[MainActivity buildStateJs]
   MA --> BJ[bridge.js LN.onState] --> DOM[панели/компас]
 
-  SEN[NavigatorService compassListener ROTATION_VECTOR<br/>на nav-engine] --> AE[AzimuthEstimator.trueAzimuthHeld<br/>выбор оси ПО ПРОЕКЦИЯМ]
-  AE --> SH[service.setHeading]
+  SEN[NavigatorService compassListener ROTATION_VECTOR<br/>+ MAGNETIC_FIELD + ACCELEROMETER<br/>на nav-engine] --> FRZ[RotationFreezeDetector B5<br/>залипание → recovery r1/r2]
+  SEN --> MH[MagneticHealth B5<br/>норма поля ±20%/std]
+  SEN --> AE[AzimuthEstimator.trueAzimuthHeld<br/>временной гистерезис выбора оси B5]
+  AE --> SH[service.setHeading<br/>magneticUnreliable + matrixFrozen]
   SH --> EH[engine.setHeading wallClockMs<br/>headingLastRxMs: watchdog rx-vs-change]
   SH --> SOH[scan.onHeading: кольцо азимута wall-clock]
   SH --> HF[_heading SharedFlow ~15 Гц] --> DOM
@@ -369,8 +375,10 @@ usedPoints, ageS)`; `mirror` = `SpatialLocator.Fix.bimodal` («ЗЕРКАЛО: 2
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
 | Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
 | Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
-| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` с гистерезисом `×1.15` (`chooseFlatAxisByProjection`; свойство: max(projY,projZ) ≥ √0.5 всегда — залипание на плохо обусловленной оси невозможно, поля-офсет ~45–90° устранён). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). Перед EMA — **median-of-3 по сырому азимуту** (B3): одиночные выбросы >90° отсекаются (полевой лог 21.12: az 254.5°→7.1° на 4 с при flat=true). Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2`, доверяем MEDIUM и HIGH (шкала 10/20/30 в прежних комментариях и тестах была выдуманной — полевое лого 21.12: acc=3 давало `compassUntrusted=true` ВСЕГДА) |
-| Склонение | `GeomagneticField.declination` + кэш последнего значения **в NavigatorService** (engine-thread; пересчёт при смене позиции или раз в 60 с) |
+| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` (B5: `chooseFlatAxisByProjection(projY, projZ, prev, nowMs, axisSwitchedAtMs, magnetOk)` — **временной гистерезис**: смена оси требует ratio ≥ `PROJECTION_HYSTERESIS = 1.5` И удержания оси ≥ `MIN_AXIS_HOLD_MS = 2500 мс`; ratio ≥ `STRONG_AXIS_RATIO = 1.7` — немедленная смена (реальная смена хвата); смена «против текущей оси» без причины запрещена — полевой лог 22.12: 44 переключения за сессию с ±90° скачками → «восток/запад вместо курсового направления». C1: при деградации магнитометра порог ПОНИЖЕН до `PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15`, а НЕ заморозка оси (заморозка консервировала бы ошибку); достоверность азимута при этом обеспечивает `magneticUnreliable` в движке. `AxisHold.azimuthTrusted` — ложь при проекции выбранной оси < `MIN_AXIS_PROJECTION = 0.3` (atan2 считает шум). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). Перед EMA — **median-of-3 по сырому азимуту** (B3): одиночные выбросы >90° отсекаются. Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2`, доверяем MEDIUM и HIGH. **B5: `acc` НЕ является достаточной проверкой** — Xiaomi/LineageOS держит SENSOR_STATUS_HIGH постоянно при деградированном магнитометре (полевой лог 22.12): достоверность проверяется по ДАННЫМ — `MagneticHealth` (норма поля вне ±20 % от `GeomagneticField.fieldStrength` ИЛИ std окна > 5 мкТл → `magneticUnreliable`, участвует в `compassUntrusted`, блокирует ведомый скан и градиент) |
+| Магнитный health (B5/Т2) | `MagneticHealth` (чистый объект, окно 10 замеров): слушатель `TYPE_MAGNETIC_FIELD` в сервисе (SENSOR_DELAY_UI, engineHandler), норма \|B\| = hypot(x,y,z); ожидаемая норма кэшируется вместе со склонением (`fieldStrength`, пересчёт при смене позиции / 60 с). До первого ненулевого ожидания вердикт «достоверно» (мягкая деградация). Бейдж «МАГНИТОМЕТР НЕДОСТОВЕРЕН» + advice с запретом скана/градиента |
+| Залипание fusion (B5/Т3) | `RotationFreezeDetector` (чистый объект): rotation-вектор неподвижен > 8 с (tolerance 1e-4), а акселерометр за то же окно шевелится → `matrixFrozen` (телефон в руках, fusion отдаёт кэш; оба неподвижны — телефон лежит — НЕ залипание). Слушатели `TYPE_MAGNETIC_FIELD` и `TYPE_ACCELEROMETER` в сервисе. Recovery r1 (перерегистрация 9-axis листенера) → r2 (cancel + повторная регистрация через 3 с), rate-limit `FROZEN_RECOVERY_COOLDOWN_MS = 30 с`; **БЕЗ авто-фолбэка на GAME_ROTATION_VECTOR** (C2: game-вектор не привязан к северу — врал бы постоянно; game-режим только вручную). Бейдж «КУРС ЗАЛИП (сенсор отдаёт кэш) — помахайте телефоном» |
+| Склонение | `GeomagneticField.declination` + кэш последнего значения **в NavigatorService** (engine-thread; пересчёт при смене позиции или раз в 60 с); `fieldStrength` кэшируется там же для `MagneticHealth`. Склонение применяется ко ВСЕМ осям одинаково без коэффициентов (корректно для любой горизонтальной проекции) |
 
 Робастность скана (всё проверено тестами): дедуп `packetId` в окне `dedupWindowMs`
 (не «всегда» — плановый пинг раз в 12 с несёт тот же `id`), насыщение-прокол,
@@ -385,7 +393,7 @@ outlier-гейт пассивного окна **по предсказанию �
 >
 > | Поле/вызов | Часы | Имя параметра |
 > |---|---|---|
-> | `AxisHold.lastMs`, gap-watchdog, `onRotationMatrix`/`smoothAzimuth` `nowMs` | монотонные (`event.timestamp/1e6`, elapsedRealtime) | `*ElapsedMs` |
+> | `AxisHold.lastMs`, `AxisHold.axisSwitchedAtMs`, gap-watchdog, рейт-лимит компас-листенера (B5/C3), `RotationFreezeDetector` (`*ChangeMs`, `frozen()`), `onRotationMatrix`/`smoothAzimuth` `nowMs` | монотонные (`event.timestamp/1e6`, elapsedRealtime) | `*ElapsedMs`/`nowMs` |
 > | `engine.setHeading`, `headingLastChangeMs`, `headingLastRxMs`, watchdog `HEADING_*` | wall (`System.currentTimeMillis()`) | `wallClockMs` |
 > | `engine.scanOnHeading`, кольцо Scan360, `rxLatencyOffsetMs` | wall (корреляция с приёмом пакетов) | `tsMs`/`wallClockMs` |
 > | SessionLog, `rawSAtMs`, `lastPositionRxMs`, mount-watchdog | wall (не менять) | — |
@@ -412,11 +420,17 @@ outlier-гейт пассивного окна **по предсказанию �
 - **Компас в сервисе:** сенсор `ROTATION_VECTOR` (`SENSOR_DELAY_UI`) регистрируется с
   `engineHandler` — события приходят на nav-engine, курс живёт пока жив сервис (экран выключен /
   Activity на паузе — `engine.headingDeg` продолжает обновляться, scan-бины копятся,
-  сонификация слышна). Кадр: матрица → склонение (`GeomagneticField` по `engine.own`, кэш с
-  пересчётом при смене позиции или раз в 60 с) → рейт-лимит `HEADING_MIN_INTERVAL_MS = 66 мс` →
-  `AzimuthEstimator.trueAzimuthHeld` (монотонное `nowMs`) → `setHeading` (wall-clock) →
+  сонификация слышна). B5: дополнительно зарегистрированы `TYPE_MAGNETIC_FIELD` (кормит
+  `MagneticHealth`) и `TYPE_ACCELEROMETER` (кормит `RotationFreezeDetector`) — оба тоже на
+  `engineHandler`; снятие всех трёх — в `onDestroy()`. Кадр: матрица → склонение (`GeomagneticField` по `engine.own`, кэш с
+  пересчётом при смене позиции или раз в 60 с; там же кэш `fieldStrength`) → рейт-лимит
+  `HEADING_MIN_INTERVAL_MS = 66 мс` (B5/C3: на МОНОТОННЫХ часах `event.timestamp/1e6`) →
+  `RotationFreezeDetector.updateRotation` (залипание → recovery r1/r2, rate-limit 30 с) →
+  `AzimuthEstimator.trueAzimuthHeld` (монотонное `nowMs`, `magnetOk = !magneticHealth.isUnreliable`) →
+  `setHeading` (wall-clock, `magneticUnreliable`/`matrixFrozen`) →
   `engine.setHeading` + `scanOnHeading` + `_heading.tryEmit` → WebView `LN.setNativeHeading`.
-  Диагностика (BuildConfig.DEBUG): `compass:` каждые 2 с (az, absR8, **projY/projZ**, flat),
+  Диагностика (BuildConfig.DEBUG): `compass:` каждые 2 с (az, absR8, **projY/projZ**, flat,
+  **magNorm, magBad, frozen, azTrusted, axisAge** — B5/Т5),
   `compass-gap` при зазоре событий >500 мс, `heading:` в движке. `SharedFlow(extraBufferCapacity = 8)`.
 - **Watchdog курса (rx vs change):** `headingSilent` — от последнего ПРИЁМА (`headingLastRxMs`,
   >3 с); `headingStale` — от последнего ИЗМЕНЕНИЯ (>8 с) и подавлен silent. Раньше оба считались
@@ -569,9 +583,9 @@ flowchart LR
 
 | Было | Стало |
 |---|---|
-| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | v1: `trueAzimuthHeld()` + гистерезис `0.65…0.75`; **v2 (компас-фикс): проекционный выбор оси `chooseFlatAxisByProjection` (гистерезис ×1.15) + `gripOverride`; legacy — @Deprecated** |
-| Склонение обнуляется при пропадании GPS (прыжок ~11°) | кэш склонения (v1: MainActivity → v2: NavigatorService, пересчёт при смене позиции / 60 с) |
-| `onAccuracyChanged` — заглушка | точность доходит до движка и участвует в `compassUntrusted` |
+| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | v1: `trueAzimuthHeld()` + гистерезис `0.65…0.75`; v2 (компас-фикс): проекционный выбор оси `chooseFlatAxisByProjection` + `gripOverride`; **v3 (B5, лог 22.12): временной гистерезис (порог ×1.5 + удержание 2.5 с + сильный разрыв ×1.7), `azimuthTrusted`, порог 1.15 при !magnetOk (C1)** |
+| Склонение обнуляется при пропадании GPS (прыжок ~11°) | кэш склонения (v1: MainActivity → v2: NavigatorService, пересчёт при смене позиции / 60 с); v3: там же кэш `fieldStrength` для `MagneticHealth` |
+| `onAccuracyChanged` — заглушка | точность доходит до движка и участвует в `compassUntrusted`; **v3 (B5): `acc` признан НЕдостаточным (LineageOS держит 3) — добавлен `MagneticHealth` по нормам поля** |
 | EMA поштучная α = 0.35 (задержка 70–110 с) | `α = 1 − exp(−Δt/τ)`, `τ = 15 с` |
 | `rawS` нет в NavState | `rawS` + `rawSAgeMs` + `relativeBearingDeg`/`relativeSector` |
 | `scanRunPhase` — мёртвый контракт | `"PACED"` во время ведомого обхода |
@@ -596,6 +610,19 @@ flowchart LR
 | `buildRegionCache` — синхронные проходы до ~1.6M px блокировали JS/rAF | Полосы ≤64 строк + `setTimeout(0)`; `cacheCanvas` публикуется целиком |
 | `pushUiState` на КАЖДЫЙ пакет (~80 узлов) | Коалесцирование: маяк сразу, остальные ≤500 мс |
 
+### Закрыто B5 (полевой лог 22.12: ±90° офсеты и залипание) — не повторять:
+
+| Было | Стало |
+|---|---|
+| Ось хвата менялась каждый кадр при дребезже проекций — 44 переключения за сессию, ±90° скачки («восток/запад вместо курсового направления») | Временной гистерезис: порог ×1.5 + удержание 2.5 с; сильный разрыв ×1.7 — немедленно; смена «против текущей оси» без причины запрещена (тест «болтанка»: 12 смен → 0) |
+|Chooser переключался `!prev` при любом ratio ≥ порога (даже если prev уже лучшая ось) | Смена только ПРОТИВ текущей оси: `candidateFlat == prev → prev` |
+| Fusion отдавал идентичные кадры минутами при acc=3 — курс залип молча (watchdog мерял результат, не вход) | `RotationFreezeDetector` (вектор неподвижен >8 с при живом акселерометре) → бейдж + recovery r1/r2 (перерегистрация, cancel+restart; rate-limit 30 с) |
+| Авто-фолбэк на game-сенсор при залипании рассматривался | **Запрещён (C2):** game-вектор не привязан к северу — врал бы постоянно; game-режим только вручную |
+| Заморозка выбора оси при !magnetOk рассматривалась | **Запрещена (C1):** консервировала бы ошибку; порог понижен до 1.15, достоверность — через `magneticUnreliable`/бейдж |
+| `acc=3` (SENSOR_STATUS_HIGH) считался достаточной проверкой магнитометра | `MagneticHealth`: норма поля вне ±20 % от модели ИЛИ std окна > 5 мкТл → `magneticUnreliable` (блокирует ведомый скан и градиент) |
+| Рейт-лимит компас-листенера на wall-clock — NTP-подкрутка могла заморозить поток | Монотонные часы `event.timestamp/1e6` (C3; движковые watchdog'и — отдельной задачей, не тронуты) |
+| Лог `compass:` без данных о магнитометре/залипании | + `magNorm`, `magBad`, `frozen`, `azTrusted`, `axisAge` (Т5) |
+
 ### Закрыто офлайн-пайплайном (фазы 0/1/2/4) — не повторять:
 
 | Было | Стало |
@@ -617,7 +644,7 @@ flowchart LR
 
 | Файл | Что покрывает |
 |---|---|
-| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
+| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride; **B5: болтанка 45°±10° 60 с → 0 смен оси и \|Δaz\|<30°, честная смена не раньше MIN_AXIS_HOLD_MS, сильный разрыв ×1.7 немедленно, деградация магнитометра (порог 1.15, C1), `azimuthTrusted`**, знаки склонения), **MagneticHealth (полоса ±20 %, скачок, провал, шум ±5 %, std>5)**, **RotationFreezeDetector (залипание при живом акселерометре, телефон лежит — не залипание, живой вектор), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
 | [Scan360Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/Scan360Test.kt) | знак фазы (не антипод), неравномерное покрытие, `weightCap`, дедуп по `packetId` при Cadence пинга, `carryover` после abort, счётчики `noHeading`/`rejected`/`saturated`, `solve3`, gate, пассивное окно |
 | [SignalMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SignalMathTest.kt) | `trueSignalDbm` ниже пола, ≈RSSI при высоком SNR, `noiseFloorDbm`, кламп SNR |
 | [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |

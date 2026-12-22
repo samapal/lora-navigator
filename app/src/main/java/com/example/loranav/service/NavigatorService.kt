@@ -397,10 +397,18 @@ class NavigatorService : Service() {
         // C2: снимаем сенсорный листенер ДО отмены scope и остановки потока —
         // иначе кадр может прийти в мёртвый Handler.
         runCatching { rotationSensor?.let { sensorManager?.unregisterListener(compassListener) } }
+        /* B5: снять магнитометр и акселерометр (T2/T3) — иначе поток живёт
+           после сервиса. */
+        runCatching { sensorManager?.unregisterListener(magnetometerListener) }
+        runCatching { accelSensor?.let { sensorManager?.unregisterListener(accelListener) } }
         tickerJob?.cancel()
         stopGps()
         // T1.5: состояние компаса сбрасывается вместе с сервисом.
         axisHold.reset()
+        magneticHealth.reset()
+        freezeDetector.reset()
+        frozenRecoveryCount = 0
+        frozenSinceMs = 0L
         rotationAccuracy = null
         lastRotationFrameElapsedMs = 0L
         /* T3.3.3: освободить ресурсы сонификации и wake-lock вместе с сервисом:
@@ -578,7 +586,9 @@ class NavigatorService : Service() {
         // оси). Не гасим его EMA (τ не трогаем), а КРАТКОВРЕМЕННО ПОМЕЧАЕМ для UI:
         // пользователь видит «ПЕРЕХОД ХВАТА» вместо «сумасшедшей» стрелки.
         val flatBefore = axisHold.flatAxis
-        val deg = AzimuthEstimator.trueAzimuthHeld(matrix, absR8, declination, axisHold, nowMs)
+        val deg = AzimuthEstimator.trueAzimuthHeld(
+            matrix, absR8, declination, axisHold, nowMs, magnetOk = magneticOk,
+        )
         if (axisHold.flatAxis != flatBefore) {
             gripTransitionUntilMs = System.currentTimeMillis() + GRIP_TRANSITION_MS
             Log.w(
@@ -589,7 +599,13 @@ class NavigatorService : Service() {
             )
         }
         lastAbsR8 = absR8
-        setHeading(deg, rotationFusionIsGame, rotationAccuracy)
+        /* B5: проброс достоверности в движок — magneticUnreliable (Т2) и
+           matrixFrozen (Т3)参与 compassUntrusted и бейджей компаса. */
+        setHeading(
+            deg, rotationFusionIsGame, rotationAccuracy,
+            magneticUnreliable = !magneticOk,
+            matrixFrozen = freezeDetector.frozen(nowMs),
+        )
     }
 
     /** B4: |R[8]| последнего кадра компаса (диагностика хвата для UI). */
@@ -634,7 +650,21 @@ class NavigatorService : Service() {
     }
 
     fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
-        engine.setHeading(deg, fusionIsGame, accuracy)
+        setHeading(deg, fusionIsGame, accuracy,
+            magneticUnreliable = !magneticOk,
+            matrixFrozen = false)
+    }
+
+    /** B5: полный вариант с достоверностью магнитометра и залипанием. */
+    fun setHeading(
+        deg: Double,
+        fusionIsGame: Boolean = false,
+        accuracy: Int? = null,
+        magneticUnreliable: Boolean = false,
+        matrixFrozen: Boolean = false,
+    ) {
+        engine.setHeading(deg, fusionIsGame, accuracy,
+            magneticUnreliable = magneticUnreliable, matrixFrozen = matrixFrozen)
         // Кольцо азимута для скана: пакет атрибутируется по heading в момент
         // приёма (интерполяция), поэтому компас должен литься в scan непрерывно.
         // WALL-CLOCK намеренно (кольцо коррелирует с временем приёма пакетов).
@@ -652,6 +682,41 @@ class NavigatorService : Service() {
 
     private var sensorManager: android.hardware.SensorManager? = null
     private var rotationSensor: android.hardware.Sensor? = null
+
+    /** B5/Т2: достоверность магнитометра по нормам поля (чистый объект). */
+    private val magneticHealth = com.example.loranav.core.MagneticHealth()
+
+    /** B5/Т3: детектор залипшей fusion-матрицы (чистый объект). */
+    private val freezeDetector = com.example.loranav.core.RotationFreezeDetector()
+
+    /** B5/Т2: последний замер нормы магнитного поля, мкТл (для лога). */
+    @Volatile
+    private var lastMagNormUtl: Double = Double.NaN
+
+    /** B5/Т2: ожидаемая норма поля по модели WMM, мкТл (кэш, как declination). */
+    private var expectedFieldUtl: Double = 0.0
+
+    /** B5/Т3: счётчик попыток recovery от залипания, не чаще R1/R2. */
+    private var frozenRecoveryCount = 0
+    private var frozenRecoveryAtMs = 0L
+    private var frozenSinceMs = 0L
+
+    /** B5/Т3: последний кадр акселерометра — «доказательство», что телефон в руках. */
+    private val accelListener = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(event: android.hardware.SensorEvent) {
+            if (event.sensor.type != android.hardware.Sensor.TYPE_ACCELEROMETER) return
+            val nowMs = event.timestamp / 1_000_000
+            freezeDetector.updateAccel(event.values.copyOf(), nowMs)
+        }
+
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+    }
+
+    private var accelSensor: android.hardware.Sensor? = null
+
+    /** B5/Т2: живой ли магнитометр (инверсия вердикта MagneticHealth). */
+    @Volatile
+    private var magneticOk: Boolean = true
 
     /** Тип сенсораизвестен до bind: MainActivity передаёт заранее (legacy-API). */
     @Volatile
@@ -672,11 +737,27 @@ class NavigatorService : Service() {
             val declination = compassDeclination()
             val absR8 = kotlin.math.abs(matrix[8])
             val nowWall = System.currentTimeMillis()
-            if (nowWall - lastCompassFeedMs < HEADING_MIN_INTERVAL_MS) return
-            lastCompassFeedMs = nowWall
-            /* Таблица часов: frameElapsed — МONOТОННОЕ (event.timestamp),
-               идёт в AxisHold/EMA/gap-watchdog. Рейт-лимит и логи — wall. */
+            /* Таблица часов: frameElapsed — МONOТОННОЕ (event.timestamp).
+               B5/C3: рейт-лимит и gap-watchdog переведены на монотонные
+               часы — NTP-подкрутка wall-clock больше не может ни заморозить
+               поток, ни сорвать зазоры. Логи — wall. */
             val frameElapsed = event.timestamp / 1_000_000
+            if (frameElapsed - lastCompassFeedMs < HEADING_MIN_INTERVAL_MS) return
+            lastCompassFeedMs = frameElapsed
+            /* B5/Т3: кормим детектор залипания; живые кадры — признак
+               восстановления (счётчик recovery сбрасывается). */
+            val frozen = freezeDetector.updateRotation(event.values.copyOf(), frameElapsed)
+            if (frozen) {
+                if (frozenSinceMs == 0L) frozenSinceMs = frameElapsed
+                handleFrozenCompass(frameElapsed)
+            } else {
+                if (frozenSinceMs != 0L) {
+                    Log.w(TAG, "compass: fusion ожил после залипания — восстановление")
+                    frozenSinceMs = 0L
+                    frozenRecoveryCount = 0
+                    freezeDetector.reset()
+                }
+            }
             if (lastFrameElapsedForGap != 0L &&
                 frameElapsed - lastFrameElapsedForGap > COMPASS_GAP_LOG_MS
             ) {
@@ -692,7 +773,11 @@ class NavigatorService : Service() {
                         "absR8=${"%.2f".format(absR8)} " +
                         "projY=${"%.2f".format(axisHold.projY)} projZ=${"%.2f".format(axisHold.projZ)} " +
                         "flat=${axisHold.flatAxis} game=$rotationFusionIsGame " +
-                        "acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)}",
+                        "acc=${rotationAccuracy ?: "n/a"} decl=${"%.1f".format(declination)} " +
+                        "magNorm=${if (lastMagNormUtl.isNaN()) "n/a" else "%.1f".format(lastMagNormUtl)} " +
+                        "magBad=${!magneticOk} frozen=$frozen " +
+                        "azTrusted=${axisHold.azimuthTrusted} " +
+                        "axisAge=${frameElapsed - axisHold.axisSwitchedAtMs}",
                 )
             }
         }
@@ -719,7 +804,81 @@ class NavigatorService : Service() {
         fusionIsGameHint?.let { rotationFusionIsGame = it }
         // C2: доставляем события НА engineHandler — без перехвата на main.
         sm.registerListener(compassListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
-        Log.i(TAG, "compass: слушатель зарегистрирован на nav-engine (${sensor.type})")
+        /* B5/Т2: магнитометр — норма поля для MagneticHealth (деградация
+           по данным, т.к. SENSOR_STATUS на LineageOS застревает в 3). */
+        sm.getDefaultSensor(android.hardware.Sensor.TYPE_MAGNETIC_FIELD)?.let { mag ->
+            sm.registerListener(magnetometerListener, mag, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
+        }
+        /* B5/Т3: акселерометр — «доказательство», что телефон в руках,
+           для детектора залипшей fusion-матрицы. */
+        accelSensor = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+        accelSensor?.let { accel ->
+            sm.registerListener(accelListener, accel, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
+        }
+        Log.i(TAG, "compass: слушатели зарегистрированы на nav-engine (fusion=${sensor.type}, mag+accel)")
+    }
+
+    /** B5/Т2: слушатель магнитометра — норма |B| кормит MagneticHealth. */
+    private val magnetometerListener = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(event: android.hardware.SensorEvent) {
+            if (event.sensor.type != android.hardware.Sensor.TYPE_MAGNETIC_FIELD) return
+            val v = event.values
+            val norm = kotlin.math.sqrt(
+                (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).toDouble(),
+            )
+            lastMagNormUtl = norm
+            magneticHealth.update(norm, expectedFieldUtl)
+            magneticOk = !magneticHealth.isUnreliable
+        }
+
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+    }
+
+    /**
+     * B5/Т3: recovery от залипшей fusion-матрицы (C2: БЕЗ авто-фолбэка на
+     * game-сенсор — game-вектор не привязан к северу и врал бы постоянно,
+     * тогда как залипание间歇но). Эскалация:
+     *  r1 — перерегистрация 9-axis листенера (оживляет HAL на Xiaomi);
+     *  r2 — cancel + повторная регистрация через 3 с (свежая подписка).
+     * Rate-limit: не чаще FROZEN_RECOVERY_COOLDOWN_MS. game-режим — только
+     * явной командой пользователя.
+     */
+    private fun handleFrozenCompass(nowMs: Long) {
+        if (nowMs - frozenRecoveryAtMs < FROZEN_RECOVERY_COOLDOWN_MS) return
+        frozenRecoveryAtMs = nowMs
+        frozenRecoveryCount++
+        val sm = sensorManager ?: return
+        val sensor = rotationSensor ?: return
+        when (frozenRecoveryCount) {
+            1 -> {
+                Log.w(TAG, "compass: залипание fusion — recovery r1 (перерегистрация)")
+                runCatching {
+                    sm.unregisterListener(compassListener)
+                    sm.registerListener(
+                        compassListener, sensor,
+                        android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler,
+                    )
+                }.onFailure { Log.w(TAG, "compass: recovery r1 провалился: ${it.message}") }
+            }
+            2 -> {
+                Log.w(TAG, "compass: залипание fusion — recovery r2 (cancel + повторная регистрация)")
+                runCatching {
+                    sm.unregisterListener(compassListener)
+                }
+                scope.launch {
+                    kotlinx.coroutines.delay(FROZEN_RECOVERY_RETRY_MS)
+                    runCatching {
+                        sm.registerListener(
+                            compassListener, sensor,
+                            android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler,
+                        )
+                    }.onFailure { Log.w(TAG, "compass: recovery r2 провалился: ${it.message}") }
+                }
+            }
+            else -> {
+                Log.w(TAG, "compass: залипание fusion продолжается (r$frozenRecoveryCount); game-режим только вручную")
+            }
+        }
     }
 
     /** Кэш склонения: пересчёт при смене позиции или раз в 60 с (wall-время). */
@@ -738,13 +897,16 @@ class NavigatorService : Service() {
         val moved = pos != null && (pos.lat != declCacheLat || pos.lon != declCacheLon)
         if (pos == null) return declValue // фикс пропал — держим последний
         if (!moved && !stale) return declValue
-        val d = runCatching {
+        val gf = runCatching {
             android.hardware.GeomagneticField(
                 pos.lat.toFloat(), pos.lon.toFloat(), 0f, now,
-            ).declination.toDouble()
+            )
         }.getOrNull()
-        if (d != null) {
-            declValue = d
+        if (gf != null) {
+            declValue = gf.declination.toDouble()
+            /* B5/Т2: ожидаемая норма поля — для MagneticHealth (деградация
+               магнитометра по данным). Пересчёт тот же: смена позиции/60 с. */
+            expectedFieldUtl = gf.fieldStrength.toDouble()
             declCacheLat = pos.lat
             declCacheLon = pos.lon
             declComputedAtMs = now
@@ -1510,5 +1672,11 @@ class NavigatorService : Service() {
 
         /** C2: возраст кэша магнитного склонения до пересчёта, мс. */
         private const val DECLINATION_REFRESH_MS = 60_000L
+
+        /** B5/Т3: rate-limit recovery от залипания fusion, мс. */
+        private const val FROZEN_RECOVERY_COOLDOWN_MS = 30_000L
+
+        /** B5/Т3: задержка повторной регистрации в recovery r2, мс. */
+        private const val FROZEN_RECOVERY_RETRY_MS = 3_000L
     }
 }

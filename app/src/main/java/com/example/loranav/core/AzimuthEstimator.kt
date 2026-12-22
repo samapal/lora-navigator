@@ -81,7 +81,40 @@ object AzimuthEstimator {
      * 1.15 ≈ 8% запас: дребезг ±5–10% на наклоне ~45° ось не роняет, но
      * уверенный хват меняет её сразу.
      */
-    const val PROJECTION_HYSTERESIS = 1.15
+    const val PROJECTION_HYSTERESIS = 1.5
+
+    /**
+     * B5/C1: пониженный порог для режима деградации магнитометра
+     * (`magnetOk = false`). При плохом магнитометре обе оси азимутально
+     * плохи, поэтому живая смена оси (с прежним порогом 1.15) лучше
+     * консервации ошибки: заморозка оси удерживала бы ВОЗМОЖНО неверную
+     * ось всю длительность деградации. Валидность азимута при этом
+     * обеспечивает magneticUnreliable в движке (бейдж/запрет скана),
+     * а не заморозка выбора оси.
+     */
+    const val PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15
+
+    /**
+     * B5: порог «достоверной» смены хвата — проекции различаются в этом
+     * раза больше. Только такой разрыв разрешает сменить ось ДО истечения
+     * [MIN_AXIS_HOLD_MS] (человек действительно поменял положение тела,
+     * а не шумит на наклоне ~45°). 1.7 ≈ тангаж <30° или >60°.
+     */
+    const val STRONG_AXIS_RATIO = 1.7
+
+    /**
+     * B5: минимальное время удержания выбранной оси, мс. Внутри окна
+     * переключение запрещено, если проекции не разошлись в [STRONG_AXIS_RATIO]
+     * раз. Цена — до 2.5 с задержки на честной смене хвата; выгода —
+     * исчезают серии переключений, дающие ±90° офсеты.
+     */
+    const val MIN_AXIS_HOLD_MS = 2_500L
+
+    /**
+     * B5: проекция выбранной оси меньше этого — горизонтальное направление
+     * оси не определено, азимут — шум ([AxisHold.azimuthTrusted] = false).
+     */
+    const val MIN_AXIS_PROJECTION = 0.3
 
     /** Разрыв потока азимута, мс: после — сглаживание не применяется. */
     const val RESET_GAP_MS = 1_500L
@@ -125,17 +158,32 @@ object AzimuthEstimator {
         hold: AxisHold,
         nowMs: Long,
         emaTauMs: Double = 300.0,
+        magnetOk: Boolean = true,
     ): Double {
         /* B1: выбор оси — по величине горизонтальных проекций осей корпуса,
            а не по |R[8]| (косинусу наклона). absR8 остаётся параметром для
-           логов/совместимости и в выборе больше не участвует. */
+           логов/совместимости и в выборе больше не участвует.
+           B5: chooser получил монотонные часы, время последней смены оси
+           и признак живого магнитометра (C1: при !magnetOk порог НЕ
+           замирает, а снижается — заморозка оси консервировала бы ошибку). */
         val projY = kotlin.math.hypot(rotationMatrix[1].toDouble(), rotationMatrix[4].toDouble())
         val projZ = kotlin.math.hypot(rotationMatrix[2].toDouble(), rotationMatrix[5].toDouble())
-        val flat = hold.gripOverride ?: chooseFlatAxisByProjection(projY, projZ, hold.flatAxis)
-        hold.flatAxis = flat
+        val chosen = hold.gripOverride ?: chooseFlatAxisByProjection(
+            projY, projZ, hold.flatAxis, nowMs, hold.axisSwitchedAtMs, magnetOk,
+        )
+        if (chosen != hold.flatAxis && hold.gripOverride == null) {
+            hold.axisSwitchedAtMs = nowMs
+        }
+        /* B5: gripOverride — решение пользователя, но азимут при вырожденной
+           проекции выбранной оси ВСЁ РАВНО недостоверен: флаг считаем
+           независимо от источника выбора оси, иначе «ХВАТ: плоский» при
+           телефоне вертикально рисовал бы достоверную стрелку из шума. */
+        hold.flatAxis = chosen
         hold.projY = projY
         hold.projZ = projZ
-        val az = if (flat) flatAxisAzimuth(rotationMatrix, declinationDeg)
+        val chosenProj = if (chosen) projY else projZ
+        hold.azimuthTrusted = chosenProj >= MIN_AXIS_PROJECTION
+        val az = if (chosen) flatAxisAzimuth(rotationMatrix, declinationDeg)
         else verticalAxisAzimuth(rotationMatrix, declinationDeg)
         return smoothAzimuth(az, hold, nowMs, emaTauMs)
     }
@@ -155,12 +203,45 @@ object AzimuthEstimator {
      * плохи и гистерезис 0.65–0.75 мог удержать неверную — полевой офсет
      * ~45–90°).
      *
+     * B5 (главная полевая правка 22.12): добавлены ВРЕМЕННОВОЙ гистерезис
+     * и порог сильного разрыва. Раньше ось могла сменяться каждый кадр —
+     * 44 переключения за сессию с ±90° скачками. Теперь:
+     *  - ratio ≥ [STRONG_AXIS_RATIO] — смена НЕМЕДЛЕННАЯ (реально сменился хват);
+     *  - ratio ≥ порог (1.5, либо 1.15 при !magnetOk — C1) И ось удержана
+     *    дольше [MIN_AXIS_HOLD_MS] — смена разрешена;
+     *  - иначе — держим prev.
+     *
+     * @param projY горизонтальная проекция оси +Y корпуса
+     * @param projZ горизонтальная проекция оси −Z корпуса
+     * @param prev текущая ось (true — плоский хват +Y)
+     * @param nowMs монотонные часы события
+     * @param axisSwitchedAtMs монотонные часы последней смены оси (0 — не было)
+     * @param magnetOk жив ли магнитометр (C1: !magnetOk → порог ниже, а не заморозка)
      * @return true — горизонтальный хват (ось +Y)
      */
-    fun chooseFlatAxisByProjection(projY: Double, projZ: Double, prev: Boolean): Boolean = when {
-        projY > projZ * PROJECTION_HYSTERESIS -> true
-        projZ > projY * PROJECTION_HYSTERESIS -> false
-        else -> prev
+    fun chooseFlatAxisByProjection(
+        projY: Double,
+        projZ: Double,
+        prev: Boolean,
+        nowMs: Long = 0L,
+        axisSwitchedAtMs: Long = 0L,
+        magnetOk: Boolean = true,
+    ): Boolean {
+        val ratio = maxOf(projY, projZ) / maxOf(minOf(projY, projZ), 1e-6)
+        val threshold =
+            if (magnetOk) PROJECTION_HYSTERESIS else PROJECTION_HYSTERESIS_MAGNET_DEGRADED
+        /* B5: смена возможна только ПРОТИВ текущей оси — «ratio ≥ порог»
+           сам по себе не говорит, КАКАЯ ось лучше. Ошибка «!prev вместо
+           prev» давала переключение каждый кадр при ratio < 1 (болтанка
+           45°: 12 смен вместо 0) — полевой регресс. */
+        val candidateFlat = projY > projZ
+        if (candidateFlat == prev) return prev // текущая ось уже лучшая
+        return when {
+            ratio >= STRONG_AXIS_RATIO -> !prev
+            ratio >= threshold ->
+                if (nowMs - axisSwitchedAtMs >= MIN_AXIS_HOLD_MS) !prev else prev
+            else -> prev
+        }
     }
 
     /**
@@ -292,11 +373,29 @@ object AzimuthEstimator {
         /** Буфер сырых азимутов для median-of-3 (B3). */
         val rawBuffer: ArrayDeque<Double> = ArrayDeque()
 
+        /**
+         * B5: монотонные часы (elapsedRealtime) последней смены выбранной
+         * оси; 0 — смены не было. Используется временным гистерезисом
+         * [chooseFlatAxisByProjection]: внутри [MIN_AXIS_HOLD_MS] ось не
+         * меняется, если проекции не разошлись в [STRONG_AXIS_RATIO] раз.
+         */
+        var axisSwitchedAtMs: Long = 0L
+
+        /**
+         * B5: достоверен ли текущий азимут — горизонтальная проекция
+         * выбранной оси ≥ [MIN_AXIS_PROJECTION]. Ложь, когда atan2 считает
+         * почти вырожденную проекцию (ось почти вертикальна для хвата).
+         * Читается сервисом для лога и проброса недостоверности в UI.
+         */
+        var azimuthTrusted: Boolean = true
+
         fun reset() {
             flatAxis = true
             smoothedDeg = null
             lastMs = 0L
             rawBuffer.clear()
+            axisSwitchedAtMs = 0L
+            azimuthTrusted = true
         }
     }
 }

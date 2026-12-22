@@ -88,6 +88,21 @@ class NavigatorEngine {
         private set
 
     /**
+     * B5/Т2: магнитометр деградировал ПО ДАННЫМ (норма поля вне ±20 % от
+     * модели либо «шумит»std окна) — MagneticHealth в сервисе.
+     * SENSOR_STATUS на Xiaomi/LineageOS застревает в 3 и не ловит это.
+     */
+    var magneticUnreliable: Boolean = false
+        private set
+
+    /**
+     * B5/Т3: fusion-сенсор отдаёт закэшированный кадр (rotation-вектор
+     * неподвижен, акселерометр живой) — RotationFreezeDetector в сервисе.
+     */
+    var matrixFrozen: Boolean = false
+        private set
+
+    /**
      * G: момент последнего ИЗМЕНЕНИЯ [headingAccuracy], мс; 0 — система точность
      * не сообщала ни разу. Нужен, чтобы отличать «калибровка помогла, бейдж
      * погас» от «после калибровки точность залипла в LOW»: без этого
@@ -135,10 +150,13 @@ class NavigatorEngine {
         get() = headingLastRxMs > 0 &&
             System.currentTimeMillis() - headingLastRxMs > HEADING_SILENT_MS
 
-    /** Курсу нельзя верить: нет магнитометра ИЛИ точность ниже порога. */
+    /** Курсу нельзя верить: нет магнитометра ИЛИ точность ниже порога
+     *  ИЛИ деградация магнитометра по данным (B5) ИЛИ залипание fusion. */
     val compassUntrusted: Boolean
         get() = headingFusionUnreliable ||
-            (headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN)
+            (headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN) ||
+            magneticUnreliable ||
+            matrixFrozen
 
     /** Трекер лучей сканов: оценка координат пересечением (RayFix). */
     val rayFix = RayFix.Tracker()
@@ -320,6 +338,9 @@ class NavigatorEngine {
      */
     private fun compassNoteForUi(): String? = when {
         headingFusionUnreliable -> "КОМПАС БЕЗ МАГНИТОМЕТРА"
+        matrixFrozen -> "КУРС ЗАЛИП (сенсор отдаёт кэш) — помахайте телефоном"
+        magneticUnreliable -> "МАГНИТОМЕТР НЕДОСТОВЕРЕН — отойдите от металла/авто, " +
+            "восьмёрка 30 с"
         compassUntrusted -> "КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}) — " +
             "восьмёрка 30 с, отойдите от металла/авто/радио"
         headingSilent -> "ПОТОК КОМПАСА ОСТАНОВИЛСЯ"
@@ -657,11 +678,15 @@ class NavigatorEngine {
         fusionIsGame: Boolean = false,
         accuracy: Int? = null,
         wallClockMs: Long = System.currentTimeMillis(),
+        magneticUnreliable: Boolean = false,
+        matrixFrozen: Boolean = false,
     ) {
         val now = wallClockMs
         val prev = headingDeg
         headingDeg = deg
         headingFusionUnreliable = fusionIsGame
+        this.magneticUnreliable = magneticUnreliable
+        this.matrixFrozen = matrixFrozen
         accuracy?.let {
         // G: фиксируем момент смены точности — для «не залипает ли LOW после
         // калибровки». Кадры setHeading идут 15 Гц; logcat шуметь не должен,
@@ -1946,6 +1971,14 @@ class NavigatorEngine {
         val compassNote = when {
             headingFusionUnreliable ->
                 " [КОМПАС БЕЗ МАГНИТОМЕТРА: курс не привязан к северу — пеленг ведёт нельзя, " +
+                    "ориентируйтесь по бинам живого круга и по росту сигнала]"
+            matrixFrozen ->
+                " [КУРС ЗАЛИП (сенсор отдаёт кэш): помахайте телефоном; " +
+                    "ведомый скан и пеленг по градиенту ЗАПРЕЩЕНЫ — " +
+                    "ориентируйтесь по бинам живого круга и по росту сигнала]"
+            magneticUnreliable ->
+                " [МАГНИТОМЕТР НЕДОСТОВЕРЕН: норма поля отклоняется от модели — отойдите от металла, авто и радио, " +
+                    "восьмёрка 30 секунд; ведомый скан и пеленг по градиенту ЗАПРЕЩЕНЫ — " +
                     "ориентируйтесь по бинам живого круга и по росту сигнала]"
             compassUntrusted ->
                 " [КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}): " +

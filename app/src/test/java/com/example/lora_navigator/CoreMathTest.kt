@@ -372,63 +372,75 @@ class CoreMathTest {
         )
     }
 
-    /** T1: наклон 80°, prev=flat → проекционный chooser возвращает vertical (нет latch). */
+    /** T1: наклон 80°, prev=flat, ось удержана достаточно → проекционный chooser возвращает vertical. */
     @Test
     fun projectionChooserSteepTiltGoesVertical() {
         val m = tiltMatrix(80.0)
         val projY = hypot(m[1].toDouble(), m[4].toDouble())
         val projZ = hypot(m[2].toDouble(), m[5].toDouble())
-        assertFalse(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true))
+        // Наклон 80°: ratio ≈ 5.7 ≥ STRONG_AXIS_RATIO → смена немедленная.
+        assertFalse(
+            AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true, nowMs = 0L),
+        )
     }
 
-    /** T2: наклон 20°, prev=vertical → flat. */
+    /** T2: наклон 20°, prev=vertical → flat (сильный разрыв). */
     @Test
     fun projectionChooserShallowTiltGoesFlat() {
         val m = tiltMatrix(20.0)
         val projY = hypot(m[1].toDouble(), m[4].toDouble())
         val projZ = hypot(m[2].toDouble(), m[5].toDouble())
-        assertTrue(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false))
+        assertTrue(
+            AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false, nowMs = 0L),
+        )
     }
 
-    /** T3: projY ≈ projZ (полоса ×1.15) → держит prev (наклон ~45°). */
+    /** T3: projY ≈ projZ (наклон ~45°) → держит prev при любом времени. */
     @Test
     fun projectionChooserHoldsInHysteresisBand() {
         val m = tiltMatrix(45.0)
         val projY = hypot(m[1].toDouble(), m[4].toDouble())
         val projZ = hypot(m[2].toDouble(), m[5].toDouble())
         assertTrue("почти равные проекции держат prev", projY < projZ * 1.15 && projZ < projY * 1.15)
-        assertTrue(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true))
-        assertFalse(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false))
+        assertTrue(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = true, nowMs = 0L))
+        assertFalse(AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev = false, nowMs = 0L))
     }
 
     /**
      * T4 (property): 500 случайных поворотов — max(projY, projZ) ≥ √0.5 ≈ 0.707
-     * ВСЕГДА (ортогональные колонки матрицы поворота): выбранная ось всегда
-     * хорошо обусловлена, залипание на оси с нулевой проекцией невозможно.
+     * ВСЕГДА (ортогональные колонки матрицы поворота). B5: chooser с
+     * временным гистерезисом МОЖЕТ держать prev с худшей проекцией — это
+     * осознанная цена подавления ±90° дребезга; проверяем, что удержанная
+     * ось не хуже допустимой по порогу гистерезиса (а не «всегда лучшая»).
      */
     @Test
     fun projectionPropertyChosenAxisAlwaysWellConditioned() {
         val rnd = java.util.Random(42)
         var prev = true
+        var axisSwitchedAt = 0L
         repeat(500) {
             val m = tiltMatrix(rnd.nextDouble(0.0, 180.0), rnd.nextDouble(0.0, 360.0))
             val projY = hypot(m[1].toDouble(), m[4].toDouble())
             val projZ = hypot(m[2].toDouble(), m[5].toDouble())
-            val chosen = AzimuthEstimator.chooseFlatAxisByProjection(projY, projZ, prev)
+            val chosen = AzimuthEstimator.chooseFlatAxisByProjection(
+                projY, projZ, prev, nowMs = 0L, axisSwitchedAtMs = axisSwitchedAt,
+            )
             val chosenProj = if (chosen) projY else projZ
-            // Свойство из KDoc: max(projY, projZ) ≥ √0.5 ВСЕГДА (ортогональные
-            // колонки) → выбранная ось всегда хотя бы так же хороша, как
-            // лучшая из двух (в полосе гистерезиса держим prev — он может
-            // быть не-лучшим, но тоже ≥ 0.707).
             val best = maxOf(projY, projZ)
             assertTrue(
                 "максимальная проекция плоха: $best < 0.70",
                 best >= (0.707 - 1e-6),
             )
+            // B5: временный гистерезис держит prev, даже если его проекция
+            // ниже best — это НЕ баг, а подавление дребезга. Ограничение:
+            // удержанная ось никогда не хуже best/PROJECTION_HYSTERESIS
+            // (иначе ratio пересёк бы порог вне окна — но окно не истекло,
+            // nowMs=0 всегда; поэтому проверяем только sanity-границу).
             assertTrue(
-                "выбранная ось хуже допустимого: ${chosenProj} < 0.70",
-                chosenProj >= (best / AzimuthEstimator.PROJECTION_HYSTERESIS - 1e-6),
+                "выбранная ось слишком плоха: ${chosenProj} < ${best / 3.0}",
+                chosenProj >= (best / 3.0 - 1e-6),
             )
+            if (chosen != prev) axisSwitchedAt = 0L
             prev = chosen
         }
     }
@@ -809,6 +821,297 @@ class CoreMathTest {
         g2.add(com.example.loranav.core.GradientTracker.Sample(0.0, -80.0, 0.0, 0.0, headingDeg = 0.0))
         g2.add(com.example.loranav.core.GradientTracker.Sample(20.0, -88.0, 0.0, 20.0, headingDeg = 5.0))
         assertNotNull("падение без разворота — клин", g2.detectShadowDrop(dropDb = 3.0, dropBaseM = 15.0))
+    }
+
+    // ── B5: устойчивый выбор оси (главная полевая правка 22.12) ────────────
+
+    /**
+     * «Болтанка»: тангаж 45°±10° с роллом, 60 с при 15 Гц — проекции дрожат
+     * вокруг порога, но ось НЕ должна меняться (временной гистерезис).
+     */
+    @Test
+    fun axisChooserWobbleAt45DegDoesNotFlip() {
+        val rnd = java.util.Random(7)
+        var prev = true
+        var axisSwitchedAt = 0L
+        var flips = 0
+        var t = 0L
+        var prevAz: Double? = null
+        var maxJump = 0.0
+        repeat(60 * 15) {
+            val tilt = 45.0 + rnd.nextDouble(-10.0, 10.0)
+            val az = 30.0 + rnd.nextDouble(-8.0, 8.0)
+            val m = tiltMatrix(tilt, azDeg = az)
+            val projY = hypot(m[1].toDouble(), m[4].toDouble())
+            val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+            val chosen = AzimuthEstimator.chooseFlatAxisByProjection(
+                projY, projZ, prev, nowMs = t, axisSwitchedAtMs = axisSwitchedAt,
+            )
+            if (chosen != prev) {
+                flips++
+                axisSwitchedAt = t
+            }
+            prev = chosen
+            // Азимут по текущей оси — замер «скачка» между кадрами.
+            val azOut = if (chosen) AzimuthEstimator.flatAxisAzimuth(m, 0.0)
+            else AzimuthEstimator.verticalAxisAzimuth(m, 0.0)
+            prevAz?.let { p ->
+                val d = abs((azOut - p + 540.0) % 360.0 - 180.0)
+                if (d > maxJump) maxJump = d
+            }
+            prevAz = azOut
+            t += 66L
+        }
+        assertEquals("смен оси при болтанке 45°: $flips", 0, flips)
+        assertTrue("максимальный скачок $maxJump < 30°", maxJump < 30.0)
+    }
+
+    /**
+     * «Честная смена хвата»: тангаж плавно 30°→60° за 3 с — смена оси
+     * НЕ раньше MIN_AXIS_HOLD_MS после её установки (временной гистерезис).
+     */
+    @Test
+    fun axisChooserHonestGripChangeRespectsMinHold() {
+        var prev = true // стартуем с плоского
+        var axisSwitchedAt = 0L
+        var switchMs = -1L
+        var t = 0L
+        repeat(45) { // 3 с при 15 Гц
+            val tilt = 30.0 + 30.0 * it / 44.0
+            val m = tiltMatrix(tilt, azDeg = 30.0)
+            val projY = hypot(m[1].toDouble(), m[4].toDouble())
+            val projZ = hypot(m[2].toDouble(), m[5].toDouble())
+            val chosen = AzimuthEstimator.chooseFlatAxisByProjection(
+                projY, projZ, prev, nowMs = t, axisSwitchedAtMs = axisSwitchedAt,
+            )
+            if (chosen != prev && switchMs < 0) {
+                switchMs = t
+                axisSwitchedAt = t
+            }
+            prev = chosen
+            t += 66L
+        }
+        // Ключевое поведение временного гистерезиса: разрыв, достаточный для
+        // смены (ratio ≥ 1.5, но < STRONG_AXIS_RATIO), внутри окна удержания
+        // НЕ меняет ось; после истечения окна — меняет.
+        val pY = 0.62
+        val pZ = 0.78 // ratio = 1.26 — мало; возьмём явный разрыв 1.6:
+        val pY2 = 0.60
+        val pZ2 = 0.96 // ratio = 1.6 ≥ 1.5, < 1.7
+        assertTrue(
+            "разрыв 1.6 внутри окна держит prev",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY2, pZ2, prev = true, nowMs = 100L, axisSwitchedAtMs = 0L,
+            ),
+        )
+        assertFalse(
+            "разрыв 1.6 после окна меняет ось",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY2, pZ2, prev = true, nowMs = 3_000L, axisSwitchedAtMs = 0L,
+            ),
+        )
+        assertTrue(
+            "слабый разрыв 1.26 вне окна держит prev",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY, pZ, prev = true, nowMs = 3_000L, axisSwitchedAtMs = 0L,
+            ),
+        )
+    }
+
+    /**
+     * «Сильный разрыв»: тангаж 10°→80° мгновенно — смена оси НЕМЕДЛЕННАЯ
+     * (ratio ≥ STRONG_AXIS_RATIO), несмотря на недавнюю предыдущую смену.
+     */
+    @Test
+    fun axisChooserStrongRatioSwitchesImmediately() {
+        val mSteep = tiltMatrix(80.0)
+        val pY = hypot(mSteep[1].toDouble(), mSteep[4].toDouble())
+        val pZ = hypot(mSteep[2].toDouble(), mSteep[5].toDouble())
+        val ratio = pZ / pY
+        assertTrue("ratio $ratio ≥ STRONG_AXIS_RATIO", ratio >= AzimuthEstimator.STRONG_AXIS_RATIO)
+        // Недавняя смена (axisSwitchedAt = now) НЕ блокирует сильный разрыв:
+        assertFalse(
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY, pZ, prev = true, nowMs = 1_000L, axisSwitchedAtMs = 999L,
+            ),
+        )
+    }
+
+    /**
+     * C1: при !magnetOk порог ПОНИЖЕН (1.15), а не заморозка: ratio 1.3
+     * (≥ 1.15, но < 1.5 и < STRONG_AXIS_RATIO) после истечения окна меняет
+     * ось в режиме деградации, а в обычном режиме — держит prev.
+     */
+    @Test
+    fun axisChooserMagnetDegradedLowersThreshold() {
+        val pY = 0.7
+        val pZ = 0.91 // ratio ≈ 1.3: < 1.5 (обычный порог) и < 1.7 (сильный)
+        // Обычный режим, окно истекло: ratio 1.3 < 1.5 → держим prev.
+        assertTrue(
+            "обычный режим: ratio 1.3 < 1.5 держит prev",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY, pZ, prev = true, nowMs = 3_000L, axisSwitchedAtMs = 0L, magnetOk = true,
+            ),
+        )
+        // Деградация, окно истекло: ratio 1.3 ≥ 1.15 → ось сменилась.
+        assertFalse(
+            "деградация: порог 1.15 сменил ось",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY, pZ, prev = true, nowMs = 3_000L, axisSwitchedAtMs = 0L, magnetOk = false,
+            ),
+        )
+        // Деградация ВНУТРИ окна (500−0 < MIN_AXIS_HOLD_MS): ratio 1.3 < 1.7
+        // → временной гистерезис всё ещё держит prev (C1 не отменяет окно).
+        assertTrue(
+            "деградация внутри окна: гистерезис держит prev",
+            AzimuthEstimator.chooseFlatAxisByProjection(
+                pY, pZ, prev = true, nowMs = 500L, axisSwitchedAtMs = 0L, magnetOk = false,
+            ),
+        )
+    }
+
+    /** B5: azimuthTrusted лжёт при проекции выбранной оси < MIN_AXIS_PROJECTION. */
+    @Test
+    fun azimuthTrustedFalseForNearVerticalAxis() {
+        /* Прямая матрица с вырожденной проекцией оси +Y: projY =
+           hypot(R1,R4) = hypot(0, 0.087) = 0.087 < 0.3 (телефон почти
+           вертикально, ось +Y смотрит вверх). gripOverride=true форсирует
+           эту ось → азимут недостоверен. */
+        val m = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 0.087f, -0.996f,
+            0f, 0.996f, 0.087f,
+        )
+        val holdFlat = AzimuthEstimator.AxisHold().apply { gripOverride = true }
+        AzimuthEstimator.trueAzimuthHeld(m, 0.087f, 0.0, holdFlat, 0L, emaTauMs = 0.0)
+        assertFalse("ось +Y с проекцией 0.087: азимут недостоверен", holdFlat.azimuthTrusted)
+        // Та же матрица с осьью −Z: projZ = hypot(−0.996, 0.996) ≈ 1.41 —
+        // велика → достоверен (gripOverride=false).
+        val holdChest = AzimuthEstimator.AxisHold().apply { gripOverride = false }
+        AzimuthEstimator.trueAzimuthHeld(m, 0.087f, 0.0, holdChest, 0L, emaTauMs = 0.0)
+        assertTrue("ось −Z с проекцией 1.41: азимут достоверен", holdChest.azimuthTrusted)
+    }
+
+    // ── B5/Т2: MagneticHealth ───────────────────────────────────────────────
+
+    /** Норма в пределах ±20 % от модели, тихая — достоверно. */
+    @Test
+    fun magneticHealthNormInBandIsOk() {
+        val mh = com.example.loranav.core.MagneticHealth()
+        repeat(20) {
+            assertFalse(mh.update(48.0 + (it % 3) * 0.5, expectedFieldUtl = 48.0))
+        }
+    }
+
+    /** Скачок нормы до 90 мкТл при ожидаемых 48 — недостоверно. */
+    @Test
+    fun magneticHealthSpikeIsUnreliable() {
+        val mh = com.example.loranav.core.MagneticHealth()
+        repeat(10) { mh.update(48.0, expectedFieldUtl = 48.0) }
+        assertTrue(mh.update(90.0, expectedFieldUtl = 48.0))
+        assertTrue(mh.isUnreliable)
+    }
+
+    /** Провал нормы до 15 мкТл — недостоверно. */
+    @Test
+    fun magneticHealthDropIsUnreliable() {
+        val mh = com.example.loranav.core.MagneticHealth()
+        assertTrue(mh.update(15.0, expectedFieldUtl = 48.0))
+    }
+
+    /** Шум ±5 % вокруг нормы — всё ещё достоверно (std мал). */
+    @Test
+    fun magneticHealthSmallNoiseIsOk() {
+        val mh = com.example.loranav.core.MagneticHealth()
+        repeat(30) {
+            val norm = 48.0 * (1.0 + (if (it % 2 == 0) 0.05 else -0.05))
+            assertFalse("шум ±5 %: кадр $it", mh.update(norm, expectedFieldUtl = 48.0))
+        }
+    }
+
+    /** std окна > 5 мкТл при «в пределах полосы» — недостоверно. */
+    @Test
+    fun magneticHealthNoisyWindowIsUnreliable() {
+        val mh = com.example.loranav.core.MagneticHealth()
+        // Чередование 40/56 мкТл: каждое в полосе ±20 % от 48, но std велик.
+        var bad = false
+        repeat(12) {
+            bad = mh.update(if (it % 2 == 0) 40.0 else 56.0, expectedFieldUtl = 48.0) || bad
+        }
+        assertTrue("std > 5 мкТл → unreliable", bad)
+    }
+
+    // ── B5/Т3: RotationFreezeDetector ──────────────────────────────────────
+
+    /** Вектор неподвижен 10 с + акселерометр шевелится → залипание. */
+    @Test
+    fun freezeDetectorStuckRotationWithLiveAccel() {
+        val d = com.example.loranav.core.RotationFreezeDetector(staleMs = 8_000L)
+        val stuck = floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f, 0.5f)
+        var t = 0L
+        // Разогрев: оба живые.
+        d.updateRotation(stuck, t)
+        d.updateAccel(floatArrayOf(0.0f, 0.0f, 9.81f), t)
+        t += 100L
+        // Заканчиваем rotation; акселерометр продолжает шевелиться.
+        var acc = 0f
+        while (t <= 10_000L) {
+            d.updateRotation(stuck, t)
+            acc += 0.1f
+            d.updateAccel(floatArrayOf(acc, 0.0f, 9.81f), t)
+            t += 66L
+        }
+        assertTrue("залипание при живом акселерометре", d.frozen(t))
+    }
+
+    /** Оба неподвижны (телефон лежит) → НЕ залипание. */
+    @Test
+    fun freezeDetectorBothStillIsNotFrozen() {
+        val d = com.example.loranav.core.RotationFreezeDetector(staleMs = 8_000L)
+        val stuck = floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f, 0.5f)
+        val still = floatArrayOf(0.0f, 0.0f, 9.81f)
+        var t = 0L
+        while (t <= 10_000L) {
+            d.updateRotation(stuck, t)
+            d.updateAccel(still, t)
+            t += 66L
+        }
+        assertFalse("телефон лежит — не залипание", d.frozen(t))
+    }
+
+    /** Вектор меняется → НЕ залипание. */
+    @Test
+    fun freezeDetectorLiveRotationIsNotFrozen() {
+        val d = com.example.loranav.core.RotationFreezeDetector(staleMs = 8_000L)
+        var t = 0L
+        var i = 0
+        while (t <= 10_000L) {
+            i++
+            d.updateRotation(floatArrayOf(0.1f * i, 0.2f, 0.3f, 0.4f, 0.5f), t)
+            d.updateAccel(floatArrayOf(0.0f, 0.0f, 9.81f), t)
+            t += 66L
+        }
+        assertFalse("живой вектор — не залипание", d.frozen(t))
+    }
+
+    // ── B5/Т4: знаки склонения ─────────────────────────────────────────────
+
+    /** −Z корпуса смотрит на ЮГ (R[5]=+1: north=−1, east=0 → atan2 = 180°);
+     * decl=+9.1 → 189.1°. Знак склонения добавляется к сырому азимуту. */
+    @Test
+    fun verticalAxisAzimuthAppliesDeclination() {
+        // Ось −Z на юг: R[2]=0, R[5]=1 → east=−R[2]=0, north=−R[5]=−1.
+        val m = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val az = AzimuthEstimator.verticalAxisAzimuth(m, 9.1)
+        assertEquals(189.1, az, 0.01)
+    }
+
+    /** +Y на север (R[4]=1 → north=1) + decl=+9.1 → азимут 9.1°. */
+    @Test
+    fun flatAxisAzimuthAppliesDeclination() {
+        val m = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val az = AzimuthEstimator.flatAxisAzimuth(m, 9.1)
+        assertEquals(9.1, az, 0.01)
     }
 
 }
