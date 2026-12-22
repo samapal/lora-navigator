@@ -912,7 +912,14 @@
     PORT = port | 0;
     paintPanel();
     if (PORT > 0) {
-      cmd('regionList');
+      /* ВАЖНО: setPort вызывается ИЗ колбэка evaluateJavascript (WebView-поток):
+         синхронный cmd() отсюда не доходит до @JavascriptInterface — Android
+         режет вложенные вызовы моста внутри JS-колбэка (в логе виден только
+         'cmd(mapsPort)', 'regionList' не приходит → PORT навсегда 0, все
+         кнопки блока 05 гаснут, loadOfflineArea выходит по «нет PORT»).
+         Отдаём управление event loop через setTimeout(0) — тогда вызов моста
+         идёт уже из обычного тика и доходит. */
+      setTimeout(function () { cmd('regionList'); }, 0);
     } else {
       cacheCanvas = null; cacheKey = null;
       st('ЛОКАЛЬНЫЙ СЕРВЕР КАРТ НЕДОСТУПЕН');
@@ -948,6 +955,9 @@
       if (occ) occ.textContent = total > 0
         ? 'Занято: ' + (Math.round(total / 104857.6) / 10) + ' МБ'
         : 'Занято: 0 МБ';
+      /* R4/2.5: появился ГОТОВЫЙ регион, покрывающий пеленгатор — перестроить
+         текущий участок, не дожидаясь ухода >1200 м от центра A. */
+      maybeReloadForRegion();
     },
     port: function () { return PORT; },
     /** T2.2: список регионов для loadArea (local-first). */
@@ -956,28 +966,46 @@
     loadOffline: function (lat, lon) { return loadOfflineArea(lat, lon); },
   };
 
+  /* Тонкий обёртка над cmd() для вызовОВ ИЗ WebView-колбэков (evaluateJavascript).
+     Вложенный @JavascriptInterface-вызов внутри колбэка Android режет —
+     см. комментарий в activate(). Здесь откладываем на следующий тик. */
+  function cmdLater(c, a) { setTimeout(function () { cmd(c, a || ''); }, 0); }
+
   /* T0.3: прогресс докачки региона.
      WorkManager → MainActivity → LN.onDownloadProgress({pct,ok,ok404,fail,error,state}).
      При провале (#fail>0 или state=FAILED или error непустой) показываем
-     ошибку и число failed — НИКОГДА не «РЕГИОН ГОТОВ ✓» при 0 успешных. */
+     ошибку и число failed — НИКОГДА не «РЕГИОН ГОТОВ ✓» при 0 успешных.
+     Вызывается ИЗ evaluateJavascript → все cmd() только через cmdLater(). */
   LN.onDownloadProgress = function (p) {
     var el = $('mprog');
     if (typeof p === 'number') { // legacy-вызов (процент) — насякий случай
       if (el) el.textContent = p >= 100 ? 'РЕГИОН ГОТОВ ✓' : 'прогресс: ' + (p | 0) + '%';
-      if (p >= 100) { cmd('regionList'); cacheCanvas = null; cacheKey = null; }
+      if (p >= 100) { cmdLater('regionList'); cacheCanvas = null; cacheKey = null; }
       return;
     }
     if (!p) return;
     var failed = p.fail | 0, ok = p.ok | 0, err = p.error || '';
     var state = p.state || '';
     if (state === 'FAILED' || (err && ok === 0)) {
-      if (el) { el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + (err || 'задача упала') + (failed ? ' · failed: ' + failed : ''); el.style.color = '#ff6a5a'; }
+      /* «задача упала» — заглушка без диагностики. Если Kotlin не прислал
+         текст ошибки, но failed>0, показываем счётчик и подсказку о сети:
+         молчаливый отказ («ОШИБКА ЗАГРУЗКИ: задача упала») не позволял
+         отличить блокировку тайлов сетью от бага в коде. */
+      var msg = err || (failed > 0
+        ? 'все тайлы не загружены (' + failed + ') — проверьте доступ к s3.amazonaws.com / сеть'
+        : 'задача упала');
+      if (el) { el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + msg + (failed && err ? ' · failed: ' + failed : ''); el.style.color = '#ff6a5a'; }
+      cmdLater('regionList');
       return;
     }
     if (state === 'SUCCEEDED') {
       if (el) { el.textContent = 'РЕГИОН ГОТОВ ✓ · ok: ' + ok + (failed ? ' · failed: ' + failed : ''); el.style.color = ''; }
-      cmd('regionList');
+      cmdLater('regionList');
       cacheCanvas = null; cacheKey = null; // регион свежий — перерисовать
+      /* R4/2.5: сразу после успеха пробуем подхватить регион сами —
+         onRegionList придёт следом и тоже вызовет maybeReloadForRegion(),
+         но здесь не зависим от очереди Kotlin. */
+      maybeReloadForRegion();
       return;
     }
     if (el) el.textContent = 'прогресс: ' + (p.pct | 0) + '% · ok: ' + ok + (failed ? ' · failed: ' + failed : '');
@@ -1105,6 +1133,41 @@
       if (d < bd) { bd = d; best = r; }
     });
     return best;
+  }
+
+  /* R4/2.5: АВТОПОДХВАТ готового региона. Вызывается из onRegionList и из
+     onDownloadProgress(SUCCEEDED). Если у пеленгатора есть фикс (LN._ownPos)
+     и готовый регион его ПОКРЫВАЕТ (regionCovers, правило D1) — просим
+     HTML перестроить текущий участок (LN.reloadArea → ensureAreaAround).
+     После перестройки #info обязан показать «ОФЛАЙН-РЕГИОН <key>» без
+     перезапуска и без смещения точки.
+
+     ВАЖНО про дедуп: ключ запоминается ТОЛЬКО после подтверждённого успеха
+     (A построен и его источник — именно этот регион). Раньше ключ ставился
+     ДО попытки: если loadOfflineArea в тот момент вернула null (порт ещё не
+     пришёл, участка нет, OSM/DEM ещё не читается), ключ оставался
+     запомненным и повторной попытки НЕ БЫЛО НИКОГДА — «регион скачан, но
+     на карте его нет» до перезапуска приложения. Теперь неудача
+     освобождает ключ, и следующий onRegionList/onDownloadProgress
+     повторяет попытку. */
+  var lastCoveredKey = null;
+  function maybeReloadForRegion() {
+    var op = LN._ownPos;
+    if (!op || op.lat == null || op.lon == null) return;
+    var r = nearestRegion(op.lat, op.lon);
+    if (!r) { lastCoveredKey = null; return; }
+    if (r.key === lastCoveredKey) return;
+    lastCoveredKey = r.key;
+    if (!LN.reloadArea) return;
+    st('РЕГИОН ГОТОВ: ' + r.key + ' — участок перестраивается офлайн');
+    LN.reloadArea();
+    /* Успех подтверждаем асинхронно: если участок не построился
+       (loadOfflineArea вернула null / A не обновился), ключ сбрасываем —
+       на следующий onRegionList будет новая попытка. */
+    setTimeout(function () {
+      if (!A || A.lat0 === undefined) { lastCoveredKey = null; return; }
+      if (LN._areaSrc && LN._areaSrc.indexOf(r.key) < 0) lastCoveredKey = null;
+    }, 4000);
   }
 
   /* ══ T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН — loadOfflineArea ══════════════════════

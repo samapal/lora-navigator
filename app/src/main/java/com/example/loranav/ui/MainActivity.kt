@@ -40,7 +40,9 @@ import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 
 import com.example.loranav.service.NavigatorService
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import java.util.UUID
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -292,10 +294,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        /* Офлайн-карты: гасим сервер и отменяем задачи докачки. */
+        /* Офлайн-карты: гасим сервер тайлов. Задачи докачки НЕ отменяем:
+           WorkManager-задача живёт в своём процессе и переживает смерть
+           Activity (Home/recents/поворот). Отмена — только кнопкой «Отмена»
+           (MapDownloader.cancel) и аварийным флагом MapsFeature. */
         runCatching { tileServer?.stop() }
         tileServer = null
-        runCatching { MapDownloader.cancelAll(this) }
         if (bound) {
             runCatching { unbindService(connection) }
             bound = false
@@ -311,8 +315,52 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 svc.uiState.collectLatest { state ->
                     postToWeb(buildStateJs(state))
+                    autoDownloadAroundSelf(state)
                 }
             }
+        }
+    }
+
+    /**
+     * Автоскачивание региона вокруг пеленгатора при первом GPS-фиксе.
+     *
+     * Ключ региона берётся из [TileStore.Region.makeKey] (округление ~100 м),
+     * поэтому дрожание ownPos не плодит задачи; дедуп по ключу + проверка
+     * готовности на диске → регион ставится в очередь РОВНО ОДИН раз.
+     * Размер — [MapDownloader.DEFAULT_SIZE_KM] (9 км, 66 тайлов).
+     *
+     * Ошибки молча гасятся: автоскачивание — удобство, а не критичный путь;
+     * явные кнопки блока 05 работают независимо.
+     */
+    private var autoDownloadKey: String? = null
+
+    private fun autoDownloadAroundSelf(state: NavigatorService.UiState) {
+        if (!MapsFeature.isEnabled(this)) return
+        val fix = state.ownPosFix ?: return
+        val key = runCatching {
+            TileStore.Region.makeKey(fix.lat, fix.lon, MapDownloader.DEFAULT_SIZE_KM)
+        }.getOrNull() ?: return
+        if (key == autoDownloadKey) return
+        val store = TileStore(this)
+        // Уже скачано (или докачивается) — ставить в очередь нечего.
+        if (store.region(key)?.ready == true) { autoDownloadKey = key; return }
+        val active = runCatching {
+            WorkManager.getInstance(this)
+                .getWorkInfosByTag(MapDownloader.regionTag(key))
+                .get()
+                .any { !it.state.isFinished }
+        }.getOrDefault(false)
+        if (active) { autoDownloadKey = key; return }
+        autoDownloadKey = key
+        runCatching {
+            MapDownloader.enqueue(
+                this, key, fix.lat, fix.lon, MapDownloader.DEFAULT_SIZE_KM,
+            )
+            Log.i(TAG, "maps: автоскачивание региона вокруг себя $key")
+        }.onFailure {
+            // Ключ можно сбросить: при неудаче попробуем на следующем фиксе.
+            autoDownloadKey = null
+            Log.w(TAG, "maps: автоскачивание не поставлено: ${it.message}")
         }
     }
 
@@ -809,6 +857,10 @@ class MainActivity : AppCompatActivity() {
         val size = parts.getOrNull(2)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_SIZE_KM
         val key = TileStore.Region.makeKey(lat, lon, size)
         MapDownloader.enqueue(this, key, lat, lon, size)
+        /* R3: регион виден в списке СРАЗУ — «<key> · N×N км · загрузка… 0%».
+           До завершения задачи список не слался, поэтому докачка была невидима
+           (C2: нечего выбирать, нечего отменять). */
+        postToWeb("LN.maps.onRegionList(${regionsJson()})")
         toast("Скачивание региона $key запущено")
     }
 
@@ -916,7 +968,18 @@ class MainActivity : AppCompatActivity() {
      * (id|state|pct|error): одно и то же обновление не уходит в JS дважды.
      */
     private var mapsWorkObserved = false
-    private var lastWorkSig: String? = null
+
+    /**
+     * R3/2.4: последнее отправленное СОСТОЯНИЕ каждой задачи (id → state).
+     * Нужен separate map, а не одна переменная: при двух докачивающихся
+     * регионах один общий sig чередуется между задачами, и observer
+     * пересылал onRegionList на каждый апдейт (зацикленный regionList
+     * каждые ~2 с в logcat).
+     */
+    private val lastStateById = mutableMapOf<UUID, WorkInfo.State>()
+
+    /** Сигнатура последнего отправленного ПРОГРЕССА (дедуп pct-апдейтов). */
+    private val lastProgressSigById = mutableMapOf<UUID, String>()
 
     private fun observeMapsWork() {
         if (mapsWorkObserved) return
@@ -930,8 +993,8 @@ class MainActivity : AppCompatActivity() {
                             val p = info.progress
                             val err = p.getString("error") ?: ""
                             val sig = "${info.id}|${info.state}|${p.getInt("pct", 0)}|$err"
-                            if (sig == lastWorkSig) return@forEach
-                            lastWorkSig = sig
+                            if (lastProgressSigById[info.id] == sig) return@forEach
+                            lastProgressSigById[info.id] = sig
                             val json = JSONObject().apply {
                                 put("pct", p.getInt("pct", 0))
                                 put("ok", p.getInt("ok", 0))
@@ -941,8 +1004,13 @@ class MainActivity : AppCompatActivity() {
                                 put("state", info.state.name)
                             }
                             postToWeb("LN.onDownloadProgress($json)")
-                            // T1.4: регион доехал — обновить список регионов в JS
-                            if (info.state.isFinished) {
+                            /* R3/2.4: список регионов обновляется при СМЕНЕ
+                               СОСТОЯНИЯ задачи (ENQUEUED/RUNNING/SUCCEEDED/
+                               FAILED/CANCELLED), а не на каждый pct — иначе
+                               regionsJson() (рекурсивный обход каталогов) шёл бы
+                               на каждый процент прогресса. */
+                            if (lastStateById[info.id] != info.state) {
+                                lastStateById[info.id] = info.state
                                 postToWeb("LN.maps.onRegionList(${regionsJson()})")
                             }
                         }

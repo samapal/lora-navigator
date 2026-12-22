@@ -560,6 +560,14 @@ window.LN={
       if(!A)ensureAreaAround(la,lo,true);
       else if(Math.max(Math.abs((lo-A.lon0)*kx()),Math.abs((la-A.lat0)*110540))>1200)ensureAreaAround(la,lo,false);
     }},
+  /* R4/2.5: принудительная перестройка ТЕКУЩЕГО участка вокруг своей позиции.
+     Вызывается из bridge.js, когда докачался офлайн-регион, покрывающий
+     пеленгатор: без него участок остаётся онлайн/демо до ухода >1200 м от
+     центра A (см. setOwn выше). force=true обходит кулдаун и areaLoading;
+     при tgt!=null не вмешиваемся — цель выбирает setTarget.
+     ensureAreaAround закрыта в inline-IIFE — это единственная точка доступа
+     для bridge.js; логику setOwn/setTarget не трогаем. */
+  reloadArea:function(){if(me.lat!=null&&!tgt)ensureAreaAround(me.lat,me.lon,true)},
   /* Азимут с нативного компаса (rotation vector). Пишем в LN.heading —
      bridge.js сравнивает его с целевым бином Скан-360° («повернитесь/замерь»). */
   setNativeHeading:function(h){sh=h;compassOn=true;LN.heading=h},

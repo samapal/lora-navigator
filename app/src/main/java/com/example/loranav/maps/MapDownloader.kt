@@ -151,30 +151,74 @@ class MapDownloader(
         class Data(val bytes: ByteArray) : TileFetch
         /** 404 / нет покрытия — плановый пропуск, не ошибка. */
         object Missing : TileFetch
-        /** Сетевая ошибка / таймаут / 5xx — учитывается в failed. */
-        class Error(val message: String) : TileFetch
+        /**
+         * Сетевая ошибка / таймаут / 5xx.
+         * @param network true — ошибка ТРАНСПОРТНАЯ (IOException/TLS-reset),
+         *   имеет смысл ретрай и другое зеркало; false — HTTP-код ответа.
+         */
+        class Error(val message: String, val network: Boolean = true) : TileFetch
     }
 
     /**
      * Terrarium DEM: /terrarium/{z}/{x}/{y}.png.
      * T0.3: 404 отличается от IOException/timeout/5xx.
+     *
+     * Ротация [TERRARIUM_MIRRORS] + ретраи: раньше один и тот же хост
+     * дёргался один раз, и при сетевом сбое (например TLS-reset на всех
+     * тайлах) регион проваливался окончательно с «DEM не скачан» и
+     * «ОШИБКА ЗАГРУЗКИ: … задача упала» в #mprog. Теперь на тайл даётся
+     * несколько попыток по обоим хостам; HTTP-коды (404/5xx) ретраю НЕ
+     * подлежат — они не сетевые.
      */
-    private fun fetchTerrarium(z: Int, x: Int, y: Int): TileFetch = runCatching {
-        val conn = (URL("$TERRARIUM_BASE/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
+    private suspend fun fetchTerrarium(z: Int, x: Int, y: Int): TileFetch {
+        var lastNetError: String? = null
+        for (mirror in TERRARIUM_MIRRORS) {
+            for (attempt in 0..TILE_NET_ATTEMPTS) {
+                when (val r = fetchTerrariumOnce(mirror, z, x, y)) {
+                    is TileFetch.Data -> return r
+                    // 404 = нет покрытия на этом хосте: пробуем следующийmirror
+                    TileFetch.Missing -> { /* next mirror */ }
+                    is TileFetch.Error -> {
+                        if (!r.network) return r // HTTP 5xx — ретрай не поможет
+                        lastNetError = r.message
+                        if (attempt < TILE_NET_ATTEMPTS) {
+                            // Короткая пауза: сброс соединения обычно кратковременный.
+                            kotlinx.coroutines.delay(TILE_RETRY_BACKOFF_MS * (attempt + 1))
+                        }
+                    }
+                }
+            }
+        }
+        return TileFetch.Error(
+            (lastNetError ?: "terrarium z$z/$x/$y") + " — оба зеркала недоступны",
+        )
+    }
+
+    /**
+     * Одна попытка GET тайла с одного хоста.
+     * @param network true, если ошибка СЕТЕВАЯ (IOException/TLS/timeout) —
+     *   подлежит ретраю и ротации зеркала; false — HTTP-код ответа.
+     */
+    private fun fetchTerrariumOnce(base: String, z: Int, x: Int, y: Int): TileFetch = runCatching {
+        val conn = (URL("$base/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
+            setRequestProperty("User-Agent", USER_AGENT)
         }
         try {
             when (val code = conn.responseCode) {
                 200 -> TileFetch.Data(conn.getInputStream().use { it.readBytes() })
                 404 -> TileFetch.Missing
-                else -> TileFetch.Error("terrarium z$z/$x/$y: HTTP $code")
+                else -> TileFetch.Error("terrarium z$z/$x/$y: HTTP $code", network = false)
             }
         } finally {
             conn.disconnect()
         }
     }.getOrElse { t ->
-        TileFetch.Error("terrarium z$z/$x/$y: ${t.message ?: t.javaClass.simpleName}")
+        TileFetch.Error(
+            "terrarium z$z/$x/$y: ${t.message ?: t.javaClass.simpleName}",
+            network = true,
+        )
     }
 
     // ── Сеть: OSM (Overpass) — Фаза 2.1 ─────────────────────────────────────
@@ -375,6 +419,14 @@ class MapDownloader(
          */
         const val TAG_PUBLIC = "map_download"
         private const val TIMEOUT_MS = 30_000
+
+        /**
+         * Ретраи СЕТЕВОГО сбоя на один тайл (по каждому зеркалу отдельно):
+         * 0 → всего 2 попытки на зеркало (первая + один повтор). TLS-reset
+         * обычно кратковременный, поэтому пауза короткая и линейная.
+         */
+        private const val TILE_NET_ATTEMPTS = 1
+        private const val TILE_RETRY_BACKOFF_MS = 700L
         private const val MAX_RETRIES = 3
         private const val CHANNEL_ID = "map_download"
         private const val NOTIF_ID = 42
@@ -492,6 +544,22 @@ class MapDownloader(
             "https://s3.amazonaws.com/elevation-tiles-prod/terrarium"
 
         /**
+         * Зеркала Terrarium — ротация при сетевом сбое, по образцу [OSM_MIRRORS].
+         *
+         * Оба хоста отдают ОДИН И ТОТ ЖЕ бакет `elevation-tiles-prod`:
+         *  • `s3.amazonaws.com/<bucket>/…` — path-style (устаревший стиль);
+         *  • `<bucket>.s3.amazonaws.com/…` — virtual-hosted style (текущий).
+         * Смысл ротации: часть сетей режет один из стилей или конкретный
+         * endpoint (TLS-сброс на handshakes) — когда падают ВСЕ тайлы подряд,
+         * второй хост часто проходит там, где первый не проходит.
+         * Порядок: сначала текущий рекомендованный.
+         */
+        val TERRARIUM_MIRRORS = listOf(
+            "https://elevation-tiles-prod.s3.amazonaws.com/terrarium",
+            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium",
+        )
+
+        /**
          * Тайлы региона: квадрат ±sizeKm/2 вокруг (lat0, lon0) в заданных зумах.
          * Slippy-map формулы (Web Mercator), клампинг к [0, 2^z).
          */
@@ -557,21 +625,36 @@ class MapDownloader(
             WorkManager.getInstance(context).enqueueUniqueWork(
                 workName(key),
                 ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<MapDownloader>()
-                    .setInputData(data)
-                    .addTag(TAG)
-                    .addTag(regionTag(key))
-                    .build(),
+                OneTimeWorkRequestBuilder<MapDownloader>().apply {
+                    setInputData(data)
+                    // R1: теги ДОЛЖНЫ включать TAG_PUBLIC — по нему подписан
+                    // MainActivity.observeMapsWork() и его читает
+                    // activeDownloads(). Приватный [TAG] оставлен только для Log,
+                    // тег региона — для отмены/списка докачивающихся.
+                    tagsFor(key).forEach { addTag(it) }
+                }.build(),
             )
         }
+
+        /**
+         * R1: полный набор тегов задачи докачки. [TAG_PUBLIC] обязателен —
+         * это публичный контракт наблюдателя прогресса и списка регионов;
+         * без него задача для MainActivity невидима («прогресс: 0%» навеки,
+         * «регионов нет», молчаливый отказ).
+         */
+        fun tagsFor(key: String) = listOf(TAG_PUBLIC, regionTag(key))
 
         fun cancel(context: Context, key: String) {
             WorkManager.getInstance(context).cancelUniqueWork(workName(key))
         }
 
-        /** Отмена ВСЕХ задач скачивания (при выключении флага). */
+        /**
+         * Отмена ВСЕХ задач скачивания (аварийный флаг).
+         * R1: отменять нужно ТОТ ЖЕ тег, по которому наблюдатель видит задачи
+         * (TAG_PUBLIC), иначе cancelAll не находит ни одной.
+         */
         fun cancelAll(context: Context) {
-            WorkManager.getInstance(context).cancelAllWorkByTag(TAG)
+            WorkManager.getInstance(context).cancelAllWorkByTag(TAG_PUBLIC)
         }
 
         fun workName(key: String) = "map_download_$key"

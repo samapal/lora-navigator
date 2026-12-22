@@ -248,4 +248,35 @@ class MapDownloaderTest {
             TileStore.Region.makeKey(47.4877, 40.0806, 9.0),
         )
     }
+
+    /**
+     * R1 (регрессия): теги задачи докачки ОБЯЗАНЫ включать TAG_PUBLIC.
+     *
+     * По этому тегу MainActivity.observeMapsWork() подписан на прогресс
+     * (getWorkInfosByTagFlow) и читает activeDownloads(). Если задача
+     * помечена только приватным TAG («MapDownloader») + тегом региона —
+     * для Activity она невидима: «прогресс: 0%» навеки, «регионов нет», C2 мёртв.
+     */
+    @Test
+    fun `tagsFor includes TAG_PUBLIC and region tag`() {
+        val key = "47.487_40.080_9"
+        val tags = MapDownloader.tagsFor(key)
+        assertTrue(
+            "tagsFor($key) = $tags должен содержать TAG_PUBLIC", MapDownloader.TAG_PUBLIC in tags,
+        )
+        assertTrue(
+            "tagsFor($key) = $tags должен содержать ${MapDownloader.REGION_TAG_PREFIX}$key",
+            MapDownloader.regionTag(key) in tags,
+        )
+    }
+
+    /**
+     * R1: TAG_PUBLIC / REGION_TAG_PREFIX — стабильный публичный контракт;
+     * смена значений ломает наблюдатель прогресса и список регионов.
+     */
+    @Test
+    fun `TAG_PUBLIC is the stable public contract`() {
+        assertEquals("map_download", MapDownloader.TAG_PUBLIC)
+        assertEquals("map_region_", MapDownloader.REGION_TAG_PREFIX)
+    }
 }
