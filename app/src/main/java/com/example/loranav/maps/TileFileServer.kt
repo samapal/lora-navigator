@@ -139,7 +139,10 @@ class TileFileServer(private val store: TileStore) {
             return
         }
         val parts = rel.split("/")
-        if (parts.size != 4 || parts[3].lowercase() != "png") {
+        /* БАГФИКС: раньше проверялось parts[3] == "png" (весь элемент), а не
+           расширение ".png" — последний сегмент это «<y>.png», поэтому условие
+           никогда не проходило и КАЖДЫЙ DEM-тайл отдавал 404 → карта пустая. */
+        if (parts.size != 4 || !parts[3].lowercase().endsWith(".png")) {
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
@@ -190,7 +193,9 @@ class TileFileServer(private val store: TileStore) {
             return
         }
         val parts = rel.split("/")
-        if (parts.size != 4 || parts[3].lowercase() != "png") {
+        /* БАГФИКС (тот же, что в serveTile): проверка расширения ".png", а не
+           равенства элемента «png» — иначе топотайлы всегда 404. */
+        if (parts.size != 4 || !parts[3].lowercase().endsWith(".png")) {
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }

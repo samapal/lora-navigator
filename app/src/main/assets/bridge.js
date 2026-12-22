@@ -819,6 +819,10 @@
       /* T2.5: помечаем цель как нативную — при исчезновении nav.targetLat
          её сбросит LN.clearTarget() (см. начало onState). */
       LN._tgtNative = true;
+      /* Сохраняем координаты цели для reloadCurrentArea() при приходе PORT
+         (участок мог отрисоваться до установки порта и needs rebuild). */
+      LN._tgtLat = nav.targetLat;
+      LN._tgtLon = nav.targetLon;
       LN.setTarget(nav.targetLat, nav.targetLon, true);
     }
   };
@@ -880,6 +884,7 @@
   var cacheKey = null;
   var building = false;
   var regionList = [];
+  var autoLoadDone = false; // одноразовая авто-показ первого офлайн-региона
 
   function cmd(c, a) { try { Android.cmd(c, a || ''); } catch (e) { /* мост не готов */ } }
   function $(id) { return document.getElementById(id); }
@@ -909,6 +914,7 @@
   }
 
   function activate(port) {
+    var prevPort = PORT;
     PORT = port | 0;
     paintPanel();
     if (PORT > 0) {
@@ -920,10 +926,62 @@
          Отдаём управление event loop через setTimeout(0) — тогда вызов моста
          идёт уже из обычного тика и доходит. */
       setTimeout(function () { cmd('regionList'); }, 0);
+      /* ГОНКА PORT: участок карты мог загрузиться ЕЩЁ ДО прихода порта
+         (GPS-фикс / цель приходят раньше mapsPort) → loadOfflineArea вышел
+         по «нет PORT» и отрисовался демо/онлайн-рельеф. Когда порт впервые
+         стал доступен — принудительно перестроить текущий участок, чтобы
+         офлайн-подложка подхватилась. Без цели reloadArea(); с целью —
+         повторный setTarget на текущую цель (keep). */
+      if (prevPort <= 0) {
+        setTimeout(reloadCurrentArea, 0);
+      }
+      /* PORT теперь > 0: пробуем авто-показать первый офлайн-регион, если он
+         уже в списке. Если regionList ещё пуст — tryAutoLoad повторится из
+         onRegionList, когда список придёт. */
+      setTimeout(tryAutoLoad, 0);
     } else {
       cacheCanvas = null; cacheKey = null;
       st('ЛОКАЛЬНЫЙ СЕРВЕР КАРТ НЕДОСТУПЕН');
     }
+  }
+
+  /* Пересоздать ТЕКУЩИЙ участок после прихода PORT: если есть цель —
+     setTarget(keep=true) перезапустит loadArea вокруг неё; иначе —
+     reloadArea() вокруг своей позиции. Нужен, когда участок успел
+     отрисоваться до установки порта (демо/онлайн) и теперь надо
+     подменить офлайн-подложкой. */
+  function reloadCurrentArea() {
+    if (PORT <= 0) return;
+    var tgtLat = window.LN && LN._tgtNative ? (LN._tgtLat) : null;
+    var tgtLon = window.LN && LN._tgtNative ? (LN._tgtLon) : null;
+    if (tgtLat != null && tgtLon != null) {
+      console.log('RELOAD: цель ' + tgtLat + ',' + tgtLon + ' — перестраиваю с PORT=' + PORT);
+      if (LN.forceReloadArea) LN.forceReloadArea(tgtLat, tgtLon);
+      else if (LN.setTarget) LN.setTarget(tgtLat, tgtLon, true);
+    } else if (LN._ownPos && LN._ownPos.lat != null && LN._ownPos.lon != null) {
+      console.log('RELOAD: своя позиция ' + LN._ownPos.lat + ',' + LN._ownPos.lon + ' — перестраиваю с PORT=' + PORT);
+      if (LN.forceReloadArea) LN.forceReloadArea(LN._ownPos.lat, LN._ownPos.lon);
+      else if (LN.reloadArea) LN.reloadArea();
+    }
+  }
+
+  /* AUTO-LOAD (одноразовый): показать карту вокруг первого ГОТОВОГО
+     офлайн-региона, если нет ни GPS-фикса (LN._ownPos), ни выбранной цели
+     (LN._tgtNative). Решает «карты скачаны, но не отображаются» без GNSS.
+     Вызывается из activate() (PORT>0) и из onRegionList — whichever наступит
+     позже. tryAutoLoad сам проверяет ВСЕ условия (PORT>0 + готовый регион),
+     поэтому гонка порядка setPort/onRegionList больше не ломает показ.
+     setTarget → loadArea → loadOfflineArea (теперь с PORT>0) → build(). */
+  function tryAutoLoad() {
+    if (autoLoadDone) return;
+    if (PORT <= 0) return;                 // сервер тайлов ещё не готов
+    if (LN._ownPos || window.LN._tgtNative) return; // есть фикс/цель — не вмешиваемся
+    var ready = regionList.filter(function (r) { return r.ready; });
+    if (ready.length === 0) return;        // список ещё не пришёл или пусто
+    autoLoadDone = true;
+    var fr = ready[0];
+    console.log('AUTO-LOAD: показываю регион ' + fr.key + ' @ ' + fr.lat0 + ',' + fr.lon0 + ' (нет GPS-фикса, PORT=' + PORT + ')');
+    if (LN.setTarget) LN.setTarget(fr.lat0, fr.lon0);
   }
 
   /* Публичный API модуля (вызывается из Kotlin через evaluateJavascript). */
@@ -958,6 +1016,11 @@
       /* R4/2.5: появился ГОТОВЫЙ регион, покрывающий пеленгатор — перестроить
          текущий участок, не дожидаясь ухода >1200 м от центра A. */
       maybeReloadForRegion();
+
+      /* AUTO-LOAD: авто-показ первого офлайн-региона вынесен в tryAutoLoad(),
+         которая вызывается и из activate() (PORT>0), и здесь — whichever
+         наступит позже. tryAutoLoad сам проверяет PORT>0 + готовый регион. */
+      tryAutoLoad();
     },
     port: function () { return PORT; },
     /** T2.2: список регионов для loadArea (local-first). */
@@ -1124,13 +1187,37 @@
     var tolLon = (sizeKm / 2 + 1) / mLon;                   // ° долготы, +1 км
     return Math.abs(lat - r.lat0) <= tolLat && Math.abs(lon - r.lon0) <= tolLon;
   }
+  /* R=1500 м — половина стороны участка рендера (константа loadOfflineArea:
+     RR=1500). Регион «надёжен на участок», если его половина (sizeKm/2 км)
+     ≥ AREA_HALF_KM + запас на стык тайлов. Малый регион 3×3 км (half=1.5 км)
+     НЕ накрывает участок R=1500 м целиком → на стыке 404 → DEM пуст →
+     «серая область». Берём регион, реально покрывающий весь участок. */
+  var AREA_HALF_KM = 1.5; // R=1500 м участка рендера
+  /* Покрытие участка регионом: запас 1 км на стык/дрейф GPS. */
+  function regionCoversArea(r) {
+    var sizeKm = r.sizeKm || 9;
+    return (sizeKm / 2) >= (AREA_HALF_KM + 1);
+  }
   function nearestRegion(lat0, lon0) {
-    var best = null, bd = 1e9;
+    var covering = []; // покрывают ВЕСЬ участок рендера
+    var anyCover = []; // хотя бы точку (старое правило bbox+1км)
     regionList.forEach(function (r) {
       if (!r.ready) return;
       if (!regionCovers(r, lat0, lon0)) return;
+      anyCover.push(r);
+      if (regionCoversArea(r)) covering.push(r);
+    });
+    /* Предпочитаем регион, накрывающий весь участок; при нескольких —
+       наибольший (больше гарантированно всех тайлов), затем ближайший. */
+    var pool = covering.length ? covering : anyCover;
+    var best = null, bs = -1, bd = 1e9;
+    pool.forEach(function (r) {
       var d = Math.hypot(r.lat0 - lat0, r.lon0 - lon0);
-      if (d < bd) { bd = d; best = r; }
+      var sizeKm = r.sizeKm || 9;
+      /* Скоринг: сначала покрытие участка (sizeKm), потом близость к точке. */
+      if (sizeKm > bs + 1e-6 || (Math.abs(sizeKm - bs) < 1e-6 && d < bd)) {
+        bs = sizeKm; bd = d; best = r;
+      }
     });
     return best;
   }
@@ -1165,7 +1252,13 @@
        (loadOfflineArea вернула null / A не обновился), ключ сбрасываем —
        на следующий onRegionList будет новая попытка. */
     setTimeout(function () {
-      if (!A || A.lat0 === undefined) { lastCoveredKey = null; return; }
+      /* A объявлена в inline-IIFE lora-navigator.html и из bridge.js НЕ видна:
+         прямое обращение давало ReferenceError: A is not defined (лог chromium),
+         maybeReloadForRegion умирал на этой строке — готовый регион не
+         подтверждался и не перестраивался. Единственная публичная проверка —
+         LN._areaSrc ('ОФЛАЙН-РЕГИОН <key>'), который build() выставляет
+         перед отрисовкой участка. */
+      if (!LN._areaSrc || LN._areaSrc.indexOf(r.key) < 0) { lastCoveredKey = null; return; }
       if (LN._areaSrc && LN._areaSrc.indexOf(r.key) < 0) lastCoveredKey = null;
     }, 4000);
   }
@@ -1213,6 +1306,7 @@
     cv.width = spanX * 256; cv.height = spanY * 256;
     var c = cv.getContext('2d');
     var jobs = [];
+    var nOk = 0, nErr = 0;
     for (var tx = x0; tx <= x1; tx++) {
       for (var ty = y0; ty <= y1; ty++) {
         (function (tx, ty) {
@@ -1220,18 +1314,19 @@
             var im = new Image();
             im.crossOrigin = 'anonymous';
             im.onload = function () {
-              try { c.drawImage(im, (tx - x0) * 256, (ty - y0) * 256); } catch (e) {}
+              try { c.drawImage(im, (tx - x0) * 256, (ty - y0) * 256); nOk++; } catch (e) { dlog('drawImage err: ' + e.message); }
               ok();
             };
-            im.onerror = ok; // тайл не скачан — пропускаем (бывает на краю региона)
+            im.onerror = function () { nErr++; dlog('tile ERROR ' + tx + '/' + ty + ' (404/blocked)'); ok(); };
             im.src = 'http://127.0.0.1:' + PORT + '/dem/' + encodeURIComponent(region.key) + '/' + Z + '/' + tx + '/' + ty + '.png';
           }));
         })(tx, ty);
       }
     }
     await Promise.all(jobs);
+    dlog('загружено тайлов: ok=' + nOk + ' err=' + nErr + ' сетка ' + cv.width + '×' + cv.height);
     var D;
-    try { D = c.getImageData(0, 0, cv.width, cv.height).data; } catch (e) { return null; }
+    try { D = c.getImageData(0, 0, cv.width, cv.height).data; } catch (e) { dlog('getImageData err: ' + e.message); return null; }
     /* Выборка высот в сетку W×W (nearest-pixel, как getElev) */
     var Zg = new Float32Array(WW * WW), any = false;
     for (var j = 0; j < WW; j++) {

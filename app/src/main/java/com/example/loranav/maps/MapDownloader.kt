@@ -263,13 +263,22 @@ class MapDownloader(
                 null
             }
             if (body != null && body.isNotEmpty()) {
-                // Валидность JSON не проверяем строго: если Overpass вернул
-                // элемент-обёртку, JS разберёт его как osm.elements
-                runCatching {
-                    staging.mkdirs()
-                    File(staging, "osm.json").writeBytes(body)
+                // Валидация: Overpass иногда отвечает HTTP 200, но телом —
+                // HTML-страница ошибки («runtime error … No such file», rate-limit
+                // пролог и т.п.). Раньше такой мусор сохранялся как osm.json →
+                // JS парсил его как OSM и получал osm.elements=0 (подложка пустая,
+                // карта без зданий/дорог). Проверяем, что это именно JSON-ответ
+                // Overpass (начинается с '{' и содержит "elements"); иначе —
+                // считаем зеркало сбойным и ротируем на следующее.
+                val text = body.toString(Charsets.UTF_8).trimStart()
+                if (text.startsWith("{") && text.contains("\"elements\"")) {
+                    runCatching {
+                        staging.mkdirs()
+                        File(staging, "osm.json").writeBytes(body)
+                    }
+                    return true
                 }
-                return true
+                Log.w(TAG, "overpass $mirror: не-JSON ответ (похоже на ошибку сервера) — ротирую")
             }
             attempt++
             if (delayMs > 0) kotlinx.coroutines.delay(delayMs)

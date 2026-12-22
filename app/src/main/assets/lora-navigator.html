@@ -568,6 +568,17 @@ window.LN={
      ensureAreaAround закрыта в inline-IIFE — это единственная точка доступа
      для bridge.js; логику setOwn/setTarget не трогаем. */
   reloadArea:function(){if(me.lat!=null&&!tgt)ensureAreaAround(me.lat,me.lon,true)},
+  /* FORCE-перезагрузка участка ПОД Точкой (для bridge.js при приходе PORT).
+     В отличие от reloadArea НЕ проверяет areaLoading: инкрементит loadSeq
+     (отменяет висящую загрузку через проверки my!==loadSeq) и напрямую
+     зовёт loadArea. Нужен, когда участок успел стартовать до установки
+     порта (loadOffline вышел по «нет PORT» и висит на онлайн-таймауте) —
+     после прихода порта надо немедленно перестроить его офлайн-подложкой. */
+  forceReloadArea:function(la,lo){
+    areaLoading=false;            // снимаем guard — текущая загрузка устарела
+    lastOwnLoad=Date.now();
+    loadArea(la,lo);              // ++loadSeq внутри отменит предыдущую серию
+  },
   /* Азимут с нативного компаса (rotation vector). Пишем в LN.heading —
      bridge.js сравнивает его с целевым бином Скан-360° («повернитесь/замерь»). */
   setNativeHeading:function(h){sh=h;compassOn=true;LN.heading=h},
