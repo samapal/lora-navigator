@@ -402,10 +402,33 @@ class MapDownloader(
 
         /**
          * Публичная точка доступа к OverpassQL для тестов (без Worker-контекста).
-         * Реализация — [overpassQueryImpl] в экземпляре (та же строка запроса).
+         * Реализация — [buildOverpassQuery] (та же строка запроса).
          */
         fun overpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String =
             buildOverpassQuery(lat0, lon0, sizeKm)
+
+        /**
+         * D1: нативный аналог правила покрытия региона (parity с regionCovers
+         * в bridge.js). Регион ПОКРЫВАЕТ точку, если точка попадает в его bbox
+         * с допуском 1 км:
+         *   |lat − lat0| ≤ (sizeKm/2 + 1) / 110.54
+         *   |lon − lon0| ≤ (sizeKm/2 + 1) / (111.32·cos(lat))
+         * Никаких порогов «по центру» (0.25°/0.5°): точка в 10 км за границей
+         * чужой регион НЕ покрывает (критерий приёмки F).
+         */
+        fun regionCovers(
+            regionLat0: Double,
+            regionLon0: Double,
+            sizeKm: Double,
+            lat: Double,
+            lon: Double,
+        ): Boolean {
+            val tolLat = (sizeKm / 2.0 + 1.0) / 110.54
+            val mPerDegLon = Math.max(1.0, 111.32 * Math.cos(Math.toRadians(lat)))
+            val tolLon = (sizeKm / 2.0 + 1.0) / mPerDegLon
+            return Math.abs(lat - regionLat0) <= tolLat &&
+                Math.abs(lon - regionLon0) <= tolLon
+        }
 
         /** Реализация OverpassQL — чистая функция, без Worker-контекста. */
         private fun buildOverpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String {
@@ -554,7 +577,13 @@ class MapDownloader(
         fun workName(key: String) = "map_download_$key"
 
         /** T1.4: тег конкретной задачи по региону. */
-        fun regionTag(key: String) = "map_region_$key"
+        fun regionTag(key: String) = REGION_TAG_PREFIX + key
+
+        /**
+         * Префикс тега региона: MainActivity вытаскивает ключ докачивающейся
+         * задачи из WorkInfo.tags (InputData оттуда не читается).
+         */
+        const val REGION_TAG_PREFIX = "map_region_"
 
         /** Уведомление FGS: тип dataSync (ForegroundInfo с явным типом на API 34+). */
         fun progressNotification(text: String, done: Int, total: Int): Notification {

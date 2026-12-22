@@ -3,13 +3,22 @@ package com.example.loranav.maps
 import android.content.Context
 
 /**
- * Feature Flag офлайн-карт (Block 05, Вариант B):
- * Boolean-ключ `maps_enabled` в SharedPreferences (по умолчанию false).
+ * Аварийный выключатель офлайн-карт (Block 05).
+ * Boolean-ключ `maps_enabled` в SharedPreferences (по умолчанию true).
+ *
+ * В UI выключателя НЕТ: карты работают всегда (сервер тайлов стартует
+ * безусловно в MainActivity.onCreate). Флаг существует только для отладки —
+ * выключается на debug-сборке через run-as (см. DEBUG_GUIDE.md):
+ *
+ *  adb shell run-as com.example.loranav
+ *   # в /data/data/com.example.loranav/shared_prefs/maps_feature.xml
+ *   # поставить <boolean name="maps_enabled" value="false" />
  *
  * При enabled == false:
- *  • TileFileServer не запускается и не открывает сокеты;
- *  • активные задачи WorkManager для скачивания карт отменяются;
- *  • в JS возвращается port = 0 — блок 05 работает в штатном режиме текущего main.
+ *  • MapDownloader.doWork отменяет загрузку регионов;
+ *  • MainActivity.downloadRegion не ставит задачу (toast в UI).
+ * Сервер тайлов при этом продолжает работать — раздача уже скачанных
+ * регионов не зависит от флага.
  */
 object MapsFeature {
 
@@ -18,19 +27,12 @@ object MapsFeature {
 
     fun isEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ENABLED, false)
+            .getBoolean(KEY_ENABLED, true)
 
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
             .apply()
-    }
-
-    /** Переключение; возвращает новое состояние. */
-    fun toggle(context: Context): Boolean {
-        val on = !isEnabled(context)
-        setEnabled(context, on)
-        return on
     }
 }

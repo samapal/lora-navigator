@@ -63,19 +63,19 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <div id="gpsbadge" style="display:none;margin:2px 0 4px;padding:4px 6px;border-radius:4px;font-size:12px;line-height:1.3"></div>
 <div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
 <section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3>
-<!-- Офлайн-карты (Block 05): единый нативный загрузчик регионов.
-     T1.6: «⬇ Вокруг меня» (последний ownPos из NavState), селектор
-     3/9/15 км, «Отмена» (MapDownloader.cancel). T0.2: «Диагностика»
-     проверяет доступность Terrarium S3 / зеркал Overpass / OpenTopoMap.
+<!-- Офлайн-карты (Block 05): нативный загрузчик регионов, карты ВСЕГДА ВКЛ.
+     Состав панели зафиксирован: координаты, размер, «Вокруг меня» /
+     «Скачать район», прогресс, список + «✕ Удалить»/«Отмена», «Занято».
+     Переключателей (#mflag/#mmap/#mtopo/#mdiag) больше нет: рельеф рендерится
+     всегда, топослой — автоматически при наличии топотайлов (с атрибуцией).
      Стили ТОЛЬКО внутри #mapsPanel: основной CSS (flex:1 у input/select,
      clip-path у button) не меняем — иначе ломается вёрстка блоков 01–04. -->
 <div id="mapsPanel" style="display:none;width:100%;flex-direction:column;gap:6px">
-<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mflag" style="flex:0 1 auto;min-width:110px">КАРТЫ: ВЫКЛ</button><button id="mmap" style="flex:0 1 auto;min-width:130px">Карты на карте</button><button id="mtopo" style="flex:0 1 auto;min-width:100px">ТОПО: ВЫКЛ</button><button id="mdiag" style="flex:0 1 auto;min-width:110px">Диагностика</button></div>
-<div class="row" style="flex-wrap:wrap;gap:6px"><input id="mlatlon" placeholder="широта, долгота" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><select id="msize" style="flex:0 1 auto;min-width:90px"><option value="3">3×3 км</option><option value="9" selected>9×9 км</option><option value="15">15×15 км</option></select></div>
-<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mnear" style="flex:1 1 auto;min-width:130px">⬇ Вокруг меня</button><button id="mdownload" style="flex:1 1 auto;min-width:130px">⬇ Скачать район</button><button id="mcancel" style="flex:0 1 auto;min-width:90px">Отмена</button></div>
+<div class="row" style="gap:6px"><input id="mlatlon" placeholder="широта, долгота" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><select id="msize" style="flex:0 1 auto;min-width:90px"><option value="3">3×3 км</option><option value="9" selected>9×9 км</option><option value="15">15×15 км</option></select></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><button id="mnear" style="flex:1 1 auto;min-width:130px">⬇ Вокруг меня</button><button id="mdownload" style="flex:1 1 auto;min-width:130px">⬇ Скачать район</button></div>
 <div class="row" style="gap:6px"><span id="mprog" class="dim" style="font-size:11px;flex:1 1 100%;text-align:center">прогресс: —</span></div>
-<div class="row" style="flex-wrap:wrap;gap:6px"><select id="mregion" style="flex:1 1 120px;min-width:100px"><option value="">регион…</option></select><button id="mdelete" style="flex:0 1 auto;min-width:100px">✕ Удалить</button></div>
-<div id="mdiagout" style="display:none;font-size:10px;line-height:1.5;color:var(--kh);white-space:pre-line;text-align:left;width:100%;background:#050604;border:1px solid var(--ln);padding:6px"></div>
+<div class="row" style="flex-wrap:wrap;gap:6px"><select id="mregion" style="flex:1 1 120px;min-width:100px"><option value="">регион…</option></select><button id="mdelete" style="flex:0 1 auto;min-width:100px">✕ Удалить</button><button id="mcancel" style="flex:0 1 auto;min-width:90px">Отмена</button></div>
+<div class="row" style="gap:6px"><span id="mocc" class="dim" style="font-size:11px;flex:1 1 100%;text-align:center">занято: —</span></div>
 </div>
 <canvas id="mv"></canvas><div id="info"></div>
 <div class="row"><button data-k="left">⟲</button><button data-k="fwd">▲</button><button data-k="back">▼</button><button data-k="right">⟳</button><button id="cam" class="on">Авто-кадр</button><button id="zi">＋</button><button id="zo">－</button></div></section>
@@ -130,13 +130,14 @@ async function fetchArea(lat,lon){var Z=await getElev(lat,lon),osm=await getOsm(
 function akey(lat,lon){return lat.toFixed(3)+','+lon.toFixed(3)}
 async function bestCached(lat,lon,lim){var ks=await idb('*')||[],b=null,bd=1e9,k0=111320*Math.cos(lat*Math.PI/180);ks.forEach(function(k){var p=k.split(',').map(Number),dx=(lon-p[1])*k0,dy=(lat-p[0])*110540;if(Math.abs(dx)<lim&&Math.abs(dy)<lim){var d=Math.hypot(dx,dy);if(d<bd){bd=d;b={k:k,p:p,d:d}}}});return b}
 /* T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН. Порядок источников:
-     1) нативный скачанный регион (LN.maps.regions, порог ~0.25°) →
-        DEM z14 с http://127.0.0.1:PORT/dem/… + osm.json с /osm/…;
+     1) нативный скачанный регион, ПОКРЫВАЮЩИЙ точку (правило D1 в bridge.js
+        nearestRegion: bbox + 1 км) → DEM z14 с http://127.0.0.1:PORT/dem/…
+        + osm.json с /osm/…; без единого внешнего запроса;
      2) IndexedDB-кэш участка (онлайн-кэш);
      3) онлайн fetchArea (исправленный Overpass + ротация зеркал);
-     4) демо-рельеф. Статус явно показывает источник. */
+     4) демо-рельеф. Источник всегда виден в #info (F1). */
 async function loadArea(lat,lon){
-  var my=++loadSeq,d=null,off=false,cl=lat,co=lon,src=null;
+  var my=++loadSeq,d=null,off=false,cl=lat,co=lon,src=null,topo=false;
   /* 1) ОФЛАЙН-РЕГИОН: локальный сервер тайлов (bridge.js LN.maps.loadOffline) */
   if(window.LN&&LN.maps&&LN.maps.loadOffline){
     try{
@@ -144,7 +145,7 @@ async function loadArea(lat,lon){
       if(my!==loadSeq)return;
       if(od&&od.Z){
         if(!od.osm)od.osm={elements:[]};
-        d=od;cl=lat;co=lon;src='ОФЛАЙН-РЕГИОН '+(od.key||'');
+        d=od;cl=lat;co=lon;src='ОФЛАЙН-РЕГИОН '+(od.key||'');topo=!!od.topo;
       }
     }catch(e){
       if(window.LN_DEBUG)console.warn('offline region:',e&&e.message);
@@ -168,12 +169,13 @@ async function loadArea(lat,lon){
   if(my!==loadSeq)return;
   /* 4) ДЕМО-рельеф: сети нет и региона не скачано */
   if(!d){
-    d={Z:demoElev(),osm:{elements:[]}};off=true;src='ДЕМО';
+    d={Z:demoElev(),osm:{elements:[]}};off=true;src='ДЕМО-РЕЛЬЕФ — скачайте район заранее';
   }
   if(d.osm===undefined)d.osm={elements:[]};
-  /* Статус источника: «ОФЛАЙН-РЕГИОН <key>» / «КЭШ» / «ОНЛАЙН» / «ДЕМО» */
-  if(window.LN&&LN.setAreaSource)LN.setAreaSource(src);
-  build(cl,co,d,off);
+  /* F1: источник участка — единственное постоянное место индикатора — #info;
+     его печатает build() (строка под канвой). LN.setAreaSource — no-op. */
+  LN._areaSrc=src;
+  build(cl,co,d,off,topo);
 }
 /* Карта вокруг пеленгатора ДО появления координат цели. setOwn приходит 1 Гц —
    guard areaLoading запрещает рестартовать loadArea (loadSeq) каждый фикс,
@@ -189,8 +191,22 @@ function ensureAreaAround(la,lo,force){
   var my=loadSeq;
   loadArea(la,lo).finally(function(){if(my===loadSeq)areaLoading=false});
 }
-function build(lat,lon,d,off){
-  A={lat0:lat,lon0:lon,Z:d.Z,off:off};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
+/* Участок для блока 05 ДО любого GNSS-фикса: источник — координаты цели
+   (поле блока 01), затем LN._ownPos. Без этого канва навсегда оставалась
+   в заглушке «ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…»: A создаётся только в build(),
+   а build() вызывался исключительно из ensureAreaAround (по первому
+  ownPosFix). geoMode при этом НЕ ставим — симуляция/компас блоков 01–04
+   не затрагиваются, точка «себя» на карте остаётся виртуальной. */
+function ensureAreaFromTarget(){
+  if(A)return;
+  var la=null,lo=null;
+  if(tgt&&isFinite(tgt.lat)&&isFinite(tgt.lon)){la=tgt.lat;lo=tgt.lon}
+  else if(LN._ownPos&&LN._ownPos.lat!=null&&LN._ownPos.lon!=null){la=LN._ownPos.lat;lo=LN._ownPos.lon}
+  if(la==null||lo==null)return;
+  ensureAreaAround(la,lo,true);
+}
+function build(lat,lon,d,off,topo){
+  A={lat0:lat,lon0:lon,Z:d.Z,off:off,topo:!!topo};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
   function T(p){return[(p.lon-(lon-dLo))/(2*dLo)*S,(lat+dLa-p.lat)/(2*dLa)*S]}
   c.fillStyle='#1b1f24';c.fillRect(0,0,S,S);var L=[[],[],[],[],[]],labels=[],cnt={b:0,w:0,r:0,v:0,h:0};
   function add(g,t){if(!g||g.length<2)return;var l,f=null,s=null,w=0,line=false,m=t.highway,cl=g[0].lat===g[g.length-1].lat&&g[0].lon===g[g.length-1].lon;
@@ -219,7 +235,10 @@ function build(lat,lon,d,off){
     cols[j*N+i2]='rgb('+Math.min(255,r/n*sh|0)+','+Math.min(255,g/n*sh|0)+','+Math.min(255,b/n*sh|0)+')'}
   A.cols=cols;A.zmin=zmin;A.zmax=zmax;A.labels=labels;A.cls=cls;order=null;PS=null;route=null;planTo=null;
   var o=[];if(cnt.b>600)o.push('город');else if(cnt.b>40)o.push('село / посёлок');else o.push('вне населённых пунктов');if(cnt.w)o.push('лес');if(cnt.r)o.push('река / ручей');if(cnt.v)o.push('водоём');if(cnt.h)o.push('дорог: '+cnt.h);
-  $('info').textContent=(off?'КАРТЫ НЕТ В ПАМЯТИ, показан демо-рельеф — скачайте район заранее: ':'УЧАСТОК: ')+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
+  /* F1: ЕДИНСТВЕННОЕ постоянное место индикатора источника — #info под канвой.
+     E3: атрибуция OpenTopoMap печатается ВСЕГДА, когда топослой реально
+     рисуется (лицензионное требование); без топотайлов строки нет. */
+  $('info').textContent=(LN._areaSrc||'')+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
   if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('КАРТА ВОКРУГ ПЕЛЕНГАТОРА — цель не выбрана');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}
@@ -361,7 +380,7 @@ function pick(id){
   if(n.lat!=null&&!(window.LN&&LN.nativeNav)){setTarget(n.lat,n.lon);return}
   tgt=null;blind=true;ai=true;PS=null;route=null;planTo=null;est2=null;
   if(window.LN&&LN.nativeNav){st('МАЯК ВЫБРАН: '+id+' — пеленг ведёт нативный движок');return}
-  if(A)st('ИИ ИЩЕТ '+id+' ПО СИГНАЛУ — ИДИТЕ ПО СТРЕЛКЕ');else if(me.lat!=null)loadArea(me.lat,me.lon);else st('ВЫБРАН '+id+': введите координаты района или включите «МОЯ ПОЗИЦИЯ»')}
+  if(A)st('ИИ ИЩЕТ '+id+' ПО СИГНАЛУ — ИДИТЕ ПО СТРЕЛКЕ');else if(me.lat!=null)loadArea(me.lat,me.lon);else if(LN._ownPos&&LN._ownPos.lat!=null)ensureAreaFromTarget();else st('ВЫБРАН '+id+': введите координаты района или включите «МОЯ ПОЗИЦИЯ»')}
 function nodeUpd(id,la,lo,r){if(!nodes[id]&&Object.keys(nodes).length>=40)return;if(la!=null&&(Math.abs(la)>90||Math.abs(lo)>180))la=lo=null;var n=nodes[id]||(nodes[id]={id:id});n.t=Date.now();if(r!=null)n.r=r;if(la!=null){n.lat=la;n.lon=lo}
   // НЕ выбираем автоматически — пользователь сам нажимает «ИСКАТЬ»
   /* В WebView сырой rssi/координаты узла в легаси не льём (см. pick()):
@@ -376,7 +395,7 @@ $('nset').onclick=function(){
   if(window.LN&&LN.onSearchRequest){LN.onSearchRequest();return}
   st('ВВЕДИТЕ ID МОДУЛЯ ИЛИ НАЖМИТЕ ИСКАТЬ С ПУСТЫМ ПОЛЕМ');
 };
-var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m)setTarget(+m[1],+m[2])},700)});
+var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m){setTarget(+m[1],+m[2]);ensureAreaFromTarget()}},700)});
 /* T2.4: обработчик #pre (легаси prefetch 3×3 км в IndexedDB) УДАЛЁН —
    блок 06 убран из разметки, селектор размера переехал в блок 05 (#msize),
    загрузку делает нативный MapDownloader (кнопки #mnear/#mdownload). */
@@ -425,9 +444,9 @@ function drawTerrain(w,h){
 var orderA=null;
 function drawMap(){
   dpr=fit(mv);var w=mv.width,h=mv.height;mx.setTransform(1,0,0,1,0,0);
-  /* Заглушка при !A: geoMode (есть GPS-фикс) → грузим участок вокруг пеленгатора;
-     иначе честное ожидание без сетевых запросов. */
-  if(!A){mx.fillStyle='#0b0d0a';mx.fillRect(0,0,w,h);mx.fillStyle='#6b7440';mx.font=(13*dpr)+'px monospace';mx.textAlign='center';mx.fillText(geoMode?'ЗАГРУЗКА УЧАСТКА ВОКРУГ ПЕЛЕНГАТОРА…':'ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА ИЛИ КООРДИНАТ ЦЕЛИ…',w/2,h/2);return}
+  /* G4: заглушка при !A различает: нет фикса — «ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…», есть
+     фикс — «ЗАГРУЗКА КАРТЫ ВОКРУГ ПЕЛЕНГАТОРА…» (участок грузит ensureAreaAround). */
+  if(!A){mx.fillStyle='#0b0d0a';mx.fillRect(0,0,w,h);mx.fillStyle='#6b7440';mx.font=(13*dpr)+'px monospace';mx.textAlign='center';mx.fillText(geoMode?'ЗАГРУЗКА КАРТЫ ВОКРУГ ПЕЛЕНГАТОРА…':'ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…',w/2,h/2);return}
   sc=zoom*w/3300;ox=w/2;oy=h*.62;
   /* Авто-кадр: без цели и без оценки — центрируем на себе с фиксированным
      обзором zoom 1.4 (формула 2300/(dz2+450) при dz2=0 давала 3.2 — отброшено).

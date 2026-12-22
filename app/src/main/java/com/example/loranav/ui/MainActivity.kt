@@ -137,10 +137,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions { startNavigationService() }
 
-        /* Офлайн-карты: при включённом флаге сервер тайлов поднимается
-           СИНХРОННО до загрузки WebView (порт уходит в JS через mapsPort).
-           При выключенном — сервер не создаётся, порт = 0. */
-        startTileServerIfEnabled()
+        /* Офлайн-карты: сервер тайлов поднимается БЕЗУСЛОВНО, СИНХРОННО
+           до загрузки WebView (порт уходит в JS через mapsPort). Аварийный
+           флаг MapsFeature гасит только скачивание, не раздачу того,
+           что уже скачано. */
+        startTileServer()
 
         web = WebView(this)
         web.settings.javaScriptEnabled = true
@@ -749,7 +750,6 @@ class MainActivity : AppCompatActivity() {
                     /* ── Офлайн-карты (Block 05): изолированные команды моста ──
                        Блоки 01–04 этих веток не касаются. */
                     "mapsPort" -> postToWeb("LN.maps.setPort(${tileServer?.localPort ?: 0})")
-                    "mapsToggle" -> toggleMapsFeature()
                     "downloadRegion" -> downloadRegion(arg)
                     "regionList" -> postToWeb("LN.maps.onRegionList(${regionsJson()})")
                     /* T1.6: отмена докачки выбранного региона (кнопка «Отмена»). */
@@ -771,12 +771,13 @@ class MainActivity : AppCompatActivity() {
     // ── Офлайн-карты (Block 05): изолированные хелперы ──────────────────────────────
 
     /**
-     * Старт TileFileServer при включённом флаге (до загрузки WebView).
+     * Старт TileFileServer (до загрузки WebView). Сервер работает ВСЕГДА:
+     * аварийный флаг MapsFeature гасит только постановку задач докачки
+     * (MapDownloader.doWork), но не раздачу уже скачанных регионов.
      * T1.1: MapDownloader.init() больше НЕ здесь — вызывается из
      * NavApp.onCreate() (Application-контекст, без гонки с WorkManager).
      */
-    private fun startTileServerIfEnabled() {
-        if (!MapsFeature.isEnabled(this)) return
+    private fun startTileServer() {
         runCatching {
             val server = TileFileServer(TileStore(this))
             server.start()
@@ -790,36 +791,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Переключение флага: ВКЛ — старт сервера + подписка на прогресс;
-     * ВЫКЛ — стоп сервера + отмена всех задач WorkManager + port=0 в JS.
-     */
-    private fun toggleMapsFeature() {
-        val on = MapsFeature.toggle(this)
-        if (on) {
-            startTileServerIfEnabled()
-            observeMapsWork()
-        } else {
-            runCatching { tileServer?.stop() }
-            tileServer = null
-            runCatching { MapDownloader.cancelAll(this) }
-        }
-        val port = tileServer?.localPort ?: 0
-        val json = JSONObject().apply {
-            put("enabled", on)
-            put("port", port)
-        }
-        postToWeb("LN.maps.onToggle($json)")
-    }
-
-    /**
      * Скачивание региона: arg = "lat,lon,sizeKm" (дефолт — Новочеркасск 9×9 км).
      * T1.6: размер 3/9/15 км приходит из селектора блока 05; предохранитель
      * MAX_TILES внутри MapDownloader отклонит слишком большой bbox с
-     * понятным сообщением в #mprog (а не молчаливым «ГОТОВ ✓»).
+     * понятным сообщением в #mprog (а не молчаливым «ГОТОВ ✓»):
+     * «регион слишком большой — уменьшите размер».
+     * Аварийный флаг MapsFeature (только отладка через run-as) гаситenqueue.
      */
     private fun downloadRegion(arg: String) {
         if (!MapsFeature.isEnabled(this)) {
-            toast("Офлайн-карты выключены")
+            toast("Офлайн-карты выключены (аварийный флаг)")
             return
         }
         val parts = arg.split(",")
@@ -831,10 +812,20 @@ class MainActivity : AppCompatActivity() {
         toast("Скачивание региона $key запущено")
     }
 
-    /** Список скачанных регионов для JS (команда regionList). */
+    /**
+     * Список регионов для JS (команда regionList): готовые И качающиеся
+     * (staging `<key>.tmp` — иначе нечего отменять кнопкой «Отмена»).
+     * C1: у каждого региона — рекурсивный размер каталога в байтах
+     * (считаем в Kotlin, не через TileFileServer); JS показывает
+     * «<key> · 9×9 км · ✓» и «Занято: <сумма> МБ».
+     */
     private fun regionsJson(): String {
+        val store = TileStore(this)
         val arr = JSONArray()
-        TileStore(this).listRegions().forEach { r ->
+        var totalBytes = 0L
+        store.listRegions().forEach { r ->
+            val bytes = store.dirSizeBytes(r.key)
+            totalBytes += bytes
             arr.put(JSONObject().apply {
                 put("key", r.key)
                 put("lat0", r.lat0)
@@ -843,9 +834,74 @@ class MainActivity : AppCompatActivity() {
                 put("ready", r.ready)
                 // Фаза 2: osm.json есть — карта отрисуется с подложкой
                 put("hasOsm", r.hasOsm)
+                // E2: топотайлы есть — JS рисует их как подложку (с атрибуцией)
+                put("hasTopo", store.hasTopo(r.key))
+                // C1: размер региона на диске
+                put("sizeBytes", bytes)
             })
         }
-        return arr.toString()
+        // Качающиеся регионы (активные задачи WorkManager): «загрузка… N%»
+        // в JS — иначе нечего отменять кнопкой «Отмена» (C2).
+        activeDownloads().forEach { w ->
+            totalBytes += store.dirSizeBytes("${w.key}.tmp")
+            arr.put(JSONObject().apply {
+                put("key", w.key)
+                put("lat0", w.lat0)
+                put("lon0", w.lon0)
+                put("sizeKm", w.sizeKm)
+                put("ready", false)
+                put("hasOsm", false)
+                put("hasTopo", false)
+                put("sizeBytes", store.dirSizeBytes("${w.key}.tmp"))
+                put("downloading", true)
+                put("pct", w.pct)
+            })
+        }
+        // Итоговая строка «Занято: … МБ» (C1) — отдельным полем.
+        return JSONObject().apply {
+            put("totalBytes", totalBytes)
+            put("regions", arr)
+        }.toString()
+    }
+
+    /** Активная задача докачки одного региона (для списка «загрузка… N%»). */
+    private data class ActiveDownload(
+        val key: String,
+        val lat0: Double,
+        val lon0: Double,
+        val sizeKm: Double,
+        val pct: Int,
+    )
+
+    /**
+     * Незавершённые задачи докачки из WorkManager (тег [MapDownloader.TAG_PUBLIC]).
+     * Ключ/координаты/размер — из InputData задачи, pct — из прогресса.
+     */
+    private fun activeDownloads(): List<ActiveDownload> {
+        val out = mutableListOf<ActiveDownload>()
+        val infos = runCatching {
+            WorkManager.getInstance(this)
+                .getWorkInfosByTag(MapDownloader.TAG_PUBLIC)
+                .get()
+        }.getOrDefault(emptyList())
+        infos.filter { !it.state.isFinished }.forEach { info ->
+            // Ключ региона — из тега задачи (MapDownloader.regionTag); InputData
+            // из WorkInfo публично не отдаётся.
+            val key = info.tags
+                .firstOrNull { it.startsWith(MapDownloader.REGION_TAG_PREFIX) }
+                ?.removePrefix(MapDownloader.REGION_TAG_PREFIX)
+                ?: return@forEach
+            out.add(
+                ActiveDownload(
+                    key = key,
+                    lat0 = 0.0,
+                    lon0 = 0.0,
+                    sizeKm = 0.0,
+                    pct = info.progress.getInt("pct", 0),
+                ),
+            )
+        }
+        return out
     }
 
     /**

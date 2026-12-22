@@ -113,3 +113,18 @@ D/NavigatorService: 🎯 selectedNode set to: 3930582217
    проверьте часы телефона и пеленгатора (окно считается по часам телефона).
 3. Список есть, но без RSSI — узел слышен только сетью; для пеленга нужен прямой
    приём (`hops_away == 0`) и его нужно выбрать маяком, чтобы пошли авто-пинги.
+
+## Аварийный выключатель офлайн-карт (MapsFeature)
+
+Карты работают всегда (сервер тайлов стартует безусловно в `MainActivity.onCreate`);
+флаг `maps_enabled` в SharedPreferences (`maps_feature.xml`) — только аварийный
+выключатель скачивания, без UI. Выключить на debug-сборке через run-as:
+
+```bash
+adb shell run-as com.example.loranav sh -c 'printf "%s" "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><map><boolean name=\"maps_enabled\" value=\"false\" /></map>" > shared_prefs/maps_feature.xml'
+```
+
+Вернуть — та же команда с `value=\"true\"`; после изменения перезапустить
+приложение. При `false`: `MapDownloader.doWork` отменяет загрузку регионов,
+`downloadRegion` не ставит задачу (toast в UI); раздача уже скачанных регионов
+локальным сервером продолжает работать.

@@ -167,4 +167,85 @@ class MapDownloaderTest {
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.kumi.systems") })
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.private.coffee") })
     }
+
+    // ══ D1: правило покрытия региона (parity с regionCovers в bridge.js) ══
+
+    /** Точка в центре региона 9×9 км — покрывается. */
+    @Test
+    fun `point at region center is covered`() {
+        assertTrue(
+            MapDownloader.regionCovers(47.4877, 40.0806, 9.0, 47.4877, 40.0806),
+        )
+    }
+
+    /**
+     * Критерий F: точка на границе региона с допуском 1 км — ПОКРЫВАЕТСЯ.
+     * 9×9 км: половина стороны ≈ 0.0407° по широте; допуск (sizeKm/2+1)/110.54
+     * строго больше половины стороны — значит точка на границе внутри.
+     */
+    @Test
+    fun `point at boundary within 1 km tolerance is covered`() {
+        val halfSideLat = 9.0 / 2.0 / 110.54
+        val tolLat = (9.0 / 2.0 + 1.0) / 110.54
+        assertTrue("допуск должен превышать половину стороны", tolLat > halfSideLat)
+        assertTrue(
+            "точка на границе (±1 км) должна покрываться",
+            MapDownloader.regionCovers(47.4877, 40.0806, 9.0, 47.4877 + halfSideLat + 0.005, 40.0806),
+        )
+    }
+
+    /**
+     * Критерий F: точка в 10 км за границей — НЕ покрывается (никакой
+     * молчаливой подмены чужим регионом; старый порог «0.25° по центру» это
+     * пропускал: 10 км ≈ 0.09° < 0.25°).
+     */
+    @Test
+    fun `point 10 km beyond boundary is NOT covered`() {
+        val halfSideLat = 9.0 / 2.0 / 110.54
+        assertFalse(
+            "10 км за границей по широте не должны покрываться",
+            MapDownloader.regionCovers(47.4877, 40.0806, 9.0, 47.4877 + halfSideLat + 10.0 / 110.54, 40.0806),
+        )
+        val mLon = 111.32 * Math.cos(Math.toRadians(47.4877))
+        val halfSideLon = 9.0 / 2.0 / mLon
+        assertFalse(
+            "10 км за границей по долготе не должны покрываться",
+            MapDownloader.regionCovers(47.4877, 40.0806, 9.0, 47.4877, 40.0806 + halfSideLon + 10.0 / mLon),
+        )
+    }
+
+    /** D1: старого порога «0.25° по центру» больше нет — точка в ~20 км
+     *  от центра региона 9×9 км вне покрытия. */
+    @Test
+    fun `old center-threshold behavior is gone`() {
+        assertFalse(
+            MapDownloader.regionCovers(47.4877, 40.0806, 9.0, 47.4877 + 0.18, 40.0806),
+        )
+    }
+
+    /** D1: допуск по долготе сжимается с широтой (111.32·cos(lat)). */
+    @Test
+    fun `longitude tolerance shrinks with latitude`() {
+        val m60 = 111.32 * Math.cos(Math.toRadians(60.0))
+        val dLon60 = (9.0 / 2.0 + 1.0) / m60
+        assertTrue(
+            MapDownloader.regionCovers(60.0, 40.0, 9.0, 60.0, 40.0 + dLon60 - 1e-9),
+        )
+        assertFalse(
+            MapDownloader.regionCovers(60.0, 40.0, 9.0, 60.0, 40.0 + dLon60 + 1e-4),
+        )
+    }
+
+    /**
+     * C1: контракт размера региона для regionsJson — ключ детерминирован
+     * (тот же квадрат = тот же каталог = тот же sizeBytes), HOME_KEY защищён.
+     */
+    @Test
+    fun `region size key contract for sizeBytes`() {
+        assertEquals(TileStore.HOME_KEY, "home")
+        assertEquals(
+            TileStore.Region.makeKey(47.4877, 40.0806, 9.0),
+            TileStore.Region.makeKey(47.4877, 40.0806, 9.0),
+        )
+    }
 }

@@ -874,14 +874,12 @@
      в статус-строке вместо «молча ничего не происходит». */
   try {
 
-  var PORT = 0;            // 0 = выключено
+  var PORT = 0;            // 0 = сервер тайлов ещё не ответил (порт придёт через mapsPort)
   var cacheCanvas = null;  // offscreen-буфер DEM под текущий зум
   var cacheZoom = 0;       // зум, для которого построен кэш
   var cacheKey = null;
   var building = false;
   var regionList = [];
-  /* «КАРТЫ НА КАРТЕ»: рисуем ли офлайн-рельеф в блоке 05 (см. renderFrame) */
-  var onMap = false;
 
   function cmd(c, a) { try { Android.cmd(c, a || ''); } catch (e) { /* мост не готов */ } }
   function $(id) { return document.getElementById(id); }
@@ -891,28 +889,21 @@
     try { LN.status('LN.maps ОШИБКА: ' + (e && e.message ? e.message : e)); } catch (x) {}
   }
 
-  /* ── Активация/деактивация ────────────────────────────────────────────── */
+  /* ── Активация ──────────────────────────────────────────────────────── */
 
-  /* Панель #mapsPanel видна ВСЕГДА внутри Android-моста (иначе «курица и яйцо»:
-     кнопка «КАРТЫ: ВКЛ» сама лежит в панели — спрятанная панель невозможна
-     к включению). При PORT == 0 гасим только действия (скачать/удалить/на карту),
-     сам переключатель флага остаётся рабочим. */
+  /* Панель #mapsPanel видна ВСЕГДА внутри Android-моста (в браузере — нет).
+     Переключателей больше нет: карты работают всегда, при PORT == 0 гасим
+     только действия (скачать/удалить/отменить/список). */
   function paintPanel() {
     var panel = $('mapsPanel');
     if (panel) panel.style.display = 'flex';
-    var flag = $('mflag');
-    if (flag) {
-      flag.textContent = 'КАРТЫ: ' + (PORT > 0 ? 'ВКЛ' : 'ВЫКЛ');
-      flag.classList.toggle('on', PORT > 0);
-    }
-    var dl = $('mdownload'), del = $('mdelete'), mp = $('mmap');
+    var dl = $('mdownload'), del = $('mdelete');
     var near = $('mnear'), cancel = $('mcancel'), size = $('msize');
     if (dl) dl.disabled = PORT <= 0;
     if (del) del.disabled = PORT <= 0;
     if (near) near.disabled = PORT <= 0;
     if (cancel) cancel.disabled = PORT <= 0;
     if (size) size.disabled = PORT <= 0;
-    if (mp && PORT <= 0) { mp.classList.remove('on'); onMap = false; }
     var sel = $('mregion');
     if (sel) sel.disabled = PORT <= 0;
   }
@@ -922,39 +913,44 @@
     paintPanel();
     if (PORT > 0) {
       cmd('regionList');
-      st('ОФЛАЙН-КАРТЫ: ВКЛ — «КАРТЫ НА КАРТЕ» включает рельеф в блоке 05');
     } else {
       cacheCanvas = null; cacheKey = null;
-      st('ОФЛАЙН-КАРТЫ: ВЫКЛ');
+      st('ЛОКАЛЬНЫЙ СЕРВЕР КАРТ НЕДОСТУПЕН');
     }
   }
 
   /* Публичный API модуля (вызывается из Kotlin через evaluateJavascript). */
   LN.maps = {
     setPort: function (p) { activate(p); },
-    onToggle: function (s) {
-      var on = !!(s && s.enabled);
-      activate(on ? (s.port | 0) : 0);
-      if (on) cmd('regionList');
-    },
-    onRegionList: function (list) {
-      regionList = Array.isArray(list) ? list : [];
+    /* C1: Kotlin присылает {totalBytes, regions:[{key,lat0,lon0,sizeKm,
+       ready,hasOsm,hasTopo,sizeBytes,downloading?,pct?}]} — список готовых
+       И докачивающихся регионов + строка «Занято: … МБ» под списком. */
+    onRegionList: function (payload) {
+      var list = payload && Array.isArray(payload.regions) ? payload.regions : [];
+      var total = (payload && payload.totalBytes) | 0;
+      regionList = list;
       var sel = $('mregion');
-      if (!sel) return;
-      sel.innerHTML = '';
-      var o = document.createElement('option');
-      o.value = '';
-      o.textContent = regionList.length ? 'регион…' : 'регионов нет';
-      sel.appendChild(o);
-      regionList.forEach(function (r) {
-        var op = document.createElement('option');
-        op.value = r.key;
-        op.textContent = r.key + (r.ready ? ' ✓' : '') + (r.hasOsm ? ' · OSM' : '');
-        sel.appendChild(op);
-      });
+      if (sel) {
+        sel.innerHTML = '';
+        var o = document.createElement('option');
+        o.value = '';
+        o.textContent = regionList.length ? 'регион…' : 'регионов нет';
+        sel.appendChild(o);
+        regionList.forEach(function (r) {
+          var op = document.createElement('option');
+          op.value = r.key;
+          op.textContent = r.key + ' · ' + (r.sizeKm | 0) + '×' + (r.sizeKm | 0) + ' км · ' +
+            (r.downloading ? 'загрузка… ' + (r.pct | 0) + '%' : (r.ready ? '✓' : '—'));
+          sel.appendChild(op);
+        });
+      }
+      var occ = $('mocc');
+      if (occ) occ.textContent = total > 0
+        ? 'Занято: ' + (Math.round(total / 104857.6) / 10) + ' МБ'
+        : 'Занято: 0 МБ';
     },
     port: function () { return PORT; },
-    /** T2.2: список готовых регионов для loadArea (local-first). */
+    /** T2.2: список регионов для loadArea (local-first). */
     regions: function () { return regionList.slice(); },
     /** T2.2: DEM-сетка + OSM из нативного региона (см. реализацию ниже). */
     loadOffline: function (lat, lon) { return loadOfflineArea(lat, lon); },
@@ -993,37 +989,12 @@
     if (el) { el.textContent = String(msg || 'ошибка загрузки'); el.style.color = '#ffb020'; }
   };
 
-  /* ── Панель управления (только секция 05) ─────────────────────────────── */
 
-  var flagBtn = $('mflag');
-  if (flagBtn) flagBtn.onclick = function () { cmd('mapsToggle'); };
-
-  /* T4.1: «ТОПО: ВКЛ/ВЫКЛ» — переключатель растра OpenTopoMap поверх
-     локальной OSM-текстуры. Флаг onTopo уходит в Kotlin (downloadRegion с
-     суффиксом «,topo») и в renderTopoOverlay(). */
-  var onTopo = false;
-  var topoBtn = $('mtopo');
-  if (topoBtn) topoBtn.onclick = function () {
-    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
-    onTopo = !onTopo;
-    topoBtn.classList.toggle('on', onTopo);
-    topoBtn.textContent = 'ТОПО: ' + (onTopo ? 'ВКЛ' : 'ВЫКЛ');
-    st(onTopo
-      ? 'ТОПО-СЛОЙ: ВКЛ — © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)'
-      : 'ТОПО-СЛОЙ: ВЫКЛ');
-    renderTopoOverlay();
-  };
-
-  /* «Карты на карте» — СТАТИЧНАЯ кнопка #mmap в разметке секции 05 (панель
-     #mapsPanel). Здесь только обработчик: DOM-кнопку не создаём и никуда не
-     переносим — ряд управления камерой ([data-k]) остаётся нетронутым. */
-  var mapBtn = $('mmap');
-  if (mapBtn) mapBtn.onclick = function () {
-    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
-    onMap = !onMap;
-    mapBtn.classList.toggle('on', onMap);
-    st(onMap ? 'ОФЛАЙН-РЕЛЬЕФ: ВКЛ — ＋/− приближает (перестроит из z13/z14)' : 'ОФЛАЙН-РЕЛЬЕФ: ВЫКЛ');
-  };
+  /* ── Панель управления (только секция 05).
+     Состав панели зафиксирован (раздел B промпта): #mlatlon, #msize,
+     #mnear, #mdownload, #mprog, #mregion + #mdelete/#mcancel, #mocc.
+     #mflag/#mmap/#mtopo/#mdiag УДАЛЕНЫ: переключателей нет — рельеф
+     всегда, топослой рисуется автоматически при наличии топотайлов. */
 
   /* T1.6: размер региона из селектора #msize (3/9/15 км). */
   function selectedSizeKm() {
@@ -1034,7 +1005,7 @@
 
   var dlBtn = $('mdownload');
   if (dlBtn) dlBtn.onclick = function () {
-    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    if (PORT <= 0) { st('ЛОКАЛЬНЫЙ СЕРВЕР КАРТ НЕДОСТУПЕН — скачивание невозможно'); return; }
     var m = (($('mlatlon') || {}).value || '').match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);
     var lat = m ? m[1] : '47.4877', lon = m ? m[2] : '40.0806';
     var size = selectedSizeKm();
@@ -1048,7 +1019,7 @@
      NavState.ownPosFix). Нет фикса — понятный статус, а не дефолтный район. */
   var nearBtn = $('mnear');
   if (nearBtn) nearBtn.onclick = function () {
-    if (PORT <= 0) { st('ОФЛАЙН-КАРТЫ ВЫКЛЮЧЕНЫ — включите «КАРТЫ»'); return; }
+    if (PORT <= 0) { st('ЛОКАЛЬНЫЙ СЕРВЕР КАРТ НЕДОСТУПЕН — скачивание невозможно'); return; }
     var op = LN._ownPos;
     if (!op || op.lat == null || op.lon == null) {
       st('НЕТ ФИКСА ПОЗИЦИИ — включите GPS / дождитесь первого фикса');
@@ -1072,41 +1043,6 @@
     if (!sel || !sel.value) { st('ВЫБЕРИТЕ РЕГИОН В СПИСКЕ ДЛЯ ОТМЕНЫ'); return; }
     cmd('regionCancel', sel.value);
     st('ОТМЕНА СКАЧИВАНИЯ: ' + sel.value);
-  };
-
-  /* T0.2: «Диагностика» — доступность Terrarium S3 (+зеркало), зеркал
-     Overpass и OpenTopoMap. GET с timeout 10 с; код/ошибка по каждому
-     показывается в #mdiagout. CORS: для S3/OPNT прокси не нужно (обычный
-     fetch читает код ответа); для Overpass GET может давать CORS-отказ —
-     тогда показываем «ошибка: …» (сеть есть, тело не прочитано). */
-  var diagBtn = $('mdiag');
-  if (diagBtn) diagBtn.onclick = async function () {
-    var out = $('mdiagout');
-    if (!out) return;
-    out.style.display = 'block';
-    out.textContent = 'ДИАГНОСТИКА СЕТИ…';
-    var targets = [
-      ['terrarium (s3.amazonaws.com)', 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/12/2503/1266.png'],
-      ['terrarium (зеркало)', 'https://elevation-tiles-prod.s3.amazonaws.com/terrarium/12/2503/1266.png'],
-      ['overpass-api.de', 'https://overpass-api.de/api/interpreter'],
-      ['overpass.kumi.systems', 'https://overpass.kumi.systems/api/interpreter'],
-      ['overpass.private.coffee', 'https://overpass.private.coffee/api/interpreter'],
-      ['opentopomap', 'https://a.tile.opentopomap.org/12/2503/1266.png'],
-    ];
-    var lines = [];
-    for (var i = 0; i < targets.length; i++) {
-      var t = targets[i];
-      var res;
-      try {
-        var r = await fetch(t[1], { signal: (window.AbortSignal && AbortSignal.timeout) ? AbortSignal.timeout(10000) : undefined });
-        res = 'HTTP ' + r.status;
-      } catch (e) {
-        res = (e && e.name === 'TimeoutError') ? 'таймаут 10 с' : 'ошибка: ' + (e && e.message ? e.message : e);
-      }
-      lines.push(t[0] + ': ' + res);
-      out.textContent = lines.join('\n');
-    }
-    st('ДИАГНОСТИКА ЗАВЕРШЕНА');
   };
 
   var delBtn = $('mdelete');
@@ -1148,26 +1084,37 @@
     ];
   }
 
-  /* АВТОПОДБОР региона: скачанный и готовый ближайший к центру участка.
-     Ручной выбор из списка не нужен — список только для удаления. */
+  /* D1: АВТОПОДБОР региона ПО ПОКРЫТИЮ. Регион подходит, если точка
+     попадает в его bbox с допуском 1 км (не «порог по центру»): точка в
+     10 км за границей чужой регион НЕ подхватывает. Из нескольких
+     подходящих — ближайший по центру. Логика продублирована нативно
+     (MapDownloader.regionCovers) — тесты на RuleParity. */
+  function regionCovers(r, lat, lon) {
+    var sizeKm = r.sizeKm || 9;
+    var tolLat = (sizeKm / 2 + 1) / 110.54;                 // ° широты, +1 км
+    var mLon = Math.max(1, 111.32 * Math.cos(lat * Math.PI / 180));
+    var tolLon = (sizeKm / 2 + 1) / mLon;                   // ° долготы, +1 км
+    return Math.abs(lat - r.lat0) <= tolLat && Math.abs(lon - r.lon0) <= tolLon;
+  }
   function nearestRegion(lat0, lon0) {
     var best = null, bd = 1e9;
     regionList.forEach(function (r) {
       if (!r.ready) return;
-      var d = Math.hypot(r.lat0 - lat0, r.lon0 - lon0); // градусы, ~111 км/°
-      if (d < bd && d < 0.25) { bd = d; best = r; }    // в пределах ~25 км
+      if (!regionCovers(r, lat0, lon0)) return;
+      var d = Math.hypot(r.lat0 - lat0, r.lon0 - lon0);
+      if (d < bd) { bd = d; best = r; }
     });
     return best;
   }
 
   /* ══ T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН — loadOfflineArea ══════════════════════
      Строит данные участка для штатного build() из нативного региона:
-       1. nearestRegion(lat,lon) — готовый регион в пределах ~0.25°;
+       1. nearestRegion(lat,lon) — готовый регион, ПОКРЫВАЮЩИЙ точку (D1);
        2. DEM z14 с http://127.0.0.1:PORT/dem/<key>/14/… → высота в сетку
           W×W (как getElev: R=1500 м вокруг цели, N=110, W=111);
        3. osm.json с /osm/<key>.json (опционально — нет файла = нет подложки).
      Возвращает null, если региона нет или DEM пуст — loadArea пойдёт дальше
-     (IndexedDB → онлайн → демо). */
+     (IndexedDB → онлайн → демо). Сетевых запросов, кроме 127.0.0.1, нет. */
   function pxX(lon, z) { return (lon + 180) / 360 * Math.pow(2, z) * 256; }
   function pxY(lat, z) {
     var r = lat * Math.PI / 180;
@@ -1183,7 +1130,7 @@
     if (PORT <= 0) { dlog('нет PORT'); return null; }
     var region = nearestRegion(lat, lon);
     if (!region) {
-      dlog('ближайший регион не найден (порог 0.25°)');
+      dlog('регион, покрывающий точку (bbox + 1 км), не найден');
       return null;
     }
     dlog('регион ' + region.key + ' z14');
@@ -1244,7 +1191,10 @@
       var r2 = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
       if (r2.ok) osm = await r2.json();
     } catch (e) { /* нет osm.json — рельеф без подложки */ }
-    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon };
+    /* E2: топотайлы у региона есть — build() нарисует их как подложку
+       ВСЕГДА (без переключателя) и напечатает атрибуцию OpenTopoMap. */
+    var topo = !!region.hasTopo;
+    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo };
   }
 
   function buildRegionCache(region, zoom) {
@@ -1380,38 +1330,29 @@
   /* T2.3: renderFrame УДАЛЁН. Офлайн-DEM больше не подменяет drawMap:
      loadOfflineArea() кладёт сетку З/ЦВЕТ в A.Z/A.cols штатного build(),
      поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда.
-     «Карты на карте» оставлены как переключатель hillshade+горизонталей
-     поверх (buildRegionCache/cacheCanvas — не тронуты, но и не рисуются
-     подменяющим хуком). */
+     «Карты на карте» УДАЛЕНЫ: рельеф рендерится всегда при наличии
+     региона и порта (buildRegionCache/cacheCanvas — легаси-кэш зумов,
+     не рисует ничего сам по себе). */
 
-  /* T4.1: ТОПО-СЛОЙ (OpenTopoMap). Нативная часть качает растр в
-     filesDir/maps/<key>/topo/ и отдаёт его на /topo/<key>/<z>/<x>/<y>.png;
-     здесь — подстановка растра КАК ИСТОЧНИКА ЦВЕТОВ участка: если топослой
-     включён и у региона есть topo-тайлы, loadOfflineArea берёт цвета из
-     растра (подложка вместо локальной OSM-текстуры). Атрибуция обязательна:
-     «© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)» —
-     печатается в #info при построении участка.
+  /* E2/E3: ТОПОСЛОЙ БЕЗ КНОПКИ. Нативная часть кладёт растр в
+     filesDir/maps/<key>/topo/ и отдаёт его на /topo/<key>/<z>/<x>/<y>.png.
+     Если у АКТИВНОГО региона есть топотайлы (hasTopo из regionList) —
+     loadOfflineArea помечает участок topo:true, а build() (HTML) рисует
+     такую подложку всегда и печатает ОБЯЗАТЕЛЬНУЮ атрибуцию:
+     «© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)».
+     Топотайлов нет — штатный рендер: hillshade + горизонтали 10 м,
+     атрибуция не печатается.
      ВАЖНО: тайлы tile.openstreetmap.org НЕ качаются (bulk/offline запрещён). */
-  function renderTopoOverlay() {
-    var info = $('info');
-    if (!info) return;
-    if (onTopo) {
-      info.textContent = 'ТОПО-СЛОЙ: OpenTopoMap z12–z13 · '
-        + '© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)';
-    }
-  }
 
-  /* T2.2: источник участка для статуса («ОФЛАЙН-РЕГИОН <key>» / «КЭШ» /
-     «ОНЛАЙН» / «ДЕМО») — пишет loadArea() в lora-navigator.html. */
-  LN.setAreaSource = function (src) {
-    if (!src) return;
-    st('УЧАСТОК: ' + src);
-  };
+  /* F1: источник участка («ОФЛАЙН-РЕГИОН <key>» / «КЭШ» / «ОНЛАЙН» /
+     «ДЕМО-РЕЛЬЕФ») печатаЕТСЯ единственно в #info под канвой — это делает
+     build() в lora-navigator.html. #st остаётся только для событий. */
+  LN.setAreaSource = function () { /* намеренно no-op: см. #info выше */ };
 
   /* ── Инициализация без гонок: спрашиваем порт у Kotlin сами ───────────── */
-  /* Панель показываем СРАЗУ (до ответа mapsPort): кнопка «КАРТЫ: ВЫКЛ» —
-     точка входа, без неё флаг включить невозможно (display:none в HTML —
-     только для браузерного режима, где Android-моста нет). */
+  /* Панель показываем СРАЗУ (до ответа mapsPort): переключателей больше нет,
+     панели нечего «включать» (display:none в HTML — только для браузерного
+     режима, где Android-моста нет). */
   var panel0 = $('mapsPanel');
   if (panel0) panel0.style.display = 'flex';
   paintPanel();

@@ -165,6 +165,29 @@ class TileStore(private val context: Context) {
         File(context.filesDir, "maps/$key.tmp").deleteRecursively()
     }
 
+    /**
+     * Рекурсивный размер каталога региона в байтах (C1: «Занято: … МБ»).
+     * Принимает как ключ готового региона, так и «<key>.tmp» (staging).
+     * Несуществующий каталог = 0; недоступные файлы пропускаются.
+     */
+    fun dirSizeBytes(key: String): Long {
+        val dir = File(context.filesDir, "maps/$key")
+        if (!dir.isDirectory) return 0L
+        return dir.walkTopDown()
+            .filter { it.isFile }
+            .sumOf { runCatching { it.length() }.getOrDefault(0L) }
+    }
+
+    /**
+     * E2: у региона есть скачанные топотайлы (topo/ непуст) — JS рисует их
+     * как подложку ВСЕГДА, без переключателя.
+     */
+    fun hasTopo(key: String): Boolean {
+        val base = resolveTilesDir(key) ?: return false
+        val topo = File(base, "topo")
+        return topo.isDirectory && topo.walkTopDown().any { it.isFile && it.length() > 0 }
+    }
+
     /** Удаление региона (home-ключ заблокирован — защита от удаления « home»). */
     fun deleteRegion(key: String): Boolean {
         if (key == HOME_KEY) return false
