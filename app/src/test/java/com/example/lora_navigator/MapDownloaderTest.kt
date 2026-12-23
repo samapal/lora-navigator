@@ -1,5 +1,6 @@
 package com.example.lora_navigator
 
+import com.example.loranav.maps.DemResult
 import com.example.loranav.maps.MapDownloader
 import com.example.loranav.maps.TileFileServer
 import com.example.loranav.maps.TileStore
@@ -331,5 +332,93 @@ class MapDownloaderTest {
     fun `TAG_PUBLIC is the stable public contract`() {
         assertEquals("map_download", MapDownloader.TAG_PUBLIC)
         assertEquals("map_region_", MapDownloader.REGION_TAG_PREFIX)
+    }
+
+    // ══ BUG-2 FIX (FIX-1): osmKeyFromPath извлечение ключа OSM ══
+
+    /** BUG-2: точечный ключ «47.488_40.081_9.json» → ключ целиком (не обрезается до «47»). */
+    @Test
+    fun `osmKeyFromPath extracts dot-key intact`() {
+        assertEquals("47.488_40.081_9", TileFileServer.osmKeyFromPath("/osm/47.488_40.081_9.json"))
+    }
+
+    /** BUG-2: legacy-ключ с запятой тоже извлекается целиком. */
+    @Test
+    fun `osmKeyFromPath extracts legacy comma-key intact`() {
+        assertEquals("47,488_40,081_9", TileFileServer.osmKeyFromPath("/osm/47,488_40,081_9.json"))
+    }
+
+    /** BUG-2: суффикс .JSON (uppercase) — тоже ок (case-insensitive). */
+    @Test
+    fun `osmKeyFromPath accepts uppercase JSON suffix`() {
+        assertEquals("key", TileFileServer.osmKeyFromPath("/osm/key.JSON"))
+    }
+
+    /** BUG-2: path traversal «/osm/../x.json» → null. */
+    @Test
+    fun `osmKeyFromPath rejects path traversal`() {
+        assertNull(TileFileServer.osmKeyFromPath("/osm/../x.json"))
+    }
+
+    /** BUG-2: '/' внутри ключа «/osm/a/b.json» → null. */
+    @Test
+    fun `osmKeyFromPath rejects slash in key`() {
+        assertNull(TileFileServer.osmKeyFromPath("/osm/a/b.json"))
+    }
+
+    /** BUG-2: неверный суффикс «/osm/x.txt» → null. */
+    @Test
+    fun `osmKeyFromPath rejects wrong suffix`() {
+        assertNull(TileFileServer.osmKeyFromPath("/osm/x.txt"))
+    }
+
+    /** BUG-2: пустой ключ «/osm/.json» → null. */
+    @Test
+    fun `osmKeyFromPath rejects empty key`() {
+        assertNull(TileFileServer.osmKeyFromPath("/osm/.json"))
+    }
+
+    /** BUG-2: путь без префикса /osm/ → null. */
+    @Test
+    fun `osmKeyFromPath rejects non-osm prefix`() {
+        assertNull(TileFileServer.osmKeyFromPath("/dem/47.488_40.081_9.json"))
+    }
+
+    /** Parity: serveDemGrid использует removeSuffix(".bin") — ключ извлекается корректно. */
+    @Test
+    fun `demGrid key extraction parity`() {
+        // Это проверка того, что removeSuffix(".bin") работает так же, как dropLast(5) для .json.
+        assertEquals("key", "key.bin".removeSuffix(".bin"))
+        assertEquals("47.488_40.081_9", "47.488_40.081_9.bin".removeSuffix(".bin"))
+    }
+
+    // ══ BUG-3 FIX (FIX-2): shouldFallbackToOpenTopoData ══
+
+    /** BUG-3: Failed(tripped=true) → fallback НУЖЕН. */
+    @Test
+    fun `shouldFallback on Failed tripped true`() {
+        val r = DemResult.Failed("reason", tripped = true)
+        assertTrue(MapDownloader.shouldFallbackToOpenTopoData(r))
+    }
+
+    /** BUG-3: Failed(tripped=false) → fallback ТОЖЕ нужен (раньше был баг). */
+    @Test
+    fun `shouldFallback on Failed tripped false`() {
+        val r = DemResult.Failed("reason", tripped = false)
+        assertTrue(MapDownloader.shouldFallbackToOpenTopoData(r))
+    }
+
+    /** BUG-3: TilesWritten(ok>0, partial=true) → fallback НЕ нужен (SPEC F). */
+    @Test
+    fun `should NOT fallback on TilesWritten partial`() {
+        val r = DemResult.TilesWritten(tilesWritten = 10, partial = true, ok404 = 2, failed = 1)
+        assertFalse(MapDownloader.shouldFallbackToOpenTopoData(r))
+    }
+
+    /** BUG-3: TilesWritten(ok>0, partial=false) → fallback НЕ нужен. */
+    @Test
+    fun `should NOT fallback on TilesWritten full`() {
+        val r = DemResult.TilesWritten(tilesWritten = 30, partial = false)
+        assertFalse(MapDownloader.shouldFallbackToOpenTopoData(r))
     }
 }

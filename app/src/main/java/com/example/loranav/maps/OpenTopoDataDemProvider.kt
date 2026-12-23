@@ -153,6 +153,8 @@ class OpenTopoDataDemProvider(
         val coverage = loaded.toFloat() / (n * n)
         Log.i(TAG, "OpenTopoData: grid=$n×$n loaded=$loaded coverage=" +
             "${(coverage * 100).toInt()}% blocked=$blocked")
+        // BUG-6 / FIX-5: логирование в файл для диагностики.
+        MapsDebugLog.log(SOURCE_ID, "sampleGrid: grid=${n}x${n} loaded=$loaded coverage=${(coverage * 100).toInt()}% blocked=$blocked budget_before=${budget.used()}/${DAILY_REQUEST_LIMIT}")
         DemResult.GridData(n, heights, geometry, SOURCE_ID, coverage)
     }
 

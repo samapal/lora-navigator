@@ -167,15 +167,8 @@ class TileFileServer(private val store: TileStore) {
      * не должен висеть в сети.
      */
     private fun serveOsm(path: String, out: OutputStream) {
-        val rel = path.removePrefix(OSM_PREFIX).trimStart('/')
-        if (rel.isEmpty() || rel.contains("..") || !rel.lowercase().endsWith(".json")) {
-            respond(out, 404, "Not Found", ByteArray(0))
-            return
-        }
-        val key = rel.removeSuffix(".json").let { s ->
-            s.substringBeforeLast('.', s) // «<key>.json»
-        }
-        if (key.isEmpty() || key.contains('/')) {
+        val key = osmKeyFromPath(path)
+        if (key == null) {
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
@@ -287,6 +280,37 @@ class TileFileServer(private val store: TileStore) {
 
     companion object {
         private const val TAG = "TileFileServer"
+
+        /**
+         * Извлечение ключа OSM из пути /osm/<key>.json.
+         *
+         * BUG-2 FIX: раньше использовался substringBeforeLast('.'), что обрезало
+         * точечный ключ «47.488_40.081_9» до «47». Теперь ключ = rel целиком
+         * без суффикса ".json" (dropLast(5)), согласованно с guard
+         * rel.lowercase().endsWith(".json").
+         *
+         * Валидация:
+         *  - префикс /osm/
+         *  - суффикс .json (case-insensitive)
+         *  - запрет ".." (path traversal)
+         *  - запрет '/' внутри ключа
+         *  - пустой ключ → null
+         *
+         * @return ключ региона или null если путь невалиден.
+         */
+        fun osmKeyFromPath(path: String): String? {
+            if (!path.startsWith(OSM_PREFIX)) return null
+            val rel = path.removePrefix(OSM_PREFIX).trimStart('/')
+            if (rel.isEmpty() || rel.contains("..") || !rel.lowercase().endsWith(".json")) {
+                return null
+            }
+            // Ключ = rel ЦЕЛИКОМ без суффикса ".json" (5 символов).
+            val key = rel.dropLast(5)
+            if (key.isEmpty() || key.contains('/')) {
+                return null
+            }
+            return key
+        }
 
         /**
          * Диагностика полевых 404 (тест офлайн-карт): логируем каждый запрос

@@ -62,15 +62,19 @@ class MapDownloader(
     /**
      * Диагностика без logcat (LineageOS может блокировать logd).
      * Пишем каждый шаг загрузки в файл download_debug.log в cacheDir.
+     *
+     * BUG-6 / FIX-5: делегируем в MapsDebugLog для единообразия с провайдерами.
      */
     private val debugLog by lazy {
         val f = java.io.File(context.cacheDir, "download_debug.log")
-        f.writeText("=== ${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} ===\n")
+        // Инициализируем общий sink (MapsDebugLog).
+        MapsDebugLog.init(f)
         f
     }
     private fun dlog(msg: String) {
         Log.i(TAG, msg)
-        runCatching { debugLog.appendText(msg + "\n") }
+        // Делегируем в MapsDebugLog для единообразия.
+        MapsDebugLog.log(msg)
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -80,16 +84,20 @@ class MapDownloader(
             return@withContext Result.failure()
         }
         val key = inputData.getString(EXTRA_KEY) ?: return@withContext Result.failure()
-        dlog("key=$key")
         val lat0 = inputData.getDouble(EXTRA_LAT, DEFAULT_LAT)
         val lon0 = inputData.getDouble(EXTRA_LON, DEFAULT_LON)
         val sizeKm = inputData.getDouble(EXTRA_SIZE_KM, DEFAULT_SIZE_KM)
         val zooms = inputData.getInt(EXTRA_ZMIN, TileStore.DEFAULT_DEM_ZOOMS.first)..
             inputData.getInt(EXTRA_ZMAX, TileStore.DEFAULT_DEM_ZOOMS.last)
         val wantTopo = inputData.getBoolean(EXTRA_TOPO, false)
+        val normKey = TileStore.Region.normalizeKey(key)
+        dlog("params key=$key normKey=$normKey lat=$lat0 lon=$lon0 sizeKm=$sizeKm " +
+            "zooms=${zooms.first}..${zooms.last} topo=$wantTopo")
 
         // Предохранитель: расчётное количество тайлов
         val demTiles = tilesForBbox(lat0, lon0, sizeKm, (zooms.first..zooms.last))
+        val tilesByZoom = demTiles.groupingBy { it.first }.eachCount()
+        dlog("tilesForBbox total=${demTiles.size} byZoom=$tilesByZoom")
         if (demTiles.size > MAX_TILES) {
             Log.w(TAG, "регион $key отклонён: ${demTiles.size} тайлов > $MAX_TILES")
             publishError("Регион слишком большой: ${demTiles.size} тайлов > $MAX_TILES")
@@ -124,6 +132,9 @@ class MapDownloader(
             when (tilesResult) {
                 is DemResult.TilesWritten -> {
                     ok = tilesResult.tilesWritten
+                    // BUG-6 FIX: брать честные счётчики из результата провайдера.
+                    ok404 = tilesResult.ok404
+                    failed = tilesResult.failed
                     demHasRaster = true
                     demSourceId = MapterhornDemProvider.SOURCE_ID
                     // N3: сетка семплируется из скачанных dem/ через ElevModel;
@@ -139,11 +150,17 @@ class MapDownloader(
                 }
                 is DemResult.Failed -> {
                     lastError = tilesResult.reason
-                    dlog("Mapterhorn failed: ${tilesResult.reason} (tripped=${tilesResult.tripped})")
-                    if (!tilesResult.tripped) {
-                        // Источник не заблокирован — пробуем fallback. Дневной
-                        // бюджет OpenTopoData проверяется ДО первого запроса
-                        // внутри провайдера (критерий приёмки 3).
+                    // BUG-6 FIX: брать честные счётчики из результата провайдера.
+                    ok404 = tilesResult.ok404
+                    failed = tilesResult.failed
+                    dlog("Mapterhorn failed: ${tilesResult.reason} (tripped=${tilesResult.tripped}) → OpenTopoData")
+                    // BUG-3 FIX: fallback ВСЕГДА при ok==0 (DemResult.Failed).
+                    // Раньше была гейт-проверка if (!tilesResult.tripped), которая
+                    // пропускала fallback при блокировке Mapterhorn. Это нарушало
+                    // SPEC A/D: OpenTopoData имеет свой breaker/бюджет и НЕ должен
+                    // блокироваться чужим breaker'ом. Теперь fallback вызывается
+                    // при ЛЮБОМ Failed (tripped=true/false).
+                    if (shouldFallbackToOpenTopoData(tilesResult)) {
                         Log.i(TAG, "цепочка DEM: Mapterhorn не отдал тайлы → OpenTopoData")
                         setForegroundSafe(progressNotification("Загрузка DEM (OpenTopoData)…", 0, 0))
                         grid = runCatching {
@@ -152,9 +169,17 @@ class MapDownloader(
                             Log.w(TAG, "sampleGrid(OpenTopoData) исключение: ${it.message}", it)
                             null
                         }
-                        if (grid != null) demSourceId = OpenTopoDataDemProvider.SOURCE_ID
+                        if (grid != null) {
+                            demSourceId = OpenTopoDataDemProvider.SOURCE_ID
+                            dlog("OpenTopoData fallback: coverage=" +
+                                "${(grid.coverage * 100).toInt()}% source=${grid.sourceId}")
+                        } else {
+                            dlog("OpenTopoData fallback: сетка не получена")
+                            // Честный бейдж: объединяем причину Mapterhorn и отсутствие fallback.
+                            lastError = "Mapterhorn: ${tilesResult.reason}; OpenTopoData: сетка не получена"
+                        }
                     } else {
-                        dlog("Mapterhorn заблокирован (TTL) — fallback пропускается")
+                        dlog("Mapterhorn failed, но fallback НЕ вызван (shouldFallback=false)")
                     }
                 }
                 else -> Unit
@@ -812,6 +837,17 @@ class MapDownloader(
 
         /** Жёсткий предохранитель: не качать больше 250 тайлов за задачу. */
         const val MAX_TILES = 250
+
+        /**
+         * BUG-3 FIX: Чистая функция для решения о fallback на OpenTopoData.
+         *
+         * SPEC A/D: fallback вызывается при ЛЮБОМ DemResult.Failed (tripped=true/false).
+         * OpenTopoData имеет свой breaker/бюджет и НЕ должен блокироваться чужим breaker'ом.
+         *
+         * @param r результат провайдера Mapterhorn.
+         * @return true если нужно вызвать OpenTopoData.sampleGrid.
+         */
+        internal fun shouldFallbackToOpenTopoData(r: DemResult): Boolean = r is DemResult.Failed
 
         /** Дефолтный регион в UI: Новочеркасск 47.4877, 40.0806, 9x9 км. */
         const val DEFAULT_LAT = 47.4877

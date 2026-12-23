@@ -52,8 +52,19 @@ interface DemProvider {
 /** Результат работы провайдера. */
 sealed interface DemResult {
 
-    /** Растр записан: [tilesWritten] — число тайлов в staging `dem/`. */
-    data class TilesWritten(val tilesWritten: Int, val partial: Boolean) : DemResult
+    /**
+     * Растр записан: [tilesWritten] — число тайлов в staging `dem/`.
+     *
+     * BUG-6 FIX: добавлены честные счётчики ok404/failed для диагностики.
+     * ok404 — зарезервирован для z>12 (в текущем плане родителей z9..12 он должен быть 0).
+     * failed — сетевые ошибки, сбои декодирования, 404 при z≤12 (SPEC A).
+     */
+    data class TilesWritten(
+        val tilesWritten: Int,
+        val partial: Boolean,
+        val ok404: Int = 0,
+        val failed: Int = 0,
+    ) : DemResult
 
     /**
      * Сетка высот готова. Растр может отсутствовать (fallback OpenTopoData):
@@ -72,9 +83,18 @@ sealed interface DemResult {
         val coverage: Float,
     ) : DemResult
 
-    /** Источник не отдал данные. [reason] идёт в lastError/бейдж. */
-    data class Failed(val reason: String, val tripped: Boolean = false) : DemResult
+    /**
+     * Источник не отдал данные. [reason] идёт в lastError/бейдж.
+     *
+     * BUG-6 FIX: добавлены ok404/failed для честной диагностики.
+     */
+    data class Failed(
+        val reason: String,
+        val tripped: Boolean = false,
+        val ok404: Int = 0,
+        val failed: Int = 0,
+    ) : DemResult
 }
 
-/** Минимальное покрытие сетки, при которомPartial-результат ещё годится в коммит. */
+/** Минимальное покрытие сетки, при котором Partial-результат ещё годится в коммит. */
 const val MIN_GRID_COVERAGE = 0.25f
