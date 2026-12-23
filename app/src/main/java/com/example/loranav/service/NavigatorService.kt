@@ -714,7 +714,14 @@ class NavigatorService : Service() {
 
     private var accelSensor: android.hardware.Sensor? = null
 
-    /** B5/Т2: живой ли магнитометр (инверсия вердикта MagneticHealth). */
+    /** B5/Т2: живой ли магнитометр (инверсия вердикта MagneticHealth).
+     *
+     *  ПОЛЕВОЕ РЕШЕНИЕ: отслеживание достоверности магнитометра ОТКЛЮЧЕНО —
+     *  вердикт MagneticHealth больше не блокирует и не пугает пользователя
+     *  («МАГНИТОМЕТР НЕДОСТОВЕРЕН»). MagneticHealth и слушатель магнитометра
+     *  в коде оставлены (норма поля |B| продолжает писаться в лог), но
+     *  magneticOk всегда true. Если снова захочется детект деградации —
+     *  вернуть: magneticOk = !magneticHealth.isUnreliable в magnetometerListener. */
     @Volatile
     private var magneticOk: Boolean = true
 
@@ -818,7 +825,11 @@ class NavigatorService : Service() {
         Log.i(TAG, "compass: слушатели зарегистрированы на nav-engine (fusion=${sensor.type}, mag+accel)")
     }
 
-    /** B5/Т2: слушатель магнитометра — норма |B| кормит MagneticHealth. */
+    /** B5/Т2: слушатель магнитометра — норма |B| кормит MagneticHealth.
+     *  Отслеживание достоверности ОТКЛЮЧЕНО (полевое решение): вердикт
+     *  MagneticHealth по-прежнему считается для диагностики в логе, но
+     *  magneticOk больше не выводится из него — пользователь не видит
+     *  «МАГНИТОМЕТР НЕДОСТОВЕРЕН» и блокировок нет. */
     private val magnetometerListener = object : android.hardware.SensorEventListener {
         override fun onSensorChanged(event: android.hardware.SensorEvent) {
             if (event.sensor.type != android.hardware.Sensor.TYPE_MAGNETIC_FIELD) return
@@ -828,7 +839,7 @@ class NavigatorService : Service() {
             )
             lastMagNormUtl = norm
             magneticHealth.update(norm, expectedFieldUtl)
-            magneticOk = !magneticHealth.isUnreliable
+            // Намеренно НЕ трогаем magneticOk: детект деградации отключён.
         }
 
         override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}

@@ -25,8 +25,8 @@ import kotlin.math.roundToInt
  * валидация (dem/ существует + PNG magic-bytes, сэмплированно), затем
  * rename `<key>.tmp → <key>` и атомарная запись index.json (temp+rename).
  * Флаг «ready» выставляется только после полной валидации — полу-регион не
- * может показаться готовым. osm.json/topo — НЕ обязательны: регион с одними
- * тайлами рельефа остаётся готовым (карта работает без подложки).
+ * может показаться готовым. osm.json/topo остаются полезным офлайн-кэшем,
+ * даже если DEM-источник временно недоступен.
  *
  * T1.2: ключ региона собирается с Locale.ROOT — на ru-локали `%f` давал
  * «47,488» вместо «47.488», и один и тот же квадрат порождал РАЗНЫЕ ключи
@@ -46,6 +46,14 @@ class TileStore(private val context: Context) {
         val ready: Boolean = false,
         /** Есть скачанный osm.json — карта отрисуется с подложкой. */
         val hasOsm: Boolean = false,
+        /** Есть dem_grid.bin — карта отрисуется с DEM-рельефом. */
+        val hasDem: Boolean = false,
+        /**
+         * Есть DEM-источник ЛЮБОГО типа (PNG-тайлы Terrarium ИЛИ
+         * dem_grid.bin) — UI-бейдж «реальность». hasDem — только про
+         * бинарную сетку; для подписи в списке нужен объединённый флаг.
+         */
+        val hasDemAny: Boolean = false,
     ) {
         companion object {
             /**
@@ -128,6 +136,25 @@ class TileStore(private val context: Context) {
     }
 
     /**
+     * Путь к бинарному файлу DEM-сетки для ГОТОВОГО региона.
+     * Файл dem_grid.bin содержит Heights[111×111] Float32 LE.
+     */
+    fun demGridFile(key: String): File {
+        val base = resolveTilesDir(key) ?: return File(context.filesDir, "maps/$key/dem_grid.bin")
+        return File(base, "dem_grid.bin")
+    }
+
+    /**
+     * Путь к бинарному файлу DEM-сетки в STAGING-директории (во время загрузки).
+     * ВАЖНО: downloadDem должен писать сюда, а не в demGridFile(key).
+     * commitStaging() переименует .tmp → <key> и файл окажется в правильном месте.
+     */
+    fun stagingDemGridFile(key: String): File {
+        val stagingDir = File(context.filesDir, "maps/$key.tmp")
+        return File(stagingDir, "dem_grid.bin")
+    }
+
+    /**
      * Атомарная установка региона:
      * валидация staging-дерева (PNG magic-bytes, сэмплированно) →
      * запись index.json со ready=true (temp+rename) → rename .tmp → <key>.
@@ -143,7 +170,16 @@ class TileStore(private val context: Context) {
         // 1) index.json внутри staging-дерева: temp + rename (атомарно на уровне файла)
         val idx = File(staging, "index.json")
         val idxTmp = File(staging, "index.json.tmp")
-        idxTmp.writeText(region.copy(ready = true, hasOsm = File(staging, "osm.json").isFile).toJson().toString())
+        val hasDem = File(staging, "dem_grid.bin").let { it.isFile && it.length() > 0 }
+        // hasDemAny: бинарная сетка ИЛИ Terrarium PNG-тайлы — реальный
+        // флаг «рельеф есть» для бейджа в списке регионов.
+        val demPng = File(staging, "dem").let { d ->
+            d.isDirectory && d.walkTopDown().any { it.isFile && it.length() > 0 }
+        }
+        idxTmp.writeText(
+            region.copy(ready = true, hasOsm = File(staging, "osm.json").isFile, hasDemAny = hasDem || demPng)
+                .toJson(hasDem).toString(),
+        )
         if (!idxTmp.renameTo(idx)) return false
         // 2) вычищаем старый вариант ключа (миграция запятых)
         val wanted = Region.normalizeKey(region.key)
@@ -214,13 +250,23 @@ class TileStore(private val context: Context) {
      * exists + size>0 + PNG magic (`‰PNG`, 4 байта), сэмплированно
      * до MAX_CHECK файлов (дорого на тысячах файлов; достаточно структуры).
      * osm.json не проверяется: регион с рельефом остаётся готовым.
+     *
+     * Расширено: dem_grid.bin (Open-Meteo DEM) — валидный источник рельефа
+     * наравне с Terrarium PNG-тайлами.
      */
     private fun validateRegion(dir: File): Boolean {
         val dem = File(dir, "dem")
-        if (!dem.isDirectory) return false
-        val files = dem.walkTopDown().filter { it.isFile }.toList()
-        if (files.isEmpty()) return false
-        return files.take(MAX_CHECK).all { isPng(it) }
+        if (dem.isDirectory) {
+            val files = dem.walkTopDown().filter { it.isFile }.toList()
+            if (files.isNotEmpty() && !files.take(MAX_CHECK).all { isPng(it) }) return false
+        }
+        // Регион валиден, если есть osm.json ИЛИ dem_grid.bin ИЛИ топо-тайлы
+        // ИЛИ DEM-тайлы (Terrarium PNG) с хотя бы одним файлом.
+        val hasOsm = File(dir, "osm.json").let { it.isFile && it.length() > 0 }
+        val hasDem = File(dir, "dem_grid.bin").let { it.isFile && it.length() > 0 }
+        val hasTopo = File(dir, "topo").let { it.isDirectory && it.walkTopDown().any { f -> f.isFile && f.length() > 0 } }
+        val hasTerrariumDem = dem.isDirectory && dem.walkTopDown().any { it.isFile && it.length() > 0 }
+        return hasOsm || hasDem || hasTopo || hasTerrariumDem
     }
 
     companion object {
@@ -257,7 +303,7 @@ class TileStore(private val context: Context) {
             }.getOrDefault(false)
         }
 
-        private fun Region.toJson(): JSONObject = JSONObject().apply {
+        private fun Region.toJson(hasDem: Boolean = false): JSONObject = JSONObject().apply {
             put("key", key)
             put("lat0", lat0)
             put("lon0", lon0)
@@ -266,6 +312,8 @@ class TileStore(private val context: Context) {
             put("demZmax", demZoomRange.last)
             put("ready", ready)
             put("hasOsm", hasOsm)
+            put("hasDem", hasDem)
+            put("hasDemAny", hasDemAny)
         }
 
         private fun fromJson(json: JSONObject): Region {
@@ -279,6 +327,9 @@ class TileStore(private val context: Context) {
                 demZoomRange = zminD..zmaxD,
                 ready = json.optBoolean("ready", false),
                 hasOsm = json.optBoolean("hasOsm", false),
+                hasDem = json.optBoolean("hasDem", false),
+                // Старые index.json без hasDemAny — считаем по hasDem.
+                hasDemAny = json.optBoolean("hasDemAny", json.optBoolean("hasDem", false)),
             )
         }
     }

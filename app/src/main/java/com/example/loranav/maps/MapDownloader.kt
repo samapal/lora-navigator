@@ -20,8 +20,11 @@ import androidx.work.WorkerParameters
 import com.example.loranav.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -56,12 +59,28 @@ class MapDownloader(
 
     private val store = TileStore(context)
 
+    /**
+     * Диагностика без logcat (LineageOS может блокировать logd).
+     * Пишем каждый шаг загрузки в файл download_debug.log в cacheDir.
+     */
+    private val debugLog by lazy {
+        val f = java.io.File(context.cacheDir, "download_debug.log")
+        f.writeText("=== ${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} ===\n")
+        f
+    }
+    private fun dlog(msg: String) {
+        Log.i(TAG, msg)
+        runCatching { debugLog.appendText(msg + "\n") }
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        dlog("doWork START")
         if (!MapsFeature.isEnabled(context)) {
-            Log.i(TAG, "feature flag выключен - загрузка отменена")
+            dlog("feature flag disabled — abort")
             return@withContext Result.failure()
         }
         val key = inputData.getString(EXTRA_KEY) ?: return@withContext Result.failure()
+        dlog("key=$key")
         val lat0 = inputData.getDouble(EXTRA_LAT, DEFAULT_LAT)
         val lon0 = inputData.getDouble(EXTRA_LON, DEFAULT_LON)
         val sizeKm = inputData.getDouble(EXTRA_SIZE_KM, DEFAULT_SIZE_KM)
@@ -82,43 +101,77 @@ class MapDownloader(
         var ok404 = 0
         var failed = 0
         var lastError = ""
+        // Если DEM-источники временно отключены, регион может быть принят
+        // как OSM/топо-регион: TileStore валидирует dem/ только при его наличии.
+        val demOnlyRegion = TERRARIUM_MIRRORS.isEmpty()
         try {
-            setForegroundSafe(progressNotification("Подготовка региона…", 0, demTiles.size))
-            val total = demTiles.size
-            var done = 0
-            for ((z, x, y) in demTiles) {
-                coroutineContext.ensureActive()
-                val out = File(staging, "dem/$z/$x/$y.png")
-                if (TileStore.isPng(out)) { ok++; done++; publish(++done, total, ok, ok404, failed, ""); continue }
-                when (val r = fetchTerrarium(z, x, y)) {
-                    is TileFetch.Data -> {
-                        out.parentFile?.mkdirs()
-                        out.writeBytes(r.bytes)
-                        ok++
+            // Terrarium PNG-тайлы — только если зеркала настроены.
+            // Если TERRARIUM_MIRRORS пуст, весь цикл пропускается и DEM
+            // берётся из Open-Meteo (downloadDem ниже).
+            if (!demOnlyRegion) {
+                setForegroundSafe(progressNotification("Загрузка DEM-тайлов…", 0, demTiles.size))
+                val total = demTiles.size
+                var done = 0
+                for ((z, x, y) in demTiles) {
+                    coroutineContext.ensureActive()
+                    val out = File(staging, "dem/$z/$x/$y.png")
+                    if (TileStore.isPng(out)) { ok++; done++; publish(++done, total, ok, ok404, failed, ""); continue }
+                    when (val r = fetchTerrarium(z, x, y)) {
+                        is TileFetch.Data -> {
+                            out.parentFile?.mkdirs()
+                            out.writeBytes(r.bytes)
+                            ok++
+                        }
+                        // 404 — океан/нет покрытия: НЕ ошибка, просто пропускаем
+                        is TileFetch.Missing -> ok404++
+                        is TileFetch.Error -> { failed++; lastError = r.message }
                     }
-                    // 404 — океан/нет покрытия: НЕ ошибка, просто пропускаем
-                    is TileFetch.Missing -> ok404++
-                    is TileFetch.Error -> { failed++; lastError = r.message }
+                    publish(++done, total, ok, ok404, failed, lastError)
                 }
-                publish(++done, total, ok, ok404, failed, lastError)
+
+                if (ok == 0) {
+                    // T0.3: ни одного тайла при работающем источнике — это ПРОВАЛ.
+                    val msg = if (lastError.isNotEmpty()) lastError else "нет покрытия DEM (все тайлы 404)"
+                    Log.w(TAG, "регион $key: успешных тайлов 0 — $msg")
+                    publishError("DEM не скачан: $msg")
+                    store.discardStaging(key)
+                    return@withContext Result.failure()
+                }
+            } else {
+                Log.i(TAG, "Terrarium зеркала пусты — DEM будет загружен через Open-Meteo")
+                // FGS обязателен и для Open-Meteo пути — иначе Android убивает Worker
+                setForegroundSafe(progressNotification("Загрузка DEM (Open-Meteo)…", 0, 0))
             }
 
-            if (ok == 0) {
-                // T0.3: ни одного тайла — это ПРОВАЛ, а не «готово».
-                val msg = if (lastError.isNotEmpty()) lastError else "нет покрытия DEM (все тайлы 404)"
-                Log.w(TAG, "регион $key: успешных тайлов 0 — $msg")
-                publishError("DEM не скачан: $msg")
-                store.discardStaging(key)
-                return@withContext Result.failure()
+            // Фаза 2: OSM-вектор — опциональная часть региона.
+            val osmOk = runCatching { fetchOsm(staging, lat0, lon0, sizeKm) }.getOrElse {
+                Log.w(TAG, "fetchOsm исключение: ${it.message}")
+                false
             }
-
-            // Фаза 2: OSM-вектор — опциональная часть региона
-            val osmOk = fetchOsm(staging, lat0, lon0, sizeKm)
             Log.i(TAG, "регион $key: osm.json ${if (osmOk) "получен" else "не получен (рельеф без подложки)"}")
+            dlog("osmOk=$osmOk")
 
-            // Фаза 4: опциональный растр OpenTopoMap
+            // Open-Meteo DEM: точечные высоты → dem_grid.bin (staging)
+            // Обёрнуто в runCatching: сетевое исключение не должно ронять всю задачу.
+            dlog("downloadDem START")
+            val hasDem = runCatching { downloadDem(key, lat0, lon0, sizeKm) }.getOrElse {
+                Log.w(TAG, "downloadDem исключение: ${it.message}", it)
+                dlog("downloadDem EXCEPTION: ${it.message}")
+                false
+            }
+            dlog("hasDem=$hasDem")
+            Log.i(TAG, "регион $key: dem_grid.bin ${if (hasDem) "получен" else "не получен"}")
+
+            // Фаза 4: опциональный растр OpenTopoMap.
             if (wantTopo) {
                 fetchTopo(staging, lat0, lon0, sizeKm, key)
+            }
+            val hasTopo = File(staging, "topo").isDirectory &&
+                File(staging, "topo").walkTopDown().any { it.isFile && it.length() > 0 }
+            if (demOnlyRegion && !osmOk && !hasTopo && !hasDem) {
+                publishError("Нет ни DEM, ни OSM/топо: сохранить регион нечего")
+                store.discardStaging(key)
+                return@withContext Result.failure()
             }
 
             val committed = store.commitStaging(
@@ -126,14 +179,15 @@ class MapDownloader(
                 TileStore.Region(
                     key = key, lat0 = lat0, lon0 = lon0, sizeKm = sizeKm,
                     demZoomRange = zooms,
+                    hasDem = hasDem,
                 ),
             )
             if (!committed) {
                 publishError("Регион не принят хранилищем (валидация не прошла)")
                 return@withContext Result.failure()
             }
-            setForegroundSafe(progressNotification("Регион готов", total, total))
-            publish(total, total, ok, ok404, failed, "")
+            setForegroundSafe(progressNotification("Регион готов", demTiles.size, demTiles.size))
+            publish(demTiles.size, demTiles.size, ok, ok404, failed, "")
             Result.success()
         } catch (ce: CancellationException) {
             store.discardStaging(key)
@@ -362,6 +416,163 @@ class MapDownloader(
         }
     }
 
+    // ── Сеть: DEM через Open-Meteo Elevation API ─────────────────────────
+
+    /**
+     * Загружает высоты через Open-Meteo API (POST, батчи по 100 точек).
+     * Сетка 51×51 = 2601 точка = 27 батчей.
+     * Rate limit 5 сек между батчами. При 429 — ретрай с паузой.
+     */
+    private suspend fun downloadDem(
+        key: String,
+        lat0: Double,
+        lon0: Double,
+        sizeKm: Double,
+    ): Boolean {
+        val halfSizeKm = sizeKm / 2
+        val k = 111320.0 * Math.cos(Math.toRadians(lat0))
+        val dLa = halfSizeKm * 1000 / 110540
+        val dLo = halfSizeKm * 1000 / k
+
+        val grid = DEM_GRID
+        val latitudes = mutableListOf<Double>()
+        val longitudes = mutableListOf<Double>()
+
+        for (j in 0 until grid) {
+            for (i in 0 until grid) {
+                val lat = lat0 + (-dLa + j * 2 * dLa / (grid - 1))
+                val lon = lon0 + (-dLo + i * 2 * dLo / (grid - 1))
+                latitudes.add(lat)
+                longitudes.add(lon)
+            }
+        }
+
+        val heights = FloatArray(grid * grid) { Float.NaN }
+        var totalLoaded = 0
+        val batchSize = DEM_BATCH_SIZE
+        val batches = latitudes.indices.chunked(batchSize)
+
+        dlog("DEM: $grid×$grid = ${latitudes.size} points, ${batches.size} batches")
+
+        var rateLimited = false
+        for ((batchIndex, batch) in batches.withIndex()) {
+            coroutineContext.ensureActive()
+            val batchLats = batch.map { latitudes[it] }
+            val batchLons = batch.map { longitudes[it] }
+
+            // Ретрай при 429 (до 3 попыток с паузами 10/20/30 сек)
+            var batchHeights: FloatArray? = null
+            for (attempt in 0..2) {
+                batchHeights = fetchElevationBatch(batchLats, batchLons)
+                if (batchHeights != null) break
+                if (attempt < 2) {
+                    val backoff = 10_000L * (attempt + 1)
+                    dlog("  batch ${batchIndex + 1}: retry $attempt in ${backoff}ms")
+                    delay(backoff)
+                }
+            }
+
+            if (batchHeights != null) {
+                for ((idx, h) in batchHeights.withIndex()) {
+                    heights[batch[idx]] = h
+                }
+                totalLoaded += batch.size
+                publish(totalLoaded, latitudes.size, totalLoaded, 0, 0, "")
+            } else {
+                // После исчерпания ретраев не знаю — 429 (дневной лимит)
+                // или сеть. Отличаю по логу: если последняя ошибка была
+                // 429, дальше нет смысла — API забанен до завтра.
+                if (lastElevationWas429) {
+                    rateLimited = true
+                    dlog("  batch ${batchIndex + 1}: API rate-limited — останавливаюсь")
+                    break
+                }
+            }
+
+            // Пауза между батчами
+            if (batchIndex < batches.lastIndex) {
+                delay(DEM_RATE_LIMIT_MS)
+            }
+        }
+
+        if (rateLimited) {
+            publishError("Дневной лимит Open-Meteo исчерпан — повторите завтра")
+            dlog("DEM: rate-limited, $totalLoaded/${latitudes.size} точек уже есть")
+        }
+
+        val successRate = totalLoaded.toFloat() / latitudes.size
+        dlog("DEM done: $totalLoaded/${latitudes.size} (${(successRate * 100).toInt()}%)")
+
+        if (successRate < 0.25f) {
+            publishError("DEM загружен только ${(successRate * 100).toInt()}% — API недоступен")
+            return false
+        }
+
+        val stagingFile = store.stagingDemGridFile(key)
+        ElevEncoder.encodeToBinary(heights, grid, grid, stagingFile)
+        dlog("DEM saved: ${stagingFile.absolutePath} (${stagingFile.length()} bytes)")
+        return true
+    }
+
+    /**
+     * POST-запрос к Open-Meteo Elevation API (макс 100 точек).
+     * @return FloatArray высот или null при ошибке/429.
+     */
+    private suspend fun fetchElevationBatch(
+        latitudes: List<Double>,
+        longitudes: List<Double>,
+    ): FloatArray? {
+        val logFile = java.io.File(context.cacheDir, "download_debug.log")
+        return withContext(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL(DEM_API_URL)
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    connectTimeout = 30000
+                    readTimeout = 60000
+                }
+
+                val latArray = JSONArray().apply { latitudes.forEach { put(it) } }
+                val lonArray = JSONArray().apply { longitudes.forEach { put(it) } }
+                val json = JSONObject().apply {
+                    put("latitude", latArray)
+                    put("longitude", lonArray)
+                }
+
+                connection.outputStream.use { out ->
+                    out.write(json.toString().toByteArray(Charsets.UTF_8))
+                }
+
+                val responseCode = connection.responseCode
+                if (responseCode != 200) {
+                    runCatching { logFile.appendText("  POST: HTTP $responseCode\n") }
+                    lastElevationWas429 = responseCode == 429
+                    return@withContext null
+                }
+                lastElevationWas429 = false
+
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val responseJson = JSONObject(body)
+                if (!responseJson.has("elevation")) {
+                    runCatching { logFile.appendText("  POST: no elevation field\n") }
+                    return@withContext null
+                }
+
+                val elevArray = responseJson.getJSONArray("elevation")
+                FloatArray(elevArray.length()) { i -> elevArray.optDouble(i, Double.NaN).toFloat() }
+            } catch (e: Exception) {
+                runCatching { logFile.appendText("  POST EXCEPTION: ${e.message}\n") }
+                null
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
     // ── Прогресс / FGS ──────────────────────────────────────────────────────
 
     private suspend fun publish(done: Int, total: Int, ok: Int, ok404: Int, failed: Int, lastError: String) {
@@ -446,16 +657,12 @@ class MapDownloader(
 
         /** T0.2/T2.1: зеркала Overpass — ротация при 429/504/timeout. */
         val OSM_MIRRORS = listOf(
-            "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter",
         )
 
         /** T0.2: список эндпоинтов для кнопки «Диагностика» (JS делает HEAD/GET). */
         val DIAG_TARGETS = listOf(
-            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/12/2503/1266.png",
-            "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/12/2503/1266.png",
-            "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter",
             "https://a.tile.opentopomap.org/12/2503/1266.png",
@@ -548,25 +755,30 @@ class MapDownloader(
         const val EXTRA_ZMAX = "zmax"
         const val EXTRA_TOPO = "topo"
 
-        /** AWS Terrarium elevation-tiles (SRTM/3DEP/GMTED2010/ETOPO1). */
-        const val TERRARIUM_BASE =
-            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium"
+        /**
+         * AWS Terrarium elevation-tiles был единственным источником DEM.
+         * Оба endpoint'а (path-style и virtual-hosted) недоступны из текущей
+         * сети: TLS handshake завершается сбросом соединения. Поэтому не
+         * тратим ретраи на заведомо мёртвый источник — MapDownloader
+         * сохраняет регион с OSM/топо без DEM, а UI показывает понятную
+         * ошибку только для DEM-части.
+         */
+        val TERRARIUM_MIRRORS = emptyList<String>()
+
+        /** Open-Meteo Elevation API — основной источник DEM (точечные высоты). */
+        private const val DEM_API_URL = "https://api.open-meteo.com/v1/elevation"
+        private const val DEM_BATCH_SIZE = 100  // Open-Meteo limit: 100 точек на запрос
+        private const val DEM_RATE_LIMIT_MS = 10000L  // 10 сек между батчами — Open-Meteo банит при <5 сек
+        /** Размер сетки DEM (111×111 = 12321 точек, 124 батча по 100). */
+        private const val DEM_GRID = 111
 
         /**
-         * Зеркала Terrarium — ротация при сетевом сбое, по образцу [OSM_MIRRORS].
-         *
-         * Оба хоста отдают ОДИН И ТОТ ЖЕ бакет `elevation-tiles-prod`:
-         *  • `s3.amazonaws.com/<bucket>/…` — path-style (устаревший стиль);
-         *  • `<bucket>.s3.amazonaws.com/…` — virtual-hosted style (текущий).
-         * Смысл ротации: часть сетей режет один из стилей или конкретный
-         * endpoint (TLS-сброс на handshakes) — когда падают ВСЕ тайлы подряд,
-         * второй хост часто проходит там, где первый не проходит.
-         * Порядок: сначала текущий рекомендованный.
+         * Последний ответ Open-Meteo был 429 (дневной лимит исчерпан).
+         * Сетевой сбой 429 не лечит ретрай — единственное действие
+         * «прервать цикл и сохранить частичный результат».
          */
-        val TERRARIUM_MIRRORS = listOf(
-            "https://elevation-tiles-prod.s3.amazonaws.com/terrarium",
-            "https://s3.amazonaws.com/elevation-tiles-prod/terrarium",
-        )
+        @Volatile
+        private var lastElevationWas429 = false
 
         /**
          * Тайлы региона: квадрат ±sizeKm/2 вокруг (lat0, lon0) в заданных зумах.
@@ -622,6 +834,10 @@ class MapDownloader(
         private fun enqueueInternal(
             context: Context, key: String, lat: Double, lon: Double, sizeKm: Double, topo: Boolean,
         ) {
+            // Отменяем ВСЕ предыдущие задачи — одна загрузка за раз
+            // (иначе два Worker долбят Open-Meteo одновременно → 429)
+            WorkManager.getInstance(context).cancelAllWorkByTag(TAG_PUBLIC)
+
             val data = Data.Builder()
                 .putString(EXTRA_KEY, key)
                 .putDouble(EXTRA_LAT, lat)

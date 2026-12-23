@@ -146,24 +146,23 @@ class MapDownloaderTest {
         assertNull("не png в /topo/ — 404", TileFileServer.contentType("/topo/k/12/2503/1266.jpg"))
     }
 
-    /** T0.2: список диагностических эндпоинтов непуст и содержит все источники. */
+    /** T0.2: список диагностических эндпоинтов содержит только доступные источники. */
     @Test
     fun `diagnostics targets cover all sources`() {
         val list = MapDownloader.DIAG_TARGETS
         assertTrue(list.isNotEmpty())
-        assertTrue(list.any { it.contains("s3.amazonaws.com/elevation-tiles-prod") })
-        assertTrue(list.any { it.contains("elevation-tiles-prod.s3.amazonaws.com") })
-        assertTrue(list.any { it.contains("overpass-api.de") })
+        assertFalse("AWS Terrarium DEM недоступен из текущей сети", list.any { it.contains("s3.amazonaws.com/elevation-tiles-prod") })
+        assertFalse("AWS Terrarium DEM недоступен из текущей сети", list.any { it.contains("elevation-tiles-prod.s3.amazonaws.com") })
+        assertFalse("overpass-api.de отвечает 406 для этого клиента", list.any { it.contains("overpass-api.de") })
         assertTrue(list.any { it.contains("overpass.kumi.systems") })
         assertTrue(list.any { it.contains("overpass.private.coffee") })
         assertTrue(list.any { it.contains("opentopomap.org") })
     }
 
-    /** T2.1: ротация зеркал Overpass — порядок и наличие трёх зеркал. */
+    /** T2.1: ротация зеркал Overpass — только доступные зеркала. */
     @Test
     fun `overpass mirrors rotation list`() {
-        assertEquals(3, MapDownloader.OSM_MIRRORS.size)
-        assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass-api.de") })
+        assertEquals(2, MapDownloader.OSM_MIRRORS.size)
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.kumi.systems") })
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.private.coffee") })
     }

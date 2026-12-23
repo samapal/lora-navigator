@@ -105,14 +105,19 @@ async function getElev(lat,lon){
   function py(l){var r=l*Math.PI/180;return(1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*Math.pow(2,z)*256}
   var x0=Math.floor(px(lon-dLo)/256),x1=Math.floor(px(lon+dLo)/256),y0=Math.floor(py(lat+dLa)/256),y1=Math.floor(py(lat-dLa)/256);
   var cv=document.createElement('canvas');cv.width=(x1-x0+1)*256;cv.height=(y1-y0+1)*256;var c=cv.getContext('2d'),jobs=[];
-  for(var tx=x0;tx<=x1;tx++)for(var ty=y0;ty<=y1;ty++)(function(tx,ty){jobs.push(new Promise(function(ok,no){var im=new Image();im.crossOrigin='anonymous';im.onload=function(){c.drawImage(im,(tx-x0)*256,(ty-y0)*256);ok()};im.onerror=no;im.src='https://s3.amazonaws.com/elevation-tiles-prod/terrarium/'+z+'/'+tx+'/'+ty+'.png'}))})(tx,ty);
-  await Promise.race([Promise.all(jobs),new Promise(function(_,no){setTimeout(function(){no(new Error('t'))},30000)})]);var D=c.getImageData(0,0,cv.width,cv.height).data,Z=new Float32Array(W*W);
-  for(var j=0;j<W;j++)for(var i=0;i<W;i++){var la=lat+(-R+j*2*R/N)/110540,lo=lon+(-R+i*2*R/N)/k,X=Math.round(px(lo)-x0*256),Y=Math.round(py(la)-y0*256);X=Math.max(0,Math.min(cv.width-1,X));Y=Math.max(0,Math.min(cv.height-1,Y));var p=(Y*cv.width+X)*4;Z[j*W+i]=D[p]*256+D[p+1]+D[p+2]/256-32768}
+  // AWS elevation-tiles-prod недоступен из этой сети (Connection reset).
+  // Онлайн-режим больше не зависит от DEM: при недоступности рельефа
+  // loadArea продолжит в IndexedDB → OSM → демо-рельеф.
+  for(var tx=x0;tx<=x1;tx++)for(var ty=y0;ty<=y1;ty++)(function(tx,ty){jobs.push(new Promise(function(ok){var im=new Image();im.crossOrigin='anonymous';im.onload=function(){try{c.drawImage(im,(tx-x0)*256,(ty-y0)*256)}catch(e){} ok()};im.onerror=ok;im.src='https://s3.amazonaws.com/elevation-tiles-prod/terrarium/'+z+'/'+tx+'/'+ty+'.png'}))})(tx,ty);
+  await Promise.race([Promise.all(jobs),new Promise(function(_,no){setTimeout(function(){no(new Error('t'))},30000)})]);var D=c.getImageData(0,0,cv.width,cv.height).data,Z=new Float32Array(W*W),any=false;
+  for(var j=0;j<W;j++)for(var i=0;i<W;i++){var la=lat+(-R+j*2*R/N)/110540,lo=lon+(-R+i*2*R/N)/k,X=Math.round(px(lo)-x0*256),Y=Math.round(py(la)-y0*256);X=Math.max(0,Math.min(cv.width-1,X));Y=Math.max(0,Math.min(cv.height-1,Y));var p=(Y*cv.width+X)*4;var h=D[p+3]===0?NaN:D[p]*256+D[p+1]+D[p+2]/256-32768;if(h===h)any=true;Z[j*W+i]=h}
+  if(!any)throw new Error('DEM недоступен');
   return Z}
 /* T0.1: все Overpass-фильтры — со скобками: way["building"], way["natural"~"…"],
    relation["landuse"="forest"], node["place"]. Фильтры без скобок давали 400.
-   T2.2: ротация зеркал при 429/504/timeout (те же, что в нативном MapDownloader). */
-var OVERPASS_MIRRORS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+   T2.2: ротация зеркал при 429/504/timeout. overpass-api.de исключён:
+   отвечает 406 для этого клиента и только замедляет загрузку. */
+var OVERPASS_MIRRORS=['https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
 async function getOsm(lat,lon){
   var k=111320*Math.cos(lat*Math.PI/180),dLa=R/110540,dLo=R/k,b=[lat-dLa,lon-dLo,lat+dLa,lon+dLo].map(function(v){return v.toFixed(5)}).join(',');
   var q='[out:json][timeout:40];(way["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|corridor"]('+b+');way["building"]('+b+');way["natural"~"water|wood|scrub|heath|bare_rock|scree|wetland"]('+b+');way["landuse"]('+b+');way["waterway"~"river|stream|canal"]('+b+');way["leisure"~"park|pitch|garden"]('+b+');relation["natural"~"water|wood"]('+b+');relation["landuse"="forest"]('+b+');node["place"]('+b+'););out geom;';
@@ -126,7 +131,14 @@ async function getOsm(lat,lon){
     }catch(e){last=e&&e.message?e.message:'timeout'}}
   throw new Error('overpass: '+(last||'нет ответа'))}
 /* ---------- area build ---------- */
-async function fetchArea(lat,lon){var Z=await getElev(lat,lon),osm=await getOsm(lat,lon);return{Z:Z,osm:osm}}
+async function fetchArea(lat,lon){
+  var osm=await getOsm(lat,lon);
+  try{return{Z:await getElev(lat,lon),osm:osm}}catch(e){
+    // Рельеф недоступен, но OSM получен: сохраняем полезную часть без DEM,
+    // чтобы UI показывал roads/buildings и не сваливался в демо-рельеф.
+    return{Z:demoElev(),osm:osm,noDem:true}
+  }
+}
 function akey(lat,lon){return lat.toFixed(3)+','+lon.toFixed(3)}
 async function bestCached(lat,lon,lim){var ks=await idb('*')||[],b=null,bd=1e9,k0=111320*Math.cos(lat*Math.PI/180);ks.forEach(function(k){var p=k.split(',').map(Number),dx=(lon-p[1])*k0,dy=(lat-p[0])*110540;if(Math.abs(dx)<lim&&Math.abs(dy)<lim){var d=Math.hypot(dx,dy);if(d<bd){bd=d;b={k:k,p:p,d:d}}}});return b}
 /* T2.2: ЕДИНЫЙ ОФЛАЙН-ПАЙПЛАЙН. Порядок источников:
@@ -163,7 +175,7 @@ async function loadArea(lat,lon){
       st('ЗАГРУЗКА УЧАСТКА ИЗ ИНТЕРНЕТА…');
       d=await fetchArea(lat,lon);
       if(my!==loadSeq)return;
-      idb(akey(lat,lon),d);cl=lat;co=lon;src='ОНЛАЙН';
+      idb(akey(lat,lon),d);cl=lat;co=lon;src=d.noDem?'ОНЛАЙН (без DEM)':'ОНЛАЙН';
     }catch(e){d=null}
   }
   if(my!==loadSeq)return;
@@ -228,13 +240,13 @@ function build(lat,lon,d,off,topo){
   L.forEach(function(a,li){a.forEach(function(o){c.beginPath();o.g.forEach(function(p,i){var q=T(p);i?c.lineTo(q[0],q[1]):c.moveTo(q[0],q[1])});
     if(o.line){if(li===4){c.lineWidth=o.w+2;c.strokeStyle='#12151a';c.lineJoin=c.lineCap='round';c.stroke();c.lineWidth=o.w;c.strokeStyle=o.s;c.stroke()}else{c.lineWidth=o.w;c.strokeStyle=o.s;c.lineCap='round';c.stroke()}}
     else{c.closePath();c.fillStyle=o.f;c.fill();if(o.s){c.lineWidth=1;c.strokeStyle=o.s;c.stroke()}}})});
-  var D=c.getImageData(0,0,S,S).data,Z=A.Z,zmin=1e9,zmax=-1e9;for(var i=0;i<Z.length;i++){if(Z[i]<zmin)zmin=Z[i];if(Z[i]>zmax)zmax=Z[i]}
+  var D=c.getImageData(0,0,S,S).data,Z=A.Z,zmin=1e9,zmax=-1e9;for(var i=0;i<Z.length;i++){var z=Z[i];if(z===z){if(z<zmin)zmin=z;if(z>zmax)zmax=z}}
   var cols=new Array(N*N),cls=new Uint8Array(N*N);
   for(var j=0;j<N;j++)for(var i2=0;i2<N;i2++){var r=0,g=0,b=0,n=0;for(var a=-1;a<=1;a++)for(var bb=-1;bb<=1;bb++){var u=Math.max(0,Math.min(S-1,Math.round((i2+.5+a*.3)/N*S))),v=Math.max(0,Math.min(S-1,Math.round((1-(j+.5+bb*.3)/N)*S))),p=(v*S+u)*4;r+=D[p];g+=D[p+1];b+=D[p+2];n++}
     var rr=r/n,gg=g/n,bb2=b/n;cls[j*N+i2]=(bb2>gg&&bb2>rr+25)?2:(gg-rr>35&&rr<185)?1:0;var dzx=Z[j*W+i2+1]-Z[j*W+i2],dzy=Z[(j+1)*W+i2]-Z[j*W+i2],sh=Math.max(.6,Math.min(1.3,1+(dzx-dzy)*.011));
     cols[j*N+i2]='rgb('+Math.min(255,r/n*sh|0)+','+Math.min(255,g/n*sh|0)+','+Math.min(255,b/n*sh|0)+')'}
   A.cols=cols;A.zmin=zmin;A.zmax=zmax;A.labels=labels;A.cls=cls;order=null;PS=null;route=null;planTo=null;
-  var o=[];if(cnt.b>600)o.push('город');else if(cnt.b>40)o.push('село / посёлок');else o.push('вне населённых пунктов');if(cnt.w)o.push('лес');if(cnt.r)o.push('река / ручей');if(cnt.v)o.push('водоём');if(cnt.h)o.push('дорог: '+cnt.h);
+  var o=[];if(cnt.b>600)o.push('город');else if(cnt.b>40)o.push('село / посёлок');else o.push('вне населённых пунктов');if(cnt.w)o.push('лес');if(cnt.r)o.push('река / ручей');if(cnt.v)o.push('водоём');if(cnt.h)o.push('дорог: '+cnt.h);if(d.noDem)o.push('DEM недоступен');
   /* F1: ЕДИНСТВЕННОЕ постоянное место индикатора источника — #info под канвой.
      E3: атрибуция OpenTopoMap печатается ВСЕГДА, когда топослой реально
      рисуется (лицензионное требование); без топотайлов строки нет. */

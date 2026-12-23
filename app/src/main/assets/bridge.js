@@ -70,6 +70,32 @@
     el.style.display = 'block';
     el.textContent = txt;
   }
+  /* Полевое: запрос старта скана отправлен, но native мог его отклонить
+     (компас/насыщение). true пока ждём confirm scanPhase=RUNNING; сбрасывается
+     в syncScanUi по факту RUNNING или по scanAbortReason. */
+  var scanStartPending = false;
+  var scanRunningToastShown = false;
+  var lastAbortSeen = null;
+  /* Единственный писатель состояния кнопки СКАН 360°: кнопка и подсказка
+     следуют за ФАКТИЧЕСКИМ scanPhase native, а не за кликом. Отказ движка
+     (scanAbortReason при scanPhase!=RUNNING) показываем явно — раньше режим
+     выглядел включённым, стрелка не вела, и причина терялась в advice. */
+  function syncScanUi(nav) {
+    var b = $('scan360Btn');
+    var scanning = nav.scanPhase === 'RUNNING';
+    if (scanning) {
+      scanStartPending = false;
+      lastAbortSeen = null;
+    } else if (scanStartPending && nav.scanAbortReason && nav.scanAbortReason !== lastAbortSeen) {
+      lastAbortSeen = nav.scanAbortReason;
+      scanStartPending = false;
+    }
+    if (b) {
+      b.classList.toggle('on', scanning);
+      b.textContent = scanning ? 'СТОП 360°' : 'Скан 360°';
+    }
+    return scanning;
+  }
   /* Симуляторный список узлов отключён: панелью 02 владеет bridge.js. */
   LN.simNodes = true;
   /* 🔴 Единый источник истины для блоков 03/04 — нативный NavigatorEngine
@@ -259,10 +285,15 @@
         LN.status('СКАН 360° ОСТАНОВЛЕН');
         return;
       }
+      /* Полевое: движок может ОТКЛОНИТЬ старт (недостоверный магнитометр,
+         насыщение) — native ставит scanAbortReason и шлёт status-причину.
+         Кнопку и подсказку теперь синхронизирует onState по scanPhase
+         (см. syncScanUi): раньше кнопка подсвечивалась и статус «повернитесь
+         по стрелке» печатались сразу — при отказе режим выглядел включённым,
+         а стрелка не вела (целевой бин не приходил). */
+      scanStartPending = true;
       cmd('scan360Start');
-      s360.classList.add('on');
-      s360.textContent = 'СТОП 360°';
-      LN.status('СКАН 360°: повернитесь по стрелке и ЗАМИРАЙТЕ — бин копится по принятым пакетам');
+      LN.status('ЗАПУСК СКАН 360°…');
     };
     row.appendChild(s360);
 
@@ -398,7 +429,12 @@
      Нативный обработчик в lora-navigator.html вызывает pick(v) при непустом поле,
      а при пустом зовёт LN.onSearchRequest() — сюда вешаем второй слушатель. */
   LN.onSearchRequest = function () {
+    var btn = $('nset');
     listShown = !listShown;
+    /* Переключаем текст кнопки: ИСКАТЬ ↔ СКРЫТЬ */
+    if (btn) {
+      btn.textContent = listShown ? 'СКРЫТЬ' : 'ИСКАТЬ';
+    }
     var box = $('nodesLive');
     if (!box) return;
     if (!listShown) {
@@ -476,6 +512,12 @@
       onlineNodes = s.nodes;
       onlineNodes.forEach(function (n) { if (n.num != null) knownNodes[n.num] = n; });
       renderNodes();
+      /* Сброс кнопки обратно на ИСКАТЬ, когда список пуст и список открыт */
+      if (s.nodes.length === 0 && listShown) {
+        var btn = $('nset');
+        if (btn) btn.textContent = 'ИСКАТЬ';
+        listShown = false;
+      }
     }
     if (typeof s.nodesTotal === 'number') { nodesTotal = s.nodesTotal; renderNodes(); }
     if (s.ownName && s.ownName !== ownName) { ownName = s.ownName; lastSig = ''; renderNodes(); }
@@ -692,16 +734,12 @@
     var blindBtn = $('blind');
     if (blindBtn) blindBtn.classList.toggle('on', !!nav.blindMode);
 
-    /* Скан 360°: кнопка подсвечивается зелёным, пока скан идёт (раньше не
-       подсвечивалась вовсе — пользователь не понимал, что режим активен).
-       Подсказки режима — отдельным цветом (#scanHint), чтобы их было видно
-       среди прочих строк блока КОМПАС. */
-    var s360Btn = $('scan360Btn');
-    var scanning = nav.scanPhase === 'RUNNING';
-    if (s360Btn) {
-      s360Btn.classList.toggle('on', scanning);
-      s360Btn.textContent = scanning ? 'СТОП 360°' : 'Скан 360°';
-    }
+    /* Скан 360°: кнопка следует за ФАКТИЧЕСКИМ scanPhase native (syncScanUi),
+       а не за кликом: при отказе движка (насыщение — блокировка магнитометра
+       снята по решению разработчика) режим больше не выглядит включённым,
+       а причина показывается статусом. Подсказки режима — отдельным цветом
+       (#scanHint), чтобы их было видно среди прочих строк блока КОМПАС. */
+    var scanning = syncScanUi(nav);
     var scanTxt = '';
     if (scanning) {
       /* Добор «стоп-и-смотри»: стрелка ведёт на целевой сектор
@@ -736,7 +774,19 @@
          (нет сэмплов / нет азимута / копится сектор) без logcat. */
       if (nav.scanDiag) hint += '\n' + nav.scanDiag;
       setScanHint(hint);
+      /* Статусный тост «повернитесь по стрелке» — только после ПОДТВЕРЖДЕНИЯ
+         RUNNING native (раньше печатался сразу по клику и врал при отказе). */
+      if (!scanRunningToastShown) {
+        scanRunningToastShown = true;
+        LN.status('СКАН 360°: повернитесь по стрелке и ЗАМИРАЙТЕ — бин копится по принятым пакетам');
+      }
     } else {
+      scanRunningToastShown = false;
+      /* Отказ/прерывание: кнопка уже неактивна (syncScanUi), а причину
+         показываем статусом — раньше она жила только в простыне advice. */
+      if (lastAbortSeen) {
+        LN.status('СКАН 360° НЕ ЗАПУЩЕН: ' + lastAbortSeen.toUpperCase());
+      }
       if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
       setScanHint('');
     }
@@ -994,6 +1044,8 @@
       var list = payload && Array.isArray(payload.regions) ? payload.regions : [];
       var total = (payload && payload.totalBytes) | 0;
       regionList = list;
+      console.warn('[LN.maps] onRegionList:', list.length, 'регионов,',
+        list.map(function(r){ return r.key + '(ready=' + r.ready + ',hasDem=' + r.hasDem + ')'; }).join(', '));
       var sel = $('mregion');
       if (sel) {
         sel.innerHTML = '';
@@ -1010,9 +1062,13 @@
         });
       }
       var occ = $('mocc');
-      if (occ) occ.textContent = total > 0
-        ? 'Занято: ' + (Math.round(total / 104857.6) / 10) + ' МБ'
-        : 'Занято: 0 МБ';
+      if (occ) {
+        var sizeStr;
+        if (total >= 1048576) sizeStr = (Math.round(total / 104857.6) / 10) + ' МБ';
+        else if (total >= 1024) sizeStr = (Math.round(total / 102.4) / 10) + ' КБ';
+        else sizeStr = total + ' Б';
+        occ.textContent = total > 0 ? 'Занято: ' + sizeStr : 'Занято: 0';
+      }
       /* R4/2.5: появился ГОТОВЫЙ регион, покрывающий пеленгатор — перестроить
          текущий участок, не дожидаясь ухода >1200 м от центра A. */
       maybeReloadForRegion();
@@ -1055,7 +1111,7 @@
          молчаливый отказ («ОШИБКА ЗАГРУЗКИ: задача упала») не позволял
          отличить блокировку тайлов сетью от бага в коде. */
       var msg = err || (failed > 0
-        ? 'все тайлы не загружены (' + failed + ') — проверьте доступ к s3.amazonaws.com / сеть'
+        ? 'все DEM-тайлы не загружены (' + failed + ') — источник рельефа недоступен; OSM/топо-слой можно скачать отдельно'
         : 'задача упала');
       if (el) { el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + msg + (failed && err ? ' · failed: ' + failed : ''); el.style.color = '#ff6a5a'; }
       cmdLater('regionList');
@@ -1165,6 +1221,19 @@
     return h <= -32000 ? NaN : h;
   }
 
+  /* Fallback для offline-регионов без DEM (OSM/топо-only). Совпадает с
+     demoElev() в lora-navigator.html, чтобы источник не отличался визуально. */
+  function demoElevForOffline(R, N) {
+    var Z = new Float32Array((N + 1) * (N + 1));
+    for (var j = 0; j <= N; j++) {
+      for (var i = 0; i <= N; i++) {
+        var x = -R + i * 2 * R / N, y = -R + j * 2 * R / N;
+        Z[j * (N + 1) + i] = 300 + 60 * Math.sin(x / 400) * Math.cos(y / 500) + 30 * Math.sin((x + y) / 260);
+      }
+    }
+    return Z;
+  }
+
   /* Целочисленная проекция Web Mercator (номер тайла x,y при зуме z). */
   function tileXY(lat, lon, z) {
     var n = Math.pow(2, z);
@@ -1240,14 +1309,20 @@
   var lastCoveredKey = null;
   function maybeReloadForRegion() {
     var op = LN._ownPos;
-    if (!op || op.lat == null || op.lon == null) return;
-    var r = nearestRegion(op.lat, op.lon);
+    var lat = op && op.lat != null ? op.lat : null;
+    var lon = op && op.lon != null ? op.lon : null;
+    if (lat == null && LN._tgtNative && LN._tgtLat != null && LN._tgtLon != null) {
+      lat = LN._tgtLat; lon = LN._tgtLon;
+    }
+    if (lat == null || lon == null) return;
+    var r = nearestRegion(lat, lon);
     if (!r) { lastCoveredKey = null; return; }
     if (r.key === lastCoveredKey) return;
     lastCoveredKey = r.key;
     if (!LN.reloadArea) return;
     st('РЕГИОН ГОТОВ: ' + r.key + ' — участок перестраивается офлайн');
-    LN.reloadArea();
+    if (LN.forceReloadArea) LN.forceReloadArea(lat, lon);
+    else LN.reloadArea();
     /* Успех подтверждаем асинхронно: если участок не построился
        (loadOfflineArea вернула null / A не обновился), ключ сбрасываем —
        на следующий onRegionList будет новая попытка. */
@@ -1284,12 +1359,102 @@
       ' регионов=' + regionList.length + ' готовых=' +
       regionList.filter(function (r) { return r.ready; }).length);
     if (PORT <= 0) { dlog('нет PORT'); return null; }
+    console.warn('[LN.maps] loadOfflineArea called, regionList=' + regionList.length +
+      ' ready=' + regionList.filter(function(r){return r.ready;}).length +
+      ' lat=' + lat + ' lon=' + lon);
     var region = nearestRegion(lat, lon);
     if (!region) {
       dlog('регион, покрывающий точку (bbox + 1 км), не найден');
       return null;
     }
     dlog('регион ' + region.key + ' z14');
+    console.warn('[LN.maps] region found:', region.key, 'hasDem=' + region.hasDem, 'PORT=' + PORT);
+
+    /* ── ПРОВЕРКА: есть ли бинарный DEM-файл? ──────────────── */
+    if (PORT > 0 && region && region.hasDem) {
+      try {
+        var binResp = await fetch('http://127.0.0.1:' + PORT + '/dem_grid/' + encodeURIComponent(region.key) + '.bin');
+        if (binResp.ok) {
+          var buffer = await binResp.arrayBuffer();
+          var view = new DataView(buffer);
+
+          // Читаем заголовок: rows (4 bytes), cols (4 bytes)
+          var rows = view.getInt32(0, true); // little-endian
+          var cols = view.getInt32(4, true);
+
+          // Читаем сырые высоты из бинарника
+          var rawZ = new Float32Array(rows * cols);
+          for (var ri = 0; ri < rows * cols; ri++) {
+            rawZ[ri] = view.getFloat32(8 + ri * 4, true);
+          }
+
+          console.warn('[LN.maps] DEM loaded from bin file:',
+                       rows + '×' + cols + ' = ' + (rows * cols) + ' points');
+
+          // Маппинг бинарной сетки региона в сетку участка 111×111 (R=1500)
+          var RR_bin = 1500, NN_bin = 110, WW_bin = NN_bin + 1;
+          var Zg = new Float32Array(WW_bin * WW_bin);
+          var k_bin = 111320 * Math.cos(lat * Math.PI / 180);
+          var dLa_bin = RR_bin / 110540, dLo_bin = RR_bin / k_bin;
+
+          // Границы региона в градусах
+          var regHalfKm = (region.sizeKm || 9) / 2;
+          var regDLa = regHalfKm / 110.54;
+          var mPerDegLon = 111.32 * Math.cos(region.lat0 * Math.PI / 180);
+          var regDLo = regHalfKm / mPerDegLon;
+
+          for (var j = 0; j < WW_bin; j++) {
+            for (var i = 0; i < WW_bin; i++) {
+              // Координаты пикселя в текущем участке (3×3 км вокруг lat, lon)
+              var curLat = lat + (-RR_bin + j * 2 * RR_bin / NN_bin) / 110540;
+              var curLon = lon + (-RR_bin + i * 2 * RR_bin / NN_bin) / k_bin;
+
+              // Переводим в индексы бинарной сетки региона (rows×cols)
+              var bLat = (curLat - region.lat0) / (2 * regDLa) * (rows - 1);
+              var bLon = (curLon - region.lon0) * mPerDegLon / (2 * regDLo) * (cols - 1);
+
+              // Nearest neighbor
+              var bi = Math.round(bLon);
+              var bj = Math.round(bLat);
+
+              if (bi >= 0 && bi < cols && bj >= 0 && bj < rows) {
+                var val = rawZ[bj * cols + bi];
+                // Обработка NaN
+                Zg[j * WW_bin + i] = isNaN(val) ? 0 : val;
+              } else {
+                Zg[j * WW_bin + i] = NaN; // За регионом — нет данных
+              }
+            }
+          }
+
+          // Нормализация: заменяем NaN на медиану валидных значений
+          var validZ = [];
+          for (var vi = 0; vi < Zg.length; vi++) {
+            if (Zg[vi] === Zg[vi] && Zg[vi] !== 0) validZ.push(Zg[vi]); // not NaN and not 0
+          }
+          if (validZ.length > 0) {
+            var median = validZ[Math.floor(validZ.length / 2)];
+            for (var vi = 0; vi < Zg.length; vi++) {
+              if (Zg[vi] !== Zg[vi]) Zg[vi] = median; // NaN → медиана
+            }
+          }
+
+          // Загружаем OSM
+          var osm = { elements: [] };
+          try {
+            var osmResp = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
+            if (osmResp.ok) osm = await osmResp.json();
+          } catch (e) {}
+
+          var topo = !!region.hasTopo;
+          return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: false };
+        }
+      } catch (e) {
+        console.warn('[LN.maps] Failed to read dem_grid.bin:', e);
+      }
+    }
+    /* ── КОНЕЦ ПРОВЕРКИ ────────────────────────────────────────── */
+
     var Z = 14; // T1.3/T2.2: максимальное скачанное разрешение ≈ 9.5 м/px при 47.5°
     var RR = 1500, NN = 110, WW = NN + 1; // те же константы, что в lora-navigator.html
     var k = 111320 * Math.cos(lat * Math.PI / 180);
@@ -1342,17 +1507,23 @@
         Zg[j * WW + i] = h;
       }
     }
-    if (!any) { dlog('DEM пуст после выборки'); return null; }
-    /* osm.json — опционально (404 = регион без подложки) */
+    /* osm.json — опционально (404 = регион без подложки). */
     var osm = { elements: [] };
+    var hasOsm = false;
     try {
       var r2 = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
-      if (r2.ok) osm = await r2.json();
+      if (r2.ok) { osm = await r2.json(); hasOsm = true; }
     } catch (e) { /* нет osm.json — рельеф без подложки */ }
-    /* E2: топотайлы у региона есть — build() нарисует их как подложку
-       ВСЕГДА (без переключателя) и напечатает атрибуцию OpenTopoMap. */
     var topo = !!region.hasTopo;
-    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo };
+    /* Регион, скачанный когда AWS Terrarium был недоступен, может содержать
+       только OSM/топо. Тогда не возвращаем null: build() отрисует подложку
+       поверх демо-рельефа, а выбор региона перестанет выглядеть «пустым». */
+    if (!any && !hasOsm && !topo) {
+      dlog('DEM пуст и OSM/топо нет после выборки');
+      return null;
+    }
+    if (!any) Zg = demoElevForOffline(RR, NN);
+    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: !any };
   }
 
   function buildRegionCache(region, zoom) {

@@ -130,6 +130,11 @@ class TileFileServer(private val store: TileStore) {
                 serveTopo(path, out)
                 return
             }
+            // Open-Meteo DEM: /dem_grid/<key>.bin — бинарная DEM-сетка
+            if (path.startsWith(DEM_GRID_PREFIX) && path.endsWith(".bin")) {
+                serveDemGrid(path, out)
+                return
+            }
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
@@ -208,6 +213,29 @@ class TileFileServer(private val store: TileStore) {
     }
 
     /**
+     * /dem_grid/<key>.bin — бинарная DEM-сетка Open-Meteo (application/octet-stream).
+     * Те же правила path-traversal, что и для DEM/OSM/topo.
+     */
+    private fun serveDemGrid(path: String, out: OutputStream) {
+        val rel = path.removePrefix(DEM_GRID_PREFIX).trimStart('/')
+        if (rel.isEmpty() || rel.contains("..") || !rel.endsWith(".bin")) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val key = rel.removeSuffix(".bin")
+        if (key.isEmpty() || key.contains('/')) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val base = store.resolveTilesDir(key)
+        if (base == null) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        respondFile(File(base, "dem_grid.bin"), base, out, "application/octet-stream")
+    }
+
+    /**
      * Общая раздача файла: канонический путь внутри каталога региона
      * (защита от ../), 200 + MIME или мгновенный 404 без fallback.
      */
@@ -273,6 +301,9 @@ class TileFileServer(private val store: TileStore) {
         /** Фаза 4: GET /topo/<key>/<z>/<x>/<y>.png → растр OpenTopoMap. */
         const val TOPO_PREFIX = "/topo/"
 
+        /** Open-Meteo DEM: GET /dem_grid/<key>.bin → бинарная DEM-сетка. */
+        const val DEM_GRID_PREFIX = "/dem_grid/"
+
         private const val SOCKET_TIMEOUT_MS = 2000
         private const val MAX_THREADS = 4
 
@@ -284,7 +315,7 @@ class TileFileServer(private val store: TileStore) {
             if (path.startsWith(DEM_PREFIX) && path.lowercase().endsWith(".png")) "image/png" else null
 
         /**
-         * Контракт MIME для всех трёх маршрутов (/dem/, /osm/, /topo/).
+         * Контракт MIME для всех маршрутов (/dem/, /osm/, /topo/, /dem_grid/).
          * null — 404 с пустым телом (НИКАКОГО онлайн-fallback).
          */
         fun contentType(path: String): String? = when {
@@ -293,6 +324,8 @@ class TileFileServer(private val store: TileStore) {
                 path.lowercase().endsWith(".json") &&
                 !path.contains("..") -> "application/json"
             path.startsWith(TOPO_PREFIX) && path.lowercase().endsWith(".png") -> "image/png"
+            path.startsWith(DEM_GRID_PREFIX) && path.endsWith(".bin") &&
+                !path.contains("..") -> "application/octet-stream"
             else -> null
         }
     }

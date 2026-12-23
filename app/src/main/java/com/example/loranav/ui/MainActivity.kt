@@ -148,6 +148,9 @@ class MainActivity : AppCompatActivity() {
         web = WebView(this)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
+        if (com.example.loranav.BuildConfig.DEBUG) {
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        }
         /* T1.5: страховка к network_security_config.xml — WebView на file://
            не должен резать http://127.0.0.1:<порт>/dem/… как mixed content. */
         web.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -826,13 +829,16 @@ class MainActivity : AppCompatActivity() {
      * NavApp.onCreate() (Application-контекст, без гонки с WorkManager).
      */
     private fun startTileServer() {
+        val logFile = java.io.File(cacheDir, "server_debug.log")
         runCatching {
             val server = TileFileServer(TileStore(this))
             server.start()
             tileServer = server
             Log.i(TAG, "maps: сервер тайлов на порту ${server.localPort}")
+            runCatching { logFile.writeText("port=${server.localPort}\n") }
         }.onFailure {
             Log.w(TAG, "maps: сервер не запущен: ${it.message}")
+            runCatching { logFile.appendText("FAILED: ${it.message}\n") }
         }
         // T1.4: единая подписка на ВСЕ задачи докачки (по общему тегу).
         observeMapsWork()
@@ -886,6 +892,11 @@ class MainActivity : AppCompatActivity() {
                 put("ready", r.ready)
                 // Фаза 2: osm.json есть — карта отрисуется с подложкой
                 put("hasOsm", r.hasOsm)
+                // Open-Meteo DEM: dem_grid.bin есть — карта отрисуется с рельефом
+                put("hasDem", r.hasDem)
+                // DEM ЛЮБОГО типа (dem_grid.bin ИЛИ Terrarium PNG) — бейдж
+                // «реальность» в списке регионов.
+                put("hasDemAny", r.hasDemAny)
                 // E2: топотайлы есть — JS рисует их как подложку (с атрибуцией)
                 put("hasTopo", store.hasTopo(r.key))
                 // C1: размер региона на диске
@@ -903,6 +914,8 @@ class MainActivity : AppCompatActivity() {
                 put("sizeKm", w.sizeKm)
                 put("ready", false)
                 put("hasOsm", false)
+                put("hasDem", false)
+                put("hasDemAny", false)
                 put("hasTopo", false)
                 put("sizeBytes", store.dirSizeBytes("${w.key}.tmp"))
                 put("downloading", true)
@@ -984,14 +997,20 @@ class MainActivity : AppCompatActivity() {
     private fun observeMapsWork() {
         if (mapsWorkObserved) return
         mapsWorkObserved = true
+        val wmLog = java.io.File(cacheDir, "wm_debug.log")
+        wmLog.writeText("=== observeMapsWork started ===\n")
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 WorkManager.getInstance(this@MainActivity)
                     .getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)
                     .collectLatest { infos ->
+                        runCatching { wmLog.appendText("infos.size=${infos.size}\n") }
                         infos.forEach { info ->
                             val p = info.progress
                             val err = p.getString("error") ?: ""
+                            runCatching {
+                                wmLog.appendText("  id=${info.id} state=${info.state} pct=${p.getInt("pct", 0)} ok=${p.getInt("ok", 0)} fail=${p.getInt("fail", 0)} err='$err'\n")
+                            }
                             val sig = "${info.id}|${info.state}|${p.getInt("pct", 0)}|$err"
                             if (lastProgressSigById[info.id] == sig) return@forEach
                             lastProgressSigById[info.id] = sig

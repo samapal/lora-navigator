@@ -300,10 +300,10 @@ data class NavState(
      * кадра). Считается от rawSAtMs.
      */
     val rssiAgeMs: Long? = null,
-    /** маяк молчит дольше LINK_WARN_MS (18 с) — жёлтое предупреждение UI. */
+    /** маяк молчит дольше LINK_WARN_MS (90 с) — жёлтое предупреждение UI. */
     val linkWarn: Boolean = false,
     /**
-     * маяк молчит дольше LINK_LOST_MS (36 с): RF-состояние очищено,
+     * маяк молчит дольше LINK_LOST_MS (120 с): RF-состояние очищено,
      * rssiDb/rssiEstM = null, quality = 0, trend = STEADY; живые RF-источники
      * стрелки запрещены, остаются координатные оценки (GPS маяка / RayFix /
      * SpatialLocator). advice: «вернитесь по треку».
