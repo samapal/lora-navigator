@@ -1228,7 +1228,21 @@
       if (window.LN_DEBUG) console.warn('[D0] onchange #mregion: показываю ' + key +
         ' @ ' + region.lat0 + ',' + region.lon0);
       lastShownKey = key;
-      st('ПОКАЗ РЕГИОНА: ' + key + ' @ ' + region.lat0.toFixed(5) + ', ' + region.lon0.toFixed(5));
+      /* D1-P1 гард «GPS вне региона»: если у пеленгатора ЕСТЬ фикс и выбранный
+         регион его НЕ покрывает — перестраиваем всё равно вокруг выбранного
+         региона (ручной выбор приоритетнее авто-правила D1), но ЧЕСТНО помечаем,
+         что текущий GPS-фикс лежит вне этого региона. Пользователь не должен
+         думать, что карта «сломалась»: точка на канве останется на своём месте,
+         а участок перестроится вокруг центра выбранного региона. */
+      var op = LN._ownPos;
+      var gpsOutside = !!(op && op.lat != null && op.lon != null && !regionCovers(region, op.lat, op.lon));
+      var statusMsg = 'ПОКАЗ РЕГИОНА: ' + key + ' @ ' +
+        region.lat0.toFixed(5) + ', ' + region.lon0.toFixed(5);
+      if (gpsOutside) statusMsg += ' · GPS вне региона (фикс ' +
+        op.lat.toFixed(4) + ',' + op.lon.toFixed(4) + ')';
+      st(statusMsg);
+      if (window.LN_DEBUG && gpsOutside) console.warn('[D0] onchange #mregion: GPS вне выбранного ' +
+        key + ' — ownPos=' + op.lat + ',' + op.lon);
       if (LN.forceReloadArea) LN.forceReloadArea(region.lat0, region.lon0);
       else if (LN.setTarget) LN.setTarget(region.lat0, region.lon0);
     };
