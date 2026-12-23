@@ -222,7 +222,31 @@ function ensureAreaFromTarget(){
 function build(lat,lon,d,off,topo){
   A={lat0:lat,lon0:lon,Z:d.Z,off:off,topo:!!topo};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
   function T(p){return[(p.lon-(lon-dLo))/(2*dLo)*S,(lat+dLa-p.lat)/(2*dLa)*S]}
-  c.fillStyle='#1b1f24';c.fillRect(0,0,S,S);var L=[[],[],[],[],[]],labels=[],cnt={b:0,w:0,r:0,v:0,h:0};
+  // Фаза 5: высотная рампа когда OSM пуст (иначе рельеф почти чёрный)
+  var hasOsm=d.osm.elements&&d.osm.elements.length>0;
+  if(!hasOsm&&d.Z){
+    // Вычислить диапазон высот для рампы
+    var zminR=1e9,zmaxR=-1e9;
+    for(var ri=0;ri<d.Z.length;ri++){var zr=d.Z[ri];if(zr===zr){if(zr<zminR)zminR=zr;if(zr>zmaxR)zmaxR=zr}}
+    if(zmaxR>zminR){
+      // Градиент: синий(низ) → зелёный(средне) → коричневый(высокий)
+      var grad=c.createLinearGradient(0,S,0,0);
+      grad.addColorStop(0,'#1a3a5c'); // низинка - тёмно-синий
+      grad.addColorStop(0.3,'#2a5a3a'); // thấp-trung - зелёный
+      grad.addColorStop(0.6,'#5a6a3a'); // средне - оливковый
+      grad.addColorStop(0.8,'#7a5a2a'); // высоко - коричневый
+      grad.addColorStop(1,'#9a7a4a'); // пик - светло-коричневый
+      c.fillStyle=grad;
+      c.fillRect(0,0,S,S);
+    } else {
+      c.fillStyle='#2a3a4a'; //_flat_ terrain - серо-синий
+      c.fillRect(0,0,S,S);
+    }
+  } else {
+    c.fillStyle='#1b1f24';
+    c.fillRect(0,0,S,S);
+  }
+  var L=[[],[],[],[],[]],labels=[],cnt={b:0,w:0,r:0,v:0,h:0};
   function add(g,t){if(!g||g.length<2)return;var l,f=null,s=null,w=0,line=false,m=t.highway,cl=g[0].lat===g[g.length-1].lat&&g[0].lon===g[g.length-1].lon;
     if(t.building){l=3;f='#2e343b';s='#3b434c';cnt.b++}
     else if(m){l=4;line=true;w=/motorway|trunk|primary|secondary/.test(m)?6:/tertiary|residential|unclassified/.test(m)?4:2.5;s=/motorway|trunk|primary|secondary/.test(m)?'#8c6a28':'#4a525b';cnt.h++}
@@ -244,8 +268,10 @@ function build(lat,lon,d,off,topo){
     else{c.closePath();c.fillStyle=o.f;c.fill();if(o.s){c.lineWidth=1;c.strokeStyle=o.s;c.stroke()}}})});
   var D=c.getImageData(0,0,S,S).data,Z=A.Z,zmin=1e9,zmax=-1e9;for(var i=0;i<Z.length;i++){var z=Z[i];if(z===z){if(z<zmin)zmin=z;if(z>zmax)zmax=z}}
   var cols=new Array(N*N),cls=new Uint8Array(N*N);
+  // Фаза 5: усилить контраст hillshade когда OSM пуст (иначе рельеф почти невидим)
+  var shBoost=hasOsm?.011:.025; // В 2+ раза сильнее без OSM
   for(var j=0;j<N;j++)for(var i2=0;i2<N;i2++){var r=0,g=0,b=0,n=0;for(var a=-1;a<=1;a++)for(var bb=-1;bb<=1;bb++){var u=Math.max(0,Math.min(S-1,Math.round((i2+.5+a*.3)/N*S))),v=Math.max(0,Math.min(S-1,Math.round((1-(j+.5+bb*.3)/N)*S))),p=(v*S+u)*4;r+=D[p];g+=D[p+1];b+=D[p+2];n++}
-    var rr=r/n,gg=g/n,bb2=b/n;cls[j*N+i2]=(bb2>gg&&bb2>rr+25)?2:(gg-rr>35&&rr<185)?1:0;var dzx=Z[j*W+i2+1]-Z[j*W+i2],dzy=Z[(j+1)*W+i2]-Z[j*W+i2],sh=Math.max(.6,Math.min(1.3,1+(dzx-dzy)*.011));
+    var rr=r/n,gg=g/n,bb2=b/n;cls[j*N+i2]=(bb2>gg&&bb2>rr+25)?2:(gg-rr>35&&rr<185)?1:0;var dzx=Z[j*W+i2+1]-Z[j*W+i2],dzy=Z[(j+1)*W+i2]-Z[j*W+i2],sh=Math.max(.6,Math.min(1.3,1+(dzx-dzy)*shBoost));
     cols[j*N+i2]='rgb('+Math.min(255,r/n*sh|0)+','+Math.min(255,g/n*sh|0)+','+Math.min(255,b/n*sh|0)+')'}
   A.cols=cols;A.zmin=zmin;A.zmax=zmax;A.labels=labels;A.cls=cls;order=null;PS=null;route=null;planTo=null;
   var o=[];if(cnt.b>600)o.push('город');else if(cnt.b>40)o.push('село / посёлок');else o.push('вне населённых пунктов');if(cnt.w)o.push('лес');if(cnt.r)o.push('река / ручей');if(cnt.v)o.push('водоём');if(cnt.h)o.push('дорог: '+cnt.h);if(d.noDem)o.push('DEM недоступен');
