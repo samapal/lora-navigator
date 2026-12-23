@@ -284,6 +284,12 @@ class MapterhornDemProvider(
         val sampleZoom = sampleZoomFor(zoom)
         Log.i(TAG, "sampleGrid root=${root.absolutePath} requestedZoom=$zoom sampleZoom=$sampleZoom (explicit, no silent degradation)")
 
+        // DIAG (D0): отметка старта — в логе видно, что sampleGrid ДОШЁЛ до
+        // семплирования (до этого лог молчал, и «зависший worker» был
+        // неотличим от «медленного»).
+        MapsDebugLog.log(SOURCE_ID, "sampleGrid START: n=$n zoom=$sampleZoom points=${n * n}")
+        val t0 = System.currentTimeMillis()
+
         var filled = 0
         for (r in 0 until n) {
             coroutineContext.ensureActive()
@@ -298,6 +304,14 @@ class MapterhornDemProvider(
                     heights[r * n + c] = meters.toFloat()
                     filled++
                 }
+            }
+            // Прогресс по строкам сетки (сводка раз в 10% строк — не спам):
+            // позволяет отличить «висит намертво» от «медленно считается».
+            if (r % (n / 10 + 1) == 0) {
+                MapsDebugLog.log(
+                    SOURCE_ID,
+                    "sampleGrid progress: row $r/$n elapsed=${System.currentTimeMillis() - t0}ms",
+                )
             }
         }
 

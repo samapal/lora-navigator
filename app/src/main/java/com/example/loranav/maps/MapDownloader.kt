@@ -64,13 +64,9 @@ class MapDownloader(
      * Пишем каждый шаг загрузки в файл download_debug.log в cacheDir.
      *
      * BUG-6 / FIX-5: делегируем в MapsDebugLog для единообразия с провайдерами.
+     * Инициализация sink'а ВЫНЕСЕНА в companion (init()), иначе lazy не
+     * срабатывает и провайдеры пишут в пустой sink.
      */
-    private val debugLog by lazy {
-        val f = java.io.File(context.cacheDir, "download_debug.log")
-        // Инициализируем общий sink (MapsDebugLog).
-        MapsDebugLog.init(f)
-        f
-    }
     private fun dlog(msg: String) {
         Log.i(TAG, msg)
         // Делегируем в MapsDebugLog для единообразия.
@@ -830,6 +826,12 @@ class MapDownloader(
         /** T1.1: вызывается из NavApp.onCreate() — не из Activity. */
         fun init(context: Context) {
             appContext = context.applicationContext
+            // BUG-6/FIX-5: инициализация файлового sink'а здесь, а не в lazy
+            // внутри Worker — WorkManager создаёт новый экземпляр MapDownloader
+            // на каждый запуск, и lazy не успевал сработать до первых dlog().
+            runCatching {
+                MapsDebugLog.init(java.io.File(context.applicationContext.cacheDir, "download_debug.log"))
+            }
         }
 
         private fun notificationManager(): NotificationManager =
