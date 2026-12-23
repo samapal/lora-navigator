@@ -1044,6 +1044,9 @@
       var list = payload && Array.isArray(payload.regions) ? payload.regions : [];
       var total = (payload && payload.totalBytes) | 0;
       regionList = list;
+      var readyCount = list.filter(function(r){ return r.ready; }).length;
+      if (window.LN_DEBUG) console.warn('[D0] onRegionList: ' + list.length + ' регионов, ready=' +
+        readyCount + ', ключи=[' + list.map(function(r){ return r.key; }).join(',') + '], PORT=' + PORT);
       console.warn('[LN.maps] onRegionList:', list.length, 'регионов,',
         list.map(function(r){ return r.key + '(ready=' + r.ready + ',hasDem=' + r.hasDem + ')'; }).join(', '));
       var sel = $('mregion');
@@ -1118,6 +1121,8 @@
       return;
     }
     if (state === 'SUCCEEDED') {
+      if (window.LN_DEBUG) console.warn('[D0] onDownloadProgress: state=SUCCEEDED ok=' + ok +
+        ' failed=' + failed + ' — вызываю maybeReloadForRegion()');
       if (el) { el.textContent = 'РЕГИОН ГОТОВ ✓ · ok: ' + ok + (failed ? ' · failed: ' + failed : ''); el.style.color = ''; }
       cmdLater('regionList');
       cacheCanvas = null; cacheKey = null; // регион свежий — перерисовать
@@ -1199,6 +1204,35 @@
     cmd('regionDelete', sel.value);
     st('РЕГИОН УДАЛЯЕТСЯ: ' + sel.value);
   };
+
+  /* R4-UX (ОТДЕЛЬНЫЙ фикс от авто-пути): ручной выбор готового региона в
+     #mregion — перестроить участок вокруг ЕГО центра без перезапуска.
+     Гарды: (1) только ready-регионы — not-ready даёт статус без forceReload;
+     (2) идемпотентно — повторный выбор того же ключа = no-op (lastShownKey);
+     (3) правило D1 (автоподбор по покрытию) не ломается: ручной показ только
+     по явному выбору пользователя; координаты — из записи regionList
+     (r.lat0/r.lon0) через LN.forceReloadArea. */
+  var lastShownKey = null;
+  var regionSel = $('mregion');
+  if (regionSel) {
+    regionSel.onchange = function () {
+      var key = this.value;
+      if (!key) return; // пустой выбор — no-op
+      if (key === lastShownKey) return; // идемпотентно: тот же регион — no-op
+      var region = null;
+      for (var i = 0; i < regionList.length; i++) {
+        if (regionList[i].key === key) { region = regionList[i]; break; }
+      }
+      if (!region) { st('РЕГИОН НЕ НАЙДЕН: ' + key); return; }
+      if (!region.ready) { st('РЕГИОН ЕЩЁ НЕ ЗАГРУЖЕН: ' + key); return; }
+      if (window.LN_DEBUG) console.warn('[D0] onchange #mregion: показываю ' + key +
+        ' @ ' + region.lat0 + ',' + region.lon0);
+      lastShownKey = key;
+      st('ПОКАЗ РЕГИОНА: ' + key + ' @ ' + region.lat0.toFixed(5) + ', ' + region.lon0.toFixed(5));
+      if (LN.forceReloadArea) LN.forceReloadArea(region.lat0, region.lon0);
+      else if (LN.setTarget) LN.setTarget(region.lat0, region.lon0);
+    };
+  }
 
   /* ── Кэширующий рендер DEM в offscreen-canvas (z12–z14) ───────────────── */
 
@@ -1304,22 +1338,52 @@
      запомненным и повторной попытки НЕ БЫЛО НИКОГДА — «регион скачан, но
      на карте его нет» до перезапуска приложения. Теперь неудача
      освобождает ключ, и следующий onRegionList/onDownloadProgress
-     повторяет попытку. */
+     повторяет попытку.
+
+     D1-FIX (доказан трассами 22:41:33): если ЗАПОМНИВШИЙСЯ регион исчез из
+     ГОТОВЫХ (удалён/перезалит — тот же ключ), ключ сбрасывается — иначе
+     «выход — ключ уже X» блокировал живую перестройку до перезапуска
+     приложения (линк (c): lastCoveredKey залипал). */
   var lastCoveredKey = null;
   function maybeReloadForRegion() {
+    /* Ключ валиден, только пока соответствующий регион ЕЩЁ в ready-списке. */
+    if (lastCoveredKey) {
+      var stillReady = false;
+      for (var ri = 0; ri < regionList.length; ri++) {
+        if (regionList[ri].key === lastCoveredKey && regionList[ri].ready) {
+          stillReady = true; break;
+        }
+      }
+      if (!stillReady) {
+        if (window.LN_DEBUG) console.warn('[D0] maybeReloadForRegion: ключ ' +
+          lastCoveredKey + ' больше не ready — сброс (D1-FIX линк c)');
+        lastCoveredKey = null;
+      }
+    }
+    var dlog0 = window.LN_DEBUG ? function (m) { console.warn('[D0] ' + m); } : function () {};
+    dlog0('maybeReloadForRegion: вход ownPos=' + JSON.stringify(LN._ownPos) +
+      ' tgt=' + LN._tgtNative + ',' + LN._tgtLat + ',' + LN._tgtLon +
+      ' lastCoveredKey=' + lastCoveredKey);
+
     var op = LN._ownPos;
     var lat = op && op.lat != null ? op.lat : null;
     var lon = op && op.lon != null ? op.lon : null;
     if (lat == null && LN._tgtNative && LN._tgtLat != null && LN._tgtLon != null) {
       lat = LN._tgtLat; lon = LN._tgtLon;
     }
-    if (lat == null || lon == null) return;
+    if (lat == null || lon == null) {
+      dlog0('maybeReloadForRegion: выход — нет ownPos/target (линк d)');
+      return;
+    }
     var r = nearestRegion(lat, lon);
+    dlog0('maybeReloadForRegion: (' + lat + ',' + lon + ') nearestRegion=' +
+      (r ? r.key : 'null') + ' lastCoveredKey=' + lastCoveredKey);
     if (!r) { lastCoveredKey = null; return; }
-    if (r.key === lastCoveredKey) return;
+    if (r.key === lastCoveredKey) { dlog0('maybeReloadForRegion: выход — ключ уже ' + r.key); return; }
     lastCoveredKey = r.key;
-    if (!LN.reloadArea) return;
+    if (!LN.reloadArea) { dlog0('maybeReloadForRegion: выход — нет LN.reloadArea'); return; }
     st('РЕГИОН ГОТОВ: ' + r.key + ' — участок перестраивается офлайн');
+    dlog0('maybeReloadForRegion: forceReloadArea(' + lat + ',' + lon + ') key=' + r.key);
     if (LN.forceReloadArea) LN.forceReloadArea(lat, lon);
     else LN.reloadArea();
     /* Успех подтверждаем асинхронно: если участок не построился
@@ -1332,7 +1396,12 @@
          подтверждался и не перестраивался. Единственная публичная проверка —
          LN._areaSrc ('ОФЛАЙН-РЕГИОН <key>'), который build() выставляет
          перед отрисовкой участка. */
-      if (!LN._areaSrc || LN._areaSrc.indexOf(r.key) < 0) { lastCoveredKey = null; return; }
+      dlog0('4s-подтверждение: LN._areaSrc=' + LN._areaSrc + ' ожидаем ' + r.key);
+      if (!LN._areaSrc || LN._areaSrc.indexOf(r.key) < 0) {
+        lastCoveredKey = null;
+        dlog0('4s-подтверждение: ПРОВАЛ — ключ сброшен (линк e?)');
+        return;
+      }
       if (LN._areaSrc && LN._areaSrc.indexOf(r.key) < 0) lastCoveredKey = null;
     }, 4000);
   }
@@ -1358,9 +1427,9 @@
       ' регионов=' + regionList.length + ' готовых=' +
       regionList.filter(function (r) { return r.ready; }).length);
     if (PORT <= 0) { dlog('нет PORT'); return null; }
-    console.warn('[LN.maps] loadOfflineArea called, regionList=' + regionList.length +
-      ' ready=' + regionList.filter(function(r){return r.ready;}).length +
-      ' lat=' + lat + ' lon=' + lon);
+    if (window.LN_DEBUG) console.warn('[D0] loadOfflineArea: вызван lat=' + lat + ' lon=' + lon +
+      ' регионов=' + regionList.length + ' готовых=' + regionList.filter(function(r){return r.ready;}).length +
+      ' nearestRegion=' + (region ? region.key : 'null'));
     var region = nearestRegion(lat, lon);
     if (!region) {
       dlog('регион, покрывающий точку (bbox + 1 км), не найден');
@@ -1442,8 +1511,11 @@
           for (var j = 0; j < WW_bin; j++) {
             for (var i = 0; i < WW_bin; i++) {
               // Координаты пикселя участка (3×3 км вокруг lat, lon).
-              // row0 участка = СЕВЕР (та же конвенция, что в tile-ветке ниже).
-              var curLat = lat + (RR_bin - j * 2 * RR_bin / NN_bin) / 110540;
+              // K1-фикс: row0 участка = СЕВЕР. curLat ОБЯЗАН начинаться с ЮГА
+              // (-RR при j=0) — иначе bjf индексируется от СЕВЕРА и рельеф
+              // ЗЕРКАЛится (строка 0 участка брала;heighty юг региона).
+              // Индексация bj ниже (rowOrderNorth ? round(bjf) : ...) НЕ меняется.
+              var curLat = lat + (-RR_bin + j * 2 * RR_bin / NN_bin) / 110540;
               var curLon = lon + (-RR_bin + i * 2 * RR_bin / NN_bin) / k_bin;
 
               // Индекс в сетке региона: строка — от СЕВЕРА (rowOrder=1, v2)
