@@ -24,7 +24,10 @@ import kotlin.math.sqrt
  *  • bilinear по ГЛОБЛЬНОЙ пиксельной сетке: краевая интерполяция тянет
  *    соседей из смежных тайлов.
  */
-class ElevModel(private val tilesDir: File) {
+class ElevModel(
+    private val tilesDir: File,
+    private val decoder: (File) -> FloatArray? = { decodeTerrarium(it) }
+) {
 
     /** Точка земной поверхности. */
     data class LatLon(val lat: Double, val lon: Double)
@@ -35,16 +38,16 @@ class ElevModel(private val tilesDir: File) {
     /** Профиль высот: пары (точка, высота или null при no-data). */
     data class Profile(val points: List<Pair<LatLon, Double?>>, val lowConfidence: Boolean = false)
 
-    private class TileKey(val z: Int, val x: Int, val y: Int)
+    internal data class TileKey(val z: Int, val x: Int, val y: Int)
 
-    private class TileData(val file: File) {
+    private inner class TileData(val file: File) {
         @Volatile
         var heights: FloatArray? = null
 
         @Synchronized
         fun ensure(): FloatArray? {
             heights?.let { return it }
-            val h = decodeTerrarium(file) ?: return null
+            val h = decoder(file) ?: return null
             heights = h
             return h
         }

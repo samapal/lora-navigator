@@ -55,4 +55,27 @@ class ElevModelTest {
         val d = ElevModel.haversine(a, b)
         assertEquals(11_119.0, d, 200.0)
     }
+
+    @Test
+    fun `K5 TileKey equality - data class enables LruCache hits`() {
+        // K5 фикс: TileKey → data class (equals/hashCode) → LruCache попадает.
+        //
+        // Валидный JVM-тест: проверить что два TileKey с одинаковыми параметрами равны
+        // и имеют одинаковый hashCode. ДО data class: identity comparison → НЕ равны.
+        // ПОСЛЕ data class: structural comparison → равны → LruCache работает.
+        //
+        // Примечание: android.util.LruCache в JVM-тестах — СТАБ (get()→null, put()→no-op),
+        // поэтому поведенческий тест на decoder-count невалиден. Проверяем только equality.
+
+        val key1 = ElevModel.TileKey(13, 5008, 2864)
+        val key2 = ElevModel.TileKey(13, 5008, 2864)
+        val key3 = ElevModel.TileKey(12, 2504, 1432)
+
+        // Одинаковые ключи должны быть равны
+        assertEquals("TileKey(13,5008,2864) должен быть равен себе", key1, key2)
+        assertEquals("hashCode должен совпадать", key1.hashCode(), key2.hashCode())
+
+        // Разные ключи не должны быть равны
+        assertTrue("Разные TileKey не должны быть равны", key1 != key3)
+    }
 }
