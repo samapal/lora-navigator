@@ -101,47 +101,85 @@ class MapDownloader(
         var ok404 = 0
         var failed = 0
         var lastError = ""
-        // Если DEM-источники временно отключены, регион может быть принят
-        // как OSM/топо-регион: TileStore валидирует dem/ только при его наличии.
-        val demOnlyRegion = TERRARIUM_MIRRORS.isEmpty()
+        // N8: ветка demOnlyRegion УБРАНА — DEM всегда идёт через цепочку
+        // провайдеров (Mapterhorn → OpenTopoData). TERRARIUM_MIRRORS/fetchTerrarium
+        // сохранены как резерв и в активной цепочке не участвуют.
+        val mapterhorn = MapterhornDemProvider(context)
+        val opentopodata = OpenTopoDataDemProvider(context)
         try {
-            // Terrarium PNG-тайлы — только если зеркала настроены.
-            // Если TERRARIUM_MIRRORS пуст, весь цикл пропускается и DEM
-            // берётся из Open-Meteo (downloadDem ниже).
-            if (!demOnlyRegion) {
-                setForegroundSafe(progressNotification("Загрузка DEM-тайлов…", 0, demTiles.size))
-                val total = demTiles.size
-                var done = 0
-                for ((z, x, y) in demTiles) {
-                    coroutineContext.ensureActive()
-                    val out = File(staging, "dem/$z/$x/$y.png")
-                    if (TileStore.isPng(out)) { ok++; done++; publish(++done, total, ok, ok404, failed, ""); continue }
-                    when (val r = fetchTerrarium(z, x, y)) {
-                        is TileFetch.Data -> {
-                            out.parentFile?.mkdirs()
-                            out.writeBytes(r.bytes)
-                            ok++
-                        }
-                        // 404 — океан/нет покрытия: НЕ ошибка, просто пропускаем
-                        is TileFetch.Missing -> ok404++
-                        is TileFetch.Error -> { failed++; lastError = r.message }
-                    }
-                    publish(++done, total, ok, ok404, failed, lastError)
-                }
-
-                if (ok == 0) {
-                    // T0.3: ни одного тайла при работающем источнике — это ПРОВАЛ.
-                    val msg = if (lastError.isNotEmpty()) lastError else "нет покрытия DEM (все тайлы 404)"
-                    Log.w(TAG, "регион $key: успешных тайлов 0 — $msg")
-                    publishError("DEM не скачан: $msg")
-                    store.discardStaging(key)
-                    return@withContext Result.failure()
-                }
-            } else {
-                Log.i(TAG, "Terrarium зеркала пусты — DEM будет загружен через Open-Meteo")
-                // FGS обязателен и для Open-Meteo пути — иначе Android убивает Worker
-                setForegroundSafe(progressNotification("Загрузка DEM (Open-Meteo)…", 0, 0))
+            // ── DEM: цепочка Mapterhorn → OpenTopoData ─────────────────────
+            // Fallback решается ТОЛЬКО при ok==0: частичный Mapterhorn
+            // коммитится как есть, дневную квоту OpenTopoData не тратим (F).
+            setForegroundSafe(progressNotification("Загрузка DEM (Mapterhorn)…", 0, demTiles.size))
+            val tilesResult = runCatching {
+                mapterhorn.fetchTiles(staging, lat0, lon0, sizeKm)
+            }.getOrElse { t ->
+                DemResult.Failed("Mapterhorn: исключение ${t.message ?: t.javaClass.simpleName}")
             }
+
+            var grid: DemResult.GridData? = null
+            var demSourceId = ""
+            var demHasRaster = false
+
+            when (tilesResult) {
+                is DemResult.TilesWritten -> {
+                    ok = tilesResult.tilesWritten
+                    demHasRaster = true
+                    demSourceId = MapterhornDemProvider.SOURCE_ID
+                    // N3: сетка семплируется из скачанных dem/ через ElevModel;
+                    // зум передаётся ЯВНО (последний зум региона; провайдер
+                    // обрежет его сверху нативным z13 Mapterhorn).
+                    MapterhornDemProvider.stagingRootForSampling = staging
+                    grid = runCatching {
+                        mapterhorn.sampleGrid(lat0, lon0, sizeKm, zooms.last)
+                    }.getOrElse {
+                        Log.w(TAG, "sampleGrid(Mapterhorn) исключение: ${it.message}", it)
+                        null
+                    }
+                }
+                is DemResult.Failed -> {
+                    lastError = tilesResult.reason
+                    dlog("Mapterhorn failed: ${tilesResult.reason} (tripped=${tilesResult.tripped})")
+                    if (!tilesResult.tripped) {
+                        // Источник не заблокирован — пробуем fallback. Дневной
+                        // бюджет OpenTopoData проверяется ДО первого запроса
+                        // внутри провайдера (критерий приёмки 3).
+                        Log.i(TAG, "цепочка DEM: Mapterhorn не отдал тайлы → OpenTopoData")
+                        setForegroundSafe(progressNotification("Загрузка DEM (OpenTopoData)…", 0, 0))
+                        grid = runCatching {
+                            opentopodata.sampleGrid(lat0, lon0, sizeKm, DEM_GRID_ZOOM)
+                        }.getOrElse {
+                            Log.w(TAG, "sampleGrid(OpenTopoData) исключение: ${it.message}", it)
+                            null
+                        }
+                        if (grid != null) demSourceId = OpenTopoDataDemProvider.SOURCE_ID
+                    } else {
+                        dlog("Mapterhorn заблокирован (TTL) — fallback пропускается")
+                    }
+                }
+                else -> Unit
+            }
+
+            // Коммит dem_grid: только при покрытии ≥25% (иначе честный провал).
+            val hasDem = grid != null && grid.coverage >= MIN_GRID_COVERAGE
+            if (hasDem && grid != null) {
+                ElevEncoder.encodeGridV2(
+                    grid.heights, grid.geometry, demSourceId, store.stagingDemGridFile(key),
+                )
+                dlog("dem_grid v2: source=$demSourceId coverage=" +
+                    "${(grid.coverage * 100).toInt()}% (${store.stagingDemGridFile(key).length()} Б)")
+            } else if (grid != null) {
+                dlog("покрытие сетки ${(grid.coverage * 100).toInt()}% < " +
+                    "${(MIN_GRID_COVERAGE * 100).toInt()}% — dem_grid не коммитим")
+            }
+            if (!hasDem && !demHasRaster) {
+                Log.w(TAG, "регион $key: DEM не получен (${lastError.ifEmpty { "нет покрытия" }})")
+            }
+            publish(
+                done = if (demHasRaster) ok else 0,
+                total = demTiles.size, ok = ok, ok404 = ok404,
+                failed = failed, lastError = lastError,
+            )
 
             // Фаза 2: OSM-вектор — опциональная часть региона.
             val osmOk = runCatching { fetchOsm(staging, lat0, lon0, sizeKm) }.getOrElse {
@@ -151,24 +189,13 @@ class MapDownloader(
             Log.i(TAG, "регион $key: osm.json ${if (osmOk) "получен" else "не получен (рельеф без подложки)"}")
             dlog("osmOk=$osmOk")
 
-            // Open-Meteo DEM: точечные высоты → dem_grid.bin (staging)
-            // Обёрнуто в runCatching: сетевое исключение не должно ронять всю задачу.
-            dlog("downloadDem START")
-            val hasDem = runCatching { downloadDem(key, lat0, lon0, sizeKm) }.getOrElse {
-                Log.w(TAG, "downloadDem исключение: ${it.message}", it)
-                dlog("downloadDem EXCEPTION: ${it.message}")
-                false
-            }
-            dlog("hasDem=$hasDem")
-            Log.i(TAG, "регион $key: dem_grid.bin ${if (hasDem) "получен" else "не получен"}")
-
             // Фаза 4: опциональный растр OpenTopoMap.
             if (wantTopo) {
                 fetchTopo(staging, lat0, lon0, sizeKm, key)
             }
             val hasTopo = File(staging, "topo").isDirectory &&
                 File(staging, "topo").walkTopDown().any { it.isFile && it.length() > 0 }
-            if (demOnlyRegion && !osmOk && !hasTopo && !hasDem) {
+            if (!hasDem && !demHasRaster && !osmOk && !hasTopo) {
                 publishError("Нет ни DEM, ни OSM/топо: сохранить регион нечего")
                 store.discardStaging(key)
                 return@withContext Result.failure()
@@ -180,14 +207,16 @@ class MapDownloader(
                     key = key, lat0 = lat0, lon0 = lon0, sizeKm = sizeKm,
                     demZoomRange = zooms,
                     hasDem = hasDem,
+                    hasDemAny = hasDem || demHasRaster,
                 ),
             )
+            dlog("commitStaging returned: $committed")
             if (!committed) {
                 publishError("Регион не принят хранилищем (валидация не прошла)")
                 return@withContext Result.failure()
             }
             setForegroundSafe(progressNotification("Регион готов", demTiles.size, demTiles.size))
-            publish(demTiles.size, demTiles.size, ok, ok404, failed, "")
+            publish(demTiles.size, demTiles.size, ok, ok404, failed, lastError)
             Result.success()
         } catch (ce: CancellationException) {
             store.discardStaging(key)
@@ -284,7 +313,8 @@ class MapDownloader(
      * @return true, если JSON получен и записан.
      */
     private suspend fun fetchOsm(staging: File, lat0: Double, lon0: Double, sizeKm: Double): Boolean {
-        val query = overpassQueryImpl(lat0, lon0, sizeKm)
+        // N7: дедуп — та же чистая реализация, что и публичная overpassQuery().
+        val query = MapDownloader.overpassQueryPure(lat0, lon0, sizeKm)
         var attempt = 0
         var delayMs = OVERPASS_BACKOFF_MS
         while (attempt < OSM_MIRRORS.size) {
@@ -341,34 +371,6 @@ class MapDownloader(
         return false
     }
 
-    /**
-     * OverpassQL для bbox региона. T0.1: ВСЕ фильтры — в виде
-     * `way["building"]`, `way["natural"~"…"]`, `relation["landuse"="forest"]`,
-     * `node["place"]`. Раньше часть фильтров шла без скобок
-     * (`way"building"`, `relation"landuse"="forest"`) — Overpass отвечал 400.
-     */
-    private fun overpassQueryImpl(lat0: Double, lon0: Double, sizeKm: Double): String {
-        val mPerDegLon = (111_320.0 * Math.cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
-        val halfLat = sizeKm / 2.0 / 110.54
-        val halfLon = sizeKm / 2.0 / mPerDegLon
-        val south = lat0 - halfLat
-        val north = lat0 + halfLat
-        val west = lon0 - halfLon
-        val east = lon0 + halfLon
-        val bbox = "%.5f,%.5f,%.5f,%.5f".format(Locale.ROOT, south, west, north, east)
-        return "[out:json][timeout:120];(" +
-            "way[\"highway\"][\"highway\"!~\"footway|path|steps|cycleway|pedestrian|corridor\"]($bbox);" +
-            "way[\"building\"]($bbox);" +
-            "way[\"natural\"~\"water|wood|scrub|heath|bare_rock|scree|wetland\"]($bbox);" +
-            "way[\"landuse\"]($bbox);" +
-            "way[\"waterway\"~\"river|stream|canal\"]($bbox);" +
-            "way[\"leisure\"~\"park|pitch|garden\"]($bbox);" +
-            "relation[\"natural\"~\"water|wood\"]($bbox);" +
-            "relation[\"landuse\"=\"forest\"]($bbox);" +
-            "node[\"place\"]($bbox);" +
-            ");out geom;"
-    }
-
     // ── Сеть: OpenTopoMap (Фаза 4.1) — опционально ──────────────────────────
 
     /**
@@ -388,41 +390,61 @@ class MapDownloader(
             return
         }
         var done = 0
+        var okTopo = 0
+        // Ротация a/b/c: live-проверка показала HTTP 000 (TLS/timeout) на всех
+        // трёх хостах — деградируем ЧЕСТНО: если все зеркала недоступны,
+        // publishError сообщает «топо-слой недоступен», регион НЕ блокируется.
+        var mirrorIdx = 0
         for ((z, x, y) in subset) {
             coroutineContext.ensureActive()
             val out = File(staging, "topo/$z/$x/$y.png")
             if (!TileStore.isPng(out)) {
-                val bytes = runCatching {
-                    val conn = (URL("$TOPO_BASE/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
-                        connectTimeout = TIMEOUT_MS
-                        readTimeout = TIMEOUT_MS
-                        setRequestProperty("User-Agent", USER_AGENT)
-                    }
-                    try {
-                        if (conn.responseCode == 200) conn.getInputStream().use { it.readBytes() } else null
-                    } finally {
-                        conn.disconnect()
-                    }
-                }.getOrNull()
+                var bytes: ByteArray? = null
+                for (attempt in TOPO_MIRRORS.indices) {
+                    val mirror = TOPO_MIRRORS[(mirrorIdx + attempt) % TOPO_MIRRORS.size]
+                    bytes = runCatching {
+                        val conn = (URL("$mirror/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
+                            connectTimeout = TIMEOUT_MS
+                            readTimeout = TIMEOUT_MS
+                            setRequestProperty("User-Agent", USER_AGENT)
+                        }
+                        try {
+                            if (conn.responseCode == 200) conn.getInputStream().use { it.readBytes() } else null
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.getOrNull()
+                    if (bytes != null) { mirrorIdx = (mirrorIdx + attempt) % TOPO_MIRRORS.size; break }
+                }
                 if (bytes != null) {
                     out.parentFile?.mkdirs()
                     out.writeBytes(bytes)
+                    okTopo++
                 }
+            } else {
+                okTopo++ // уже скачан ранее — не считаем ошибкой
             }
             done++
-            publish(done, subset.size, done, 0, 0, "")
+            publish(done, subset.size, okTopo, 0, 0, "")
             // ≤1 req/s: пауза между запросами (политика OpenTopoMap)
             kotlinx.coroutines.delay(TOPO_THROTTLE_MS)
+        }
+        if (okTopo == 0) {
+            // Честная деградация: топо-слой недоступен, но регион остаётся
+            // валидным (DEM/OSM независимы от топо).
+            publishError("Топо-слой недоступен (все зеркала OpenTopoMap) — регион сохранён без топо")
+            dlog("topo: 0 из ${subset.size} тайлов — все зеркала недоступны")
         }
     }
 
     // ── Сеть: DEM через Open-Meteo Elevation API ─────────────────────────
 
     /**
-     * Загружает высоты через Open-Meteo API (POST, батчи по 100 точек).
-     * Сетка 51×51 = 2601 точка = 27 батчей.
-     * Rate limit 5 сек между батчами. При 429 — ретрай с паузой.
+     * ВЕТКА enabled=false: Open-Meteo исключён из активной цепочки (429 daily
+     * на реальных объёмах). Логика сохранена как резерв для отладки; в doWork()
+     * НЕ вызывается — DEM идёт через Mapterhorn → OpenTopoData.
      */
+    @Suppress("unused")
     private suspend fun downloadDem(
         key: String,
         lat0: Double,
@@ -518,6 +540,7 @@ class MapDownloader(
      * POST-запрос к Open-Meteo Elevation API (макс 100 точек).
      * @return FloatArray высот или null при ошибке/429.
      */
+    @Suppress("unused")
     private suspend fun fetchElevationBatch(
         latitudes: List<Double>,
         longitudes: List<Double>,
@@ -576,11 +599,20 @@ class MapDownloader(
     // ── Прогресс / FGS ──────────────────────────────────────────────────────
 
     private suspend fun publish(done: Int, total: Int, ok: Int, ok404: Int, failed: Int, lastError: String) {
+        // N6: снимок последнего УСПЕШНОГО прогресса — publishError НЕ обнуляет
+        // done/total/pct, а добавляет только error. Иначе UI показывал бы
+        // «прогресс: 0%» после частичного сбоя, хотя тайлы уже скачаны.
+        lastDone = done
+        lastTotal = total
+        lastPct = if (total > 0) done * 100 / total else 0
+        lastOk = ok
+        lastOk404 = ok404
+        lastFail = failed
         setProgress(
             Data.Builder()
                 .putInt("done", done)
                 .putInt("total", total)
-                .putInt("pct", if (total > 0) done * 100 / total else 0)
+                .putInt("pct", lastPct)
                 .putInt("ok", ok)
                 .putInt("ok404", ok404)
                 .putInt("fail", failed)
@@ -590,16 +622,27 @@ class MapDownloader(
     }
 
     private suspend fun publishError(msg: String) {
+        // N6: сохраняем последний снимок прогресса, добавляем ТОЛЬКО error.
         setProgress(
             Data.Builder()
-                .putInt("pct", 0)
-                .putInt("ok", 0)
-                .putInt("ok404", 0)
-                .putInt("fail", 0)
+                .putInt("done", lastDone)
+                .putInt("total", lastTotal)
+                .putInt("pct", lastPct)
+                .putInt("ok", lastOk)
+                .putInt("ok404", lastOk404)
+                .putInt("fail", lastFail)
                 .putString("error", msg)
                 .build(),
         )
     }
+
+    // N6: @Volatile снимок последнего publish() — переживает publishError.
+    @Volatile private var lastDone = 0
+    @Volatile private var lastTotal = 0
+    @Volatile private var lastPct = 0
+    @Volatile private var lastOk = 0
+    @Volatile private var lastOk404 = 0
+    @Volatile private var lastFail = 0
 
     /**
      * setForeground с деградацией: на Android 15 (API 35) старт dataSync-FGS
@@ -655,14 +698,21 @@ class MapDownloader(
         private const val OVERPASS_TIMEOUT_MS = 60_000
         private const val OVERPASS_BACKOFF_MS = 2_000L
 
-        /** T0.2/T2.1: зеркала Overpass — ротация при 429/504/timeout. */
+        /**
+         * T0.2/T2.1 + N7: зеркала Overpass — ротация при 429/504/timeout.
+         * overpass-api.de ПЕРВЫЙ: live-проверка показала 200 + валидный JSON
+         * с User-Agent (406 без UA — fetchOsm его ставит). kumi/private.coffee
+         * восстановлены и остались в ротации.
+         */
         val OSM_MIRRORS = listOf(
+            "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter",
         )
 
         /** T0.2: список эндпоинтов для кнопки «Диагностика» (JS делает HEAD/GET). */
         val DIAG_TARGETS = listOf(
+            "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter",
             "https://a.tile.opentopomap.org/12/2503/1266.png",
@@ -670,10 +720,45 @@ class MapDownloader(
 
         /**
          * Публичная точка доступа к OverpassQL для тестов (без Worker-контекста).
-         * Реализация — [buildOverpassQuery] (та же строка запроса).
+         * N7: дедуп — делегирует [overpassQueryPure] (единственная строка
+         * запроса); buildOverpassQuery УДАЛЁН как дубль.
          */
         fun overpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String =
-            buildOverpassQuery(lat0, lon0, sizeKm)
+            overpassQueryPure(lat0, lon0, sizeKm)
+
+        /**
+         * ЧИСТАЯ реализация OverpassQL (N7: единственный источник правды;
+         * [overpassQuery] и [fetchOsm] используют ЭТУ же функцию).
+         *
+         * 1000×-фикс (отдельный коммит, прод-баг): раньше halfLat/halfLon
+         * считались как `sizeKm/2/(км-или-м-per-grad)` — смешение единиц
+         * давало полуось ≈6 МЕТРОВ вместо 4.5 КМ (bbox в 1000× меньше
+         * региона → osm.json почти пустой). Теперь ВСЕ расстояния в МЕТРАХ:
+         *   halfLat = (sizeKm*1000)/2 / 110540   [м/град широты]
+         *   halfLon = (sizeKm*1000)/2 / (111320·cos(toRadians(lat0)))
+         * U1: cos ТОЛЬКО в радианах (cos(47.4877 as rad) = −0.93455 —
+         * инвертирует знак долготы).
+         */
+        internal fun overpassQueryPure(lat0: Double, lon0: Double, sizeKm: Double): String {
+            val mPerDegLon = (111_320.0 * Math.cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
+            val halfM = sizeKm * 1000.0 / 2.0
+            val halfLat = halfM / 110_540.0
+            val halfLon = halfM / mPerDegLon
+            val bbox = "%.5f,%.5f,%.5f,%.5f".format(
+                Locale.ROOT, lat0 - halfLat, lon0 - halfLon, lat0 + halfLat, lon0 + halfLon,
+            )
+            return "[out:json][timeout:120];(" +
+                "way[\"highway\"][\"highway\"!~\"footway|path|steps|cycleway|pedestrian|corridor\"]($bbox);" +
+                "way[\"building\"]($bbox);" +
+                "way[\"natural\"~\"water|wood|scrub|heath|bare_rock|scree|wetland\"]($bbox);" +
+                "way[\"landuse\"]($bbox);" +
+                "way[\"waterway\"~\"river|stream|canal\"]($bbox);" +
+                "way[\"leisure\"~\"park|pitch|garden\"]($bbox);" +
+                "relation[\"natural\"~\"water|wood\"]($bbox);" +
+                "relation[\"landuse\"=\"forest\"]($bbox);" +
+                "node[\"place\"]($bbox);" +
+                ");out geom;"
+        }
 
         /**
          * D1: нативный аналог правила покрытия региона (parity с regionCovers
@@ -698,30 +783,16 @@ class MapDownloader(
                 Math.abs(lon - regionLon0) <= tolLon
         }
 
-        /** Реализация OverpassQL — чистая функция, без Worker-контекста. */
-        private fun buildOverpassQuery(lat0: Double, lon0: Double, sizeKm: Double): String {
-            val mPerDegLon = (111_320.0 * Math.cos(Math.toRadians(lat0))).coerceAtLeast(1.0)
-            val halfLat = sizeKm / 2.0 / 110.54
-            val halfLon = sizeKm / 2.0 / mPerDegLon
-            val bbox = "%.5f,%.5f,%.5f,%.5f".format(
-                Locale.ROOT, lat0 - halfLat, lon0 - halfLon, lat0 + halfLat, lon0 + halfLon,
-            )
-            return "[out:json][timeout:120];(" +
-                "way[\"highway\"][\"highway\"!~\"footway|path|steps|cycleway|pedestrian|corridor\"]($bbox);" +
-                "way[\"building\"]($bbox);" +
-                "way[\"natural\"~\"water|wood|scrub|heath|bare_rock|scree|wetland\"]($bbox);" +
-                "way[\"landuse\"]($bbox);" +
-                "way[\"waterway\"~\"river|stream|canal\"]($bbox);" +
-                "way[\"leisure\"~\"park|pitch|garden\"]($bbox);" +
-                "relation[\"natural\"~\"water|wood\"]($bbox);" +
-                "relation[\"landuse\"=\"forest\"]($bbox);" +
-                "node[\"place\"]($bbox);" +
-                ");out geom;"
-        }
-
         const val USER_AGENT = "LoRaNavigator/0.1 (offline maps)"
 
-        /** OpenTopoMap: растр, z12..15, ≤1 req/s (Фаза 4). */
+        /** OpenTopoMap: растр, z12..15, ≤1 req/s (Фаза 4). Ротация a/b/c. */
+        val TOPO_MIRRORS = listOf(
+            "https://a.tile.opentopomap.org",
+            "https://b.tile.opentopomap.org",
+            "https://c.tile.opentopomap.org",
+        )
+
+        /** Первое зеркала (обратная совместимость с DIAG_TARGETS/тестами). */
         const val TOPO_BASE = "https://a.tile.opentopomap.org"
         private const val TOPO_ZMIN = 12
         private const val TOPO_ZMAX = 13
@@ -765,12 +836,19 @@ class MapDownloader(
          */
         val TERRARIUM_MIRRORS = emptyList<String>()
 
-        /** Open-Meteo Elevation API — основной источник DEM (точечные высоты). */
+        /** Open-Meteo Elevation API — ветка enabled=false (резерв, см. downloadDem). */
         private const val DEM_API_URL = "https://api.open-meteo.com/v1/elevation"
         private const val DEM_BATCH_SIZE = 100  // Open-Meteo limit: 100 точек на запрос
         private const val DEM_RATE_LIMIT_MS = 10000L  // 10 сек между батчами — Open-Meteo банит при <5 сек
         /** Размер сетки DEM (111×111 = 12321 точек, 124 батча по 100). */
         private const val DEM_GRID = 111
+
+        /**
+         * Зум сетки для fallback-ветки OpenTopoData: точечные высоты не
+         * зависят от зума, но заголовок v2 требует согласованного значения —
+         * берём нативный z13 DEM (максимум, который реально семплируется).
+         */
+        const val DEM_GRID_ZOOM = DemRaster.NATIVE_DEM_ZOOM
 
         /**
          * Последний ответ Open-Meteo был 429 (дневной лимит исчерпан).
@@ -835,7 +913,7 @@ class MapDownloader(
             context: Context, key: String, lat: Double, lon: Double, sizeKm: Double, topo: Boolean,
         ) {
             // Отменяем ВСЕ предыдущие задачи — одна загрузка за раз
-            // (иначе два Worker долбят Open-Meteo одновременно → 429)
+            // (иначе два Worker долбят источник одновременно → 429).
             WorkManager.getInstance(context).cancelAllWorkByTag(TAG_PUBLIC)
 
             val data = Data.Builder()
@@ -849,7 +927,9 @@ class MapDownloader(
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 workName(key),
-                ExistingWorkPolicy.KEEP,
+                // REPLACE: повторный enqueue того же ключа ЗАМЕНЯЕТ задачу,
+                // а не игнорируется (KEEP молча терял запрос на перекачку).
+                ExistingWorkPolicy.REPLACE,
                 OneTimeWorkRequestBuilder<MapDownloader>().apply {
                     setInputData(data)
                     // R1: теги ДОЛЖНЫ включать TAG_PUBLIC — по нему подписан

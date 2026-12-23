@@ -158,6 +158,8 @@ async function loadArea(lat,lon){
       if(od&&od.Z){
         if(!od.osm)od.osm={elements:[]};
         d=od;cl=lat;co=lon;src='ОФЛАЙН-РЕГИОН '+(od.key||'');topo=!!od.topo;
+        // U4: источник DEM (mapterhorn/opentopodata) — для атрибуции в #info.
+        if(od.demSource)LN._demSource=od.demSource;
       }
     }catch(e){
       if(window.LN_DEBUG)console.warn('offline region:',e&&e.message);
@@ -250,7 +252,17 @@ function build(lat,lon,d,off,topo){
   /* F1: ЕДИНСТВЕННОЕ постоянное место индикатора источника — #info под канвой.
      E3: атрибуция OpenTopoMap печатается ВСЕГДА, когда топослой реально
      рисуется (лицензионное требование); без топотайлов строки нет. */
-  $('info').textContent=(LN._areaSrc||'')+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
+  /* U4: атрибуция DEM — точная строка по источнику из заголовка dem_grid v2.
+     Mapterhorn: «© Mapterhorn (mapterhorn.com/attribution) · © OpenStreetMap contributors»;
+     OpenTopoData: «© OpenTopoData (opentopodata.org) · © OpenStreetMap contributors»;
+     топо-слой добавляет свою строку (лицензионное требование E3). */
+  var demAttr='';
+  if(!off&&!d.noDem){
+    var ds=LN._demSource||'';
+    if(ds==='mapterhorn')demAttr=' · © Mapterhorn (mapterhorn.com/attribution) · © OpenStreetMap contributors';
+    else if(ds==='opentopodata')demAttr=' · © OpenTopoData (opentopodata.org) · © OpenStreetMap contributors';
+  }
+  $('info').textContent=(LN._areaSrc||'')+demAttr+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
   if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('КАРТА ВОКРУГ ПЕЛЕНГАТОРА — цель не выбрана');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}

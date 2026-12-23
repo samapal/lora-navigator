@@ -13,7 +13,8 @@ import java.util.Locale
 
 /**
  * MapDownloader (Block 05): сетка Terrarium-тайлов по bbox (Web Mercator),
- * клампинг к сетке тайлов, предохранитель 250 тайлов и зумы T1.3 (z10..14).
+ * клампинг к сетке тайлов, предохранитель 250 тайлов и зумы ревизии 3.1
+ * (z10..13: Mapterhorn z14 не отдаёт — 404, ЗАПРЕЩЕНО просить).
  * Сеть не поднимается — проверяется чистая логика tilesForBbox/overpassQuery.
  */
 class MapDownloaderTest {
@@ -45,13 +46,14 @@ class MapDownloaderTest {
     }
 
     /**
-     * T1.3: дефолтные зумы DEM — z10..14. Проверено по ТЗ: 9×9 км = 66 тайлов,
-     * 15×15 км = 156 при широте 47.5 — укладывается в MAX_TILES = 250.
+     * T1.3 + ревизия 3.1: дефолтные зумы DEM — z10..13. Mapterhorn
+     * z12@512px = standard z13@256px нативно; z14 источник НЕ отдаёт (404).
+     * Проверено: 9×9 км = 30 тайлов, 15×15 км = 56 при широте 47.5.
      */
     @Test
-    fun `default DEM zooms are 10 to 14`() {
+    fun `default DEM zooms are 10 to 13`() {
         assertEquals(10, TileStore.DEFAULT_DEM_ZOOMS.first)
-        assertEquals(14, TileStore.DEFAULT_DEM_ZOOMS.last)
+        assertEquals(13, TileStore.DEFAULT_DEM_ZOOMS.last)
     }
 
     @Test
@@ -61,7 +63,9 @@ class MapDownloaderTest {
             "дефолтный регион: ${all.size} тайлов ≤ ${MapDownloader.MAX_TILES}",
             all.size <= MapDownloader.MAX_TILES,
         )
-        assertTrue("ожидалось ≈66 тайлов, получено ${all.size}", all.size in 40..120)
+        // Ревизия 3.1 (N4): точный подсчёт — 9 км z10..13 = 30 тайлов
+        // (z10:4, z11:4, z12:6, z13:16), а не 66 как при z10..14.
+        assertEquals("9 км z10..13 = ровно 30 тайлов", 30, all.size)
     }
 
     @Test
@@ -74,11 +78,14 @@ class MapDownloaderTest {
     }
 
     @Test
-    fun `highest z14 tiles present in default set`() {
+    fun `highest z13 tiles present in default set`() {
         val all = MapDownloader.tilesForBbox(47.4877, 40.0806, 9.0, TileStore.DEFAULT_DEM_ZOOMS)
         val zooms = all.map { it.first }.toSet()
-        assertTrue("z14 должен скачиваться (иначе «DEM ПУСТ» при pageZoom ≥1.3)", 14 in zooms)
-        assertTrue("z13 должен скачиваться", 13 in zooms)
+        assertTrue("z13 должен скачиваться (нативный максимум Mapterhorn)", 13 in zooms)
+        assertFalse(
+            "z14 НЕ должен запрашиваться: Mapterhorn отдаёт 404 (макс z12)",
+            14 in zooms,
+        )
     }
 
     @Test
@@ -134,6 +141,47 @@ class MapDownloaderTest {
         assertTrue("bbox: $q", Regex("""\(-?\d+\.\d{5},-?\d+\.\d{5},-?\d+\.\d{5},-?\d+\.\d{5}\);""").containsMatchIn(q))
     }
 
+    /**
+     * 1000×-фикс bbox (отдельный коммит): полуось региона 9 км обязана быть
+     * ≈0.0407° по широте и ≈0.0602° по долготе при 47.4877° — НЕ ≈6·10⁻⁵°
+     * (старый баг: sizeKm/2 делено на м/град без ×1000). Регрессия ловит
+     * и 1000× ошибку, и инверсию знака (U1: cos в радианах).
+     */
+    @Test
+    fun `overpass bbox half-axis is kilometers not meters (1000x fix)`() {
+        val lat0 = 47.4877
+        val lon0 = 40.0806
+        val q = MapDownloader.overpassQuery(lat0, lon0, 9.0)
+        val match = Regex("""\((-?\d+\.\d{5}),(-?\d+\.\d{5}),(-?\d+\.\d{5}),(-?\d+\.\d{5})\);""")
+            .find(q)
+        assertNotNull("bbox не найден в запросе: $q", match)
+        val m = match!!
+        val south = m.groupValues[1].toDouble()
+        val west = m.groupValues[2].toDouble()
+        val north = m.groupValues[3].toDouble()
+        val east = m.groupValues[4].toDouble()
+
+        val halfLat = north.toDouble() - lat0
+        val halfLon = east.toDouble() - lon0
+
+        // Ожидаемые полуоси (метры, U1: cos в РАДИАНАХ).
+        val expectLat = 4500.0 / 110_540.0
+        val expectLon = 4500.0 / (111_320.0 * Math.cos(Math.toRadians(lat0)))
+
+        assertEquals("полуось широты ≠ 4.5 км (1000× баг?)", expectLat, halfLat, 1e-4)
+        assertEquals("полуось долготы ≠ 4.5 км (1000× баг?)", expectLon, halfLon, 1e-4)
+
+        // Знак: север восточнее/севернее центра, запад/юг — меньше (U1: cos>0).
+        assertTrue("north должен быть > lat0", north.toDouble() > lat0)
+        assertTrue("south должен быть < lat0", south.toDouble() < lat0)
+        assertTrue("east должен быть > lon0", east.toDouble() > lon0)
+        assertTrue("west должен быть < lon0", west.toDouble() < lon0)
+
+        // Прямая защита от 1000×: полуось обязана быть БОЛЬШЕ 0.01°.
+        assertTrue("полуось широты слишком мала (метры вместо км)", halfLat > 0.01)
+        assertTrue("полуось долготы слишком мала (метры вместо км)", halfLon > 0.01)
+    }
+
     /** T0.3/T2.1: MIME-контракт всех трёх маршрутов локального сервера. */
     @Test
     fun `tile server content types for dem osm topo`() {
@@ -153,16 +201,22 @@ class MapDownloaderTest {
         assertTrue(list.isNotEmpty())
         assertFalse("AWS Terrarium DEM недоступен из текущей сети", list.any { it.contains("s3.amazonaws.com/elevation-tiles-prod") })
         assertFalse("AWS Terrarium DEM недоступен из текущей сети", list.any { it.contains("elevation-tiles-prod.s3.amazonaws.com") })
-        assertFalse("overpass-api.de отвечает 406 для этого клиента", list.any { it.contains("overpass-api.de") })
+        // N7: overpass-api.de ЖИВ (live-проверка: 200 + валидный JSON с elements
+        // при наличии User-Agent; 406 — только без UA, а fetchOsm его ставит)
+        // ⇒ присутствие в DIAG_TARGETS допустимо и ожидаемо.
         assertTrue(list.any { it.contains("overpass.kumi.systems") })
         assertTrue(list.any { it.contains("overpass.private.coffee") })
         assertTrue(list.any { it.contains("opentopomap.org") })
     }
 
-    /** T2.1: ротация зеркал Overpass — только доступные зеркала. */
+    /** T2.1 + N7: ротация зеркал Overpass — overpass-api.de ПЕРВЫЙ. */
     @Test
     fun `overpass mirrors rotation list`() {
-        assertEquals(2, MapDownloader.OSM_MIRRORS.size)
+        assertEquals(3, MapDownloader.OSM_MIRRORS.size)
+        assertTrue(
+            "overpass-api.de должен быть первым в ротации",
+            MapDownloader.OSM_MIRRORS.first().contains("overpass-api.de"),
+        )
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.kumi.systems") })
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.private.coffee") })
     }

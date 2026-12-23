@@ -1636,6 +1636,23 @@ class NavigatorEngine {
         // Источник: слепой арбитраж переопределяет computeBearing — если
         // blindRaw отличается от rawBearing, ведёт blind-арбитр.
         val source = if (blindArrowActive) "blind" else "nav"
+        /* Задача A: при потере связи запрещены ВСЕ живые RF-источники
+           (скан, градиент, blind-совет), но РАЗРЕШЕНЫ координатные оценки
+           (GPS маяка, RayFix, SpatialLocator). computeBearing уже делает
+           всю фильтрацию — если он вернул значение при linkLost, значит
+           это координатный источник. */
+        val isCoordinateSource = linkLost && (
+            (mode == NavMode.GO_TO && beacon.currentFix() != null) || // GPS маяка
+            (raySolution != null && own != null) || // RayFix
+            (spatialFix != null && own != null) // SpatialLocator
+        )
+        if (linkLost && !isCoordinateSource) {
+            bearing = null
+            bearingSmooth = null
+            bearingSource = null
+            sourceStreak = 0
+            return
+        }
         val prev = bearingSmooth
         val switching = source != bearingSource
         if (switching) {

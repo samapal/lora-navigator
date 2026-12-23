@@ -190,9 +190,17 @@ class TileStore(private val context: Context) {
         }
         // 3) rename всего каталога: полу-регион никогда не виден как готовый
         val target = File(context.filesDir, "maps/${region.key}")
-        if (target.exists()) target.deleteRecursively()
+        if (target.exists()) {
+            Log.w(TAG, "commitStaging: target exists, deleting ${target.path}")
+            target.deleteRecursively()
+        }
         val ok = staging.renameTo(target)
-        if (ok) writeGlobalIndex()
+        if (ok) {
+            Log.i(TAG, "commitStaging: success ${target.path}")
+            writeGlobalIndex()
+        } else {
+            Log.e(TAG, "commitStaging: renameTo FAILED ${staging.path} -> ${target.path}")
+        }
         return ok
     }
 
@@ -276,13 +284,13 @@ class TileStore(private val context: Context) {
         const val HOME_KEY = "home"
 
         /**
-         * T1.3: зумы DEM Terrarium z10..14. z10–z12 — общий контекст района,
-         * z13/z14 — реальное разрешение под зум страницы (9.5–19 м/px):
-         * именно их не хватало, из-за чего при pageZoom ≥1.3 появлялось
-         * «DEM ПУСТ». Проверено: 9×9 км = 66 тайлов, 15×15 = 156 при широте
-         * 47.5 — укладывается в предохранитель MAX_TILES = 250.
+         * T1.3 + ревизия 3.1: зумы DEM z10..13. z10–z12 — общий контекст
+         * района, z13 — реальное разрешение под зум страницы (Mapterhorn
+         * z12@512px = standard z13@256px нативно). z14 источник НЕ отдаёт
+         * (404) — ЗАПРЕЩЕНО просить. Проверено: 9×9 км = 30 тайлов,
+         * 15×15 = 56 при широте 47.5 — MAX_TILES = 250 не срабатывает.
          */
-        val DEFAULT_DEM_ZOOMS = 10..14
+        val DEFAULT_DEM_ZOOMS = 10..13
 
         /** Зум растра OpenTopoMap (Фаза 4): z12..15. */
         val DEFAULT_TOPO_ZOOMS = 12..15

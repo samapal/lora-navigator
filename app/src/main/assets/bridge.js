@@ -1205,12 +1205,11 @@
   var SIZE_KM = 9;
 
   /* Зум Terrarium под масштаб страницы zoom (0.6–4): далеко — z12 (≈38 м/px),
-     ближе — z13 (≈19 м/px), максимум — z14 (≈9.5 м/px). Кэш перестраивается
-     при смене зума: приближение даёт РЕАЛЬНОЕ разрешение. z13/z14 могут быть
-     не скачаны (предохранитель 250 тайлов покрывает z0–12) — пропуски
+     ближе — z13 (≈19 м/px). Ревизия 3.1: максимум 13 — Mapterhorn z14 НЕ
+     отдаёт (404); z12@512px даёт нативный z13@256px. Кэш перестраивается
+     при смене зума: приближение даёт РЕАЛЬНОЕ разрешение. Пропуски
      заполняются интерполяцией, картинка не рвётся. */
   function zoomFor(pageZoom) {
-    if (pageZoom >= 2.4) return 14;
     if (pageZoom >= 1.3) return 13;
     return 12;
   }
@@ -1378,64 +1377,105 @@
           var buffer = await binResp.arrayBuffer();
           var view = new DataView(buffer);
 
-          // Читаем заголовок: rows (4 bytes), cols (4 bytes)
-          var rows = view.getInt32(0, true); // little-endian
-          var cols = view.getInt32(4, true);
+          // Ревизия 3.1 / U2: читатель dem_grid v2. Заголовок 68 байт
+          // (magic "LNDM", version=2, rows, cols, latNorth, lonWest, dLat,
+          // dLon, rowOrder, source[16]); heights — Float32 со смещения 68.
+          // КАЖДОЕ чтение DataView — littleEndian=true (по умолчанию BIG → мусор).
+          // v1 (без magic): rowOrder=ЮГ, геометрии нет — bbox из региона.
+          // RR_bin/dLa_bin/dLo_bin УДАЛЕНЫ: поля берутся ИЗ ЗАГОЛОВКА.
+          var HEADER_V2 = 68;
+          var isV2 = buffer.byteLength >= HEADER_V2 &&
+            view.getUint8(0) === 0x4C && view.getUint8(1) === 0x4E && // "LN"
+            view.getUint8(2) === 0x44 && view.getUint8(3) === 0x4D;   // "DM"
 
-          // Читаем сырые высоты из бинарника
-          var rawZ = new Float32Array(rows * cols);
-          for (var ri = 0; ri < rows * cols; ri++) {
-            rawZ[ri] = view.getFloat32(8 + ri * 4, true);
+          var rows, cols, rawZ;
+          var latNorth, lonWest, dLat, dLon, rowOrderNorth;
+
+          if (isV2) {
+            var version = view.getInt32(4, true);
+            rows = view.getInt32(8, true);
+            cols = view.getInt32(12, true);
+            latNorth = view.getFloat64(16, true);
+            lonWest = view.getFloat64(24, true);
+            dLat = view.getFloat64(32, true);
+            dLon = view.getFloat64(40, true);
+            rowOrderNorth = view.getInt32(48, true) === 1;
+            if (version !== 2 || rows <= 0 || cols <= 0 ||
+                buffer.byteLength < HEADER_V2 + rows * cols * 4) {
+              throw new Error('dem_grid v2 повреждён: version=' + version +
+                ' rows=' + rows + ' cols=' + cols);
+            }
+            rawZ = new Float32Array(rows * cols);
+            for (var ri = 0; ri < rows * cols; ri++) {
+              rawZ[ri] = view.getFloat32(HEADER_V2 + ri * 4, true);
+            }
+          } else {
+            // v1: rows/cols в начале, heights с 8; ориентация — ЮГ (row0 = юг).
+            rows = view.getInt32(0, true);
+            cols = view.getInt32(4, true);
+            if (rows <= 0 || cols <= 0 || buffer.byteLength < 8 + rows * cols * 4) {
+              throw new Error('dem_grid v1 повреждён');
+            }
+            rawZ = new Float32Array(rows * cols);
+            for (var rj = 0; rj < rows * cols; rj++) {
+              rawZ[rj] = view.getFloat32(8 + rj * 4, true);
+            }
+            // Геометрия v1 выводится из bbox региона (как раньше).
+            var halfM_v1 = (region.sizeKm || 9) * 1000 / 2;
+            var mLon_v1 = 111320 * Math.cos(region.lat0 * Math.PI / 180);
+            latNorth = region.lat0 + halfM_v1 / 110540;
+            lonWest = region.lon0 - halfM_v1 / mLon_v1;
+            dLat = (region.sizeKm || 9) * 1000 / (rows - 1) / 110540;
+            dLon = (region.sizeKm || 9) * 1000 / (cols - 1) / mLon_v1;
+            rowOrderNorth = false;
           }
 
           console.warn('[LN.maps] DEM loaded from bin file:',
-                       rows + '×' + cols + ' = ' + (rows * cols) + ' points');
+            (isV2 ? 'v2' : 'v1') + ' ' + rows + '×' + cols + ' = ' + (rows * cols) +
+            ' points, rowOrderNorth=' + rowOrderNorth);
 
-          // Маппинг бинарной сетки региона в сетку участка 111×111 (R=1500)
+          // Маппинг сетки региона в сетку участка 111×111 (R=1500 м)
           var RR_bin = 1500, NN_bin = 110, WW_bin = NN_bin + 1;
           var Zg = new Float32Array(WW_bin * WW_bin);
           var k_bin = 111320 * Math.cos(lat * Math.PI / 180);
-          var dLa_bin = RR_bin / 110540, dLo_bin = RR_bin / k_bin;
-
-          // Границы региона в градусах
-          var regHalfKm = (region.sizeKm || 9) / 2;
-          var regDLa = regHalfKm / 110.54;
-          var mPerDegLon = 111.32 * Math.cos(region.lat0 * Math.PI / 180);
-          var regDLo = regHalfKm / mPerDegLon;
 
           for (var j = 0; j < WW_bin; j++) {
             for (var i = 0; i < WW_bin; i++) {
-              // Координаты пикселя в текущем участке (3×3 км вокруг lat, lon)
-              var curLat = lat + (-RR_bin + j * 2 * RR_bin / NN_bin) / 110540;
+              // Координаты пикселя участка (3×3 км вокруг lat, lon).
+              // row0 участка = СЕВЕР (та же конвенция, что в tile-ветке ниже).
+              var curLat = lat + (RR_bin - j * 2 * RR_bin / NN_bin) / 110540;
               var curLon = lon + (-RR_bin + i * 2 * RR_bin / NN_bin) / k_bin;
 
-              // Переводим в индексы бинарной сетки региона (rows×cols)
-              var bLat = (curLat - region.lat0) / (2 * regDLa) * (rows - 1);
-              var bLon = (curLon - region.lon0) * mPerDegLon / (2 * regDLo) * (cols - 1);
-
-              // Nearest neighbor
-              var bi = Math.round(bLon);
-              var bj = Math.round(bLat);
+              // Индекс в сетке региона: строка — от СЕВЕРА (rowOrder=1, v2)
+              // или от ЮГА (rowOrder=0, v1); столбец — всегда от ЗАПАДА.
+              // Geometрия берётся ИЗ ЗАГОЛОВКА (latNorth/lonWest/dLat/dLon),
+              // не из bbox региона — parity с Kotlin-ридером точный.
+              var bjf = (latNorth - curLat) / dLat;
+              var bj = rowOrderNorth ? Math.round(bjf)
+                : (rows - 1) - Math.round(bjf);
+              var bi = Math.round((curLon - lonWest) / dLon);
 
               if (bi >= 0 && bi < cols && bj >= 0 && bj < rows) {
                 var val = rawZ[bj * cols + bi];
-                // Обработка NaN
-                Zg[j * WW_bin + i] = isNaN(val) ? 0 : val;
+                // NaN внутри региона → 0 (заполнится медианой ниже)
+                Zg[j * WW_bin + i] = (val === val) ? val : 0;
               } else {
                 Zg[j * WW_bin + i] = NaN; // За регионом — нет данных
               }
             }
           }
 
-          // Нормализация: заменяем NaN на медиану валидных значений
+          // Нормализация: NaN внутри региона → медиана валидных значений
+          // (сортировка — иначе «медиана» брала неотсортированный элемент).
           var validZ = [];
           for (var vi = 0; vi < Zg.length; vi++) {
             if (Zg[vi] === Zg[vi] && Zg[vi] !== 0) validZ.push(Zg[vi]); // not NaN and not 0
           }
           if (validZ.length > 0) {
+            validZ.sort(function (a, b) { return a - b; });
             var median = validZ[Math.floor(validZ.length / 2)];
-            for (var vi = 0; vi < Zg.length; vi++) {
-              if (Zg[vi] !== Zg[vi]) Zg[vi] = median; // NaN → медиана
+            for (var vm = 0; vm < Zg.length; vm++) {
+              if (Zg[vm] !== Zg[vm]) Zg[vm] = median; // NaN → медиана
             }
           }
 
@@ -1447,7 +1487,17 @@
           } catch (e) {}
 
           var topo = !!region.hasTopo;
-          return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: false };
+          // U4: источник DEM для атрибуции в #info (из заголовка v2 / вывода v1).
+          var demSrc = isV2 ? (function () {
+            var s = '';
+            for (var si = 52; si < 68; si++) {
+              var ch = view.getUint8(si, true);
+              if (ch === 0) break;
+              s += String.fromCharCode(ch);
+            }
+            return s;
+          })() : 'open-meteo';
+          return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: false, demSource: demSrc };
         }
       } catch (e) {
         console.warn('[LN.maps] Failed to read dem_grid.bin:', e);
@@ -1455,7 +1505,8 @@
     }
     /* ── КОНЕЦ ПРОВЕРКИ ────────────────────────────────────────── */
 
-    var Z = 14; // T1.3/T2.2: максимальное скачанное разрешение ≈ 9.5 м/px при 47.5°
+    // Ревизия 3.1: максимальный зум DEM — 13 (Mapterhorn z14 не отдаёт, 404).
+    var Z = 13;
     var RR = 1500, NN = 110, WW = NN + 1; // те же константы, что в lora-navigator.html
     var k = 111320 * Math.cos(lat * Math.PI / 180);
     var dLa = RR / 110540, dLo = RR / k;
@@ -1523,7 +1574,9 @@
       return null;
     }
     if (!any) Zg = demoElevForOffline(RR, NN);
-    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: !any };
+    // U4: растровый путь — источник DEM всегда Mapterhorn (z13, единственное
+    // покрытие в цепочке).
+    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: !any, demSource: 'mapterhorn' };
   }
 
   function buildRegionCache(region, zoom) {

@@ -956,12 +956,20 @@ class MainActivity : AppCompatActivity() {
                 .firstOrNull { it.startsWith(MapDownloader.REGION_TAG_PREFIX) }
                 ?.removePrefix(MapDownloader.REGION_TAG_PREFIX)
                 ?: return@forEach
+            // N5: lat/lon/sizeKm парсятся через Region.normalizeKey — тот же
+            // нормализованный ключ, по которому регион находится в хранилище
+            // (старые «запятные» ключи T1.2 не ломают список).
+            val norm = TileStore.Region.normalizeKey(key)
+            val parts = norm.split("_")
+            val lat = parts.getOrNull(0)?.toDoubleOrNull() ?: 0.0
+            val lon = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+            val size = parts.getOrNull(2)?.toDoubleOrNull() ?: 0.0
             out.add(
                 ActiveDownload(
                     key = key,
-                    lat0 = 0.0,
-                    lon0 = 0.0,
-                    sizeKm = 0.0,
+                    lat0 = lat,
+                    lon0 = lon,
+                    sizeKm = size,
                     pct = info.progress.getInt("pct", 0),
                 ),
             )
