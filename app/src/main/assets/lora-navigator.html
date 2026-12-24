@@ -288,7 +288,13 @@ function build(lat,lon,d,off,topo){
     if(ds==='mapterhorn')demAttr=' · © Mapterhorn (mapterhorn.com/attribution) · © OpenStreetMap contributors';
     else if(ds==='opentopodata')demAttr=' · © OpenTopoData (opentopodata.org) · © OpenStreetMap contributors';
   }
-  $('info').textContent=(LN._areaSrc||'')+demAttr+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
+  /* D1-P2: ЧЕСТНЫЙ бейдж вместо «поломки». Есть DEM (рельеф рисуется), но нет
+     ни OSM-векторов (улицы/здания), ни топо-подложки — значит OSM не докачался
+     (зеркала Overpass лежат). Пользователь не должен читать штатную деградацию
+     как «карта сломалась»: говорим прямо, что подложки нет и почему. */
+  var osmMissingBadge=(!off&&!d.noDem&&!hasOsm&&!A.topo)
+    ?' · OSM-подложка отсутствует: Overpass недоступен — регион без улиц/зданий':'';
+  $('info').textContent=(LN._areaSrc||'')+demAttr+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+osmMissingBadge+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
   if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('КАРТА ВОКРУГ ПЕЛЕНГАТОРА — цель не выбрана');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}
