@@ -167,6 +167,22 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // Диагностика Ф6: прокинуть console.log/warn/error из WebView в logcat.
+        // Без этого JS-ошибки (например, падение loadOfflineArea) невидимы:
+        // Logcat приложения на LineageOS глушится, а chromium-консоль не
+        // пересылается. ТОЛЬКО в debug-сборке.
+        if (com.example.loranav.BuildConfig.DEBUG) {
+            web.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
+                    android.util.Log.w(
+                        "LN.WebConsole",
+                        "[${msg.messageLevel()}] ${msg.message()} " +
+                            "(${msg.sourceId()}:${msg.lineNumber()})",
+                    )
+                    return true // не отправлять в системный dev-tools
+                }
+            }
+        }
         web.loadUrl("file:///android_asset/lora-navigator.html")
         setContentView(web)
 
