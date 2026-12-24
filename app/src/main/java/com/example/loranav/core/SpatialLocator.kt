@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -118,6 +119,11 @@ object SpatialLocator {
         val adviceText: String? = null,
         /** T3.2: оценка информативна (большая полуось < радиуса поиска). */
         val informative: Boolean = true,
+        /**
+         * PHYS-фикс: физическая неопределённость дистанции σ_физ = d·ln10·σ_r/(10·n), м.
+         * NaN — оценка дистанции по RSSI (`rssiEstM`) не передана; σ-пол выключен.
+         */
+        val sigmaPhysM: Double = Double.NaN,
     )
 
     /** Минимум точек журнала для оценки. */
@@ -272,6 +278,27 @@ object SpatialLocator {
     /** Минимальная доля массы кластера, чтобы кластер считался «настоящим». */
     const val bimodalMinMass = 0.25
 
+    // ── PHYS-фикс: физический гейт информативности (ложная уверенность на длинной дистанции) ──
+
+    /**
+     * PHYS-фикс: минимальная дистанция, на которой σ-пол включается.
+     * На коротких дистанциях (< 200 м) неопределённость log-distance модели
+     * мала и не должна мешать честной оценке.
+     */
+    const val PHYS_MIN_D_M = 200.0
+
+    /**
+     * PHYS-фикс: порог параллаксной локализации — база журнала ≥ этой доли
+     * дистанции до цели. Меньше — параллаксный сдвиг углового положения цели
+     * между точками журнала мал, и изменение RSSI по базе может не дойти до
+     * порога различимости [CLOUD_DELTA_DB]: данные физически не локализуют
+     * цель, и узкий эллипс внутри коробки — артефакт, а не оценка.
+     */
+    const val PARALLAX_MIN_RATIO = 0.15
+
+    /** ln(10) — множитель σ-пола PHYS-фикса. */
+    private val LN10 = ln(10.0)
+
     // ── T3.2: совет маршрута ────────────────────────────────────────────────
 
     /**
@@ -297,6 +324,8 @@ object SpatialLocator {
      * @param estimateN  T3.2: подгонять ли `n` из данных.
      * @param gridStepM  LEGACY-параметр v1 (шаг сетки). Оставлен только для
      *   совместимости старых вызовов/тестов; v2 использует [COARSE_STEP_M].
+     * @param rssiEstM PHYS-фикс: оценка дистанции до цели по RSSI (м), от
+     *   движка. null — физический гейт выключен (legacy-путь тестов).
      */
     @JvmOverloads
     fun estimate(
@@ -306,6 +335,7 @@ object SpatialLocator {
         sigmaR: Double = 0.0,
         estimateN: Boolean = true,
         @Suppress("UNUSED_PARAMETER") gridStepM: Double = 20.0,
+        rssiEstM: Double? = null,
     ): Fix? {
         if (entries.size < MIN_POINTS) return null
 
@@ -383,8 +413,46 @@ object SpatialLocator {
 
         // ── Ковариация облака → собственные векторы → полуоси + азимут оси ──
         val ellipse = ellipseOf(cloud)
-        val informative = ellipse.major < searchRadiusM * UNINFORMATIVE_RATIO
-        val sigma = if (informative) ellipse.major.coerceAtLeast(MIN_D_M) else UNINFORMATIVE_SIGMA_M
+
+        // ── PHYS-фикс: физический гейт информативности ──
+        //
+        // Ложная уверенность на длинной дистанции (полевой провал: маяк в
+        // 1466 м, зона «±24 м» у ног): эллипс ковариации меряет только форму
+        // остатка ВНУТРИ коробки поиска. Если цель дальше, чем база журнала
+        // позволяет разрешить, параллаксный сдвиг углового положения цели
+        // между точками журнала мал, и изменение RSSI по базе не доходит до
+        // порога различимости [CLOUD_DELTA_DB] — узкий минимум внутри коробки
+        // (n и теневой член `b` «всасывают» тренд) — артефакт, а не оценка.
+        //
+        // Физика: σ_физ = d·ln10·σ_r/(10·n) — стандартная неопределённость
+        // дистанции log-distance модели. Если σ_физ ≥ радиус поиска — данные
+        // не могут локализовать цель точнее, чем на половину коробки: такой
+        // Fix стрелку и регион не ведёт.
+        var sigmaPhys = Double.NaN
+        var informative = ellipse.major < searchRadiusM * UNINFORMATIVE_RATIO
+        if (rssiEstM != null && rssiEstM > PHYS_MIN_D_M) {
+            val sigmaEffPhys = if (sigmaR > 0.0) sigmaR else SpatialLog.QUALITY_SIGMA_R
+            val nFit = best.fit.n.coerceIn(N_MIN, N_MAX)
+            sigmaPhys = rssiEstM * LN10 * sigmaEffPhys / (10.0 * nFit)
+            // Параллаксный гейт: база < PARALLAX_MIN_RATIO·d → угловой
+            // сдвиг цели между точками журнала мал, локализации нет.
+            val parallaxFails = baseSpread < PARALLAX_MIN_RATIO * rssiEstM
+            // Физический гейт: σ_физ ≥ доля радиуса поиска — цель не
+            // локализуема данными в принципе (коробка не содержит истинную
+            // позицию с нужной точностью, ложный минимум — артефакт).
+            val physFails = sigmaPhys >= searchRadiusM * UNINFORMATIVE_RATIO
+            if (parallaxFails || physFails) informative = false
+        }
+
+        val sigma = if (informative) {
+            ellipse.major.coerceAtLeast(MIN_D_M).let { cov ->
+                // PHYS-фикс: σ-пол — оценка не может быть точнее физической
+                // неопределённости дистанции.
+                if (!sigmaPhys.isNaN()) max(cov, sigmaPhys) else cov
+            }
+        } else {
+            UNINFORMATIVE_SIGMA_M
+        }
 
         val bimod = isBimodal(cloud, ellipse.minor)
         val advice = adviceFor(ellipse, best.e, best.n, informative)
@@ -406,6 +474,7 @@ object SpatialLocator {
             adviceBearingDeg = advice.bearingDeg,
             adviceText = advice.text,
             informative = informative,
+            sigmaPhysM = sigmaPhys,
         )
     }
 

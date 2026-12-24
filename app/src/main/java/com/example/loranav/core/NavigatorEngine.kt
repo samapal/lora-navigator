@@ -1327,10 +1327,23 @@ class NavigatorEngine {
         if (nowMs - lastSpatialFixMs < SPATIAL_FIX_INTERVAL_MS) return
         lastSpatialFixMs = nowMs
         val prev = spatialFix
+        /* PHYS-фикс: адаптивный радиус поиска по оценке дистанции RSSI.
+           Коробка 400 м не содержала цель в 1466 м — истинной позиции в сетке
+           нет в принципе, ложный минимум «всасывал» тренд n/b. Радиус растёт
+           с d_est (×2), cap 2000 м — производительность (сетка 50 м × 2000 м
+           ≈ 3.2K клеток в первом проходе); при d > 1000 м и малой базе всё
+           равно informative=false — искать точнее смысла нет. */
+        val smSp = smoothedRssi
+        val estSpatial = if (smSp != null && smSp <= RssiCalibration.SATURATION_DBM) {
+            calibration.distanceFrom(smSp)
+        } else null
+        val radius = (2.0 * max(estSpatial ?: 400.0, 400.0)).coerceIn(400.0, 2000.0)
         spatialFix = SpatialLocator.estimate(
             spatialLog.snapshot(),
             n = calibration.n,
+            searchRadiusM = radius,
             sigmaR = calibration.sigmaR,
+            rssiEstM = estSpatial,
         )
         if (spatialFix != null && prev == null) {
             val f = spatialFix!!
@@ -1346,7 +1359,10 @@ class NavigatorEngine {
                     "n=${"%.1f".format(f.n)} b=${"%.1f".format(f.shadowDb)} дБ " +
                     "эллипс=${"%.0f".format(f.majorAxisM)}×${"%.0f".format(f.minorAxisM)} м " +
                     "азимут=${if (f.majorAxisBearingDeg.isNaN()) "—" else "%.0f".format(f.majorAxisBearingDeg)}° " +
-                    "облако=${f.cloudSize}" +
+                    "облако=${f.cloudSize} " +
+                    // PHYS-фикс: диагностика ложной уверенности видна в логе.
+                    "R=${"%.0f".format(radius)} м " +
+                    "σ_физ=${if (f.sigmaPhysM.isNaN()) "—" else "${"%.0f".format(f.sigmaPhysM)} м"} " +
                     if (!f.informative) " НЕИНФОРМАТИВНО" else "" +
                     if (f.bimodal) " ЗЕРКАЛО" else "" +
                     ")",
