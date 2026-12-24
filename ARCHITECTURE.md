@@ -1,8 +1,10 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
 > Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты,
-> коммит «offline maps: единый пайплайн (фазы 0/1/2/4)»). Всё, что помечено «реализовано», существует
-> в коде; раздел 9 отдельно перечисляет спроектированное, но отсутствующее.
+> HEAD `c87888d`). Всё, что помечено «реализовано», существует в коде; раздел 9 отдельно
+> перечисляет спроектированное, но отсутствующее. Офлайн-карты описаны по ревизии
+> [DEM_SPEC.md](file:///Users/user/lora-navigator/docs/DEM_SPEC.md) 3.1 и принятым D1/Фаза 6
+> (цепочка Mapterhorn → OpenTopoData, формат `dem_grid` v2, зумы 10..13, D1-фиксы P1–P4).
 
 ## 1. Назначение и стек
 
@@ -21,7 +23,8 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**242 теста зелёные** (`:app:testDebugUnitTest`).
+**326 тестов зелёные** (`:app:testDebugUnitTest`, 0 падений; 22 test-класса в пакете
+`com.example.lora_navigator`).
 
 > [!IMPORTANT]
 > **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /
@@ -76,15 +79,18 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 
 Файлы и строки:
 
-- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 782 строки
-- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 436 строк
-- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1107 строк
-- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1681 строк
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2439 строк
-- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 400 строк
-- [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — 73 строки (B5/Т2)
-- [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — 87 строк (B5/Т3)
-- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1085 строк
+- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 1219 строк
+- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 671 строк
+- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1830 строк
+- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1692 строк
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2456 строк
+- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 401 строк
+- [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — 74 строки (B5/Т2)
+- [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — 88 строк (B5/Т3)
+- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1086 строк
+- [MapDownloader.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/MapDownloader.kt) — 1126 строк
+- [MapterhornDemProvider.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/MapterhornDemProvider.kt) — 609 строк
+- [OpenTopoDataDemProvider.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/OpenTopoDataDemProvider.kt) — 268 строк
 
 ## 3. Потоки данных
 
