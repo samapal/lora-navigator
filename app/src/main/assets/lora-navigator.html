@@ -36,10 +36,9 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 .hint{font-size:11px;color:var(--dim);text-align:center;line-height:1.5;margin:0}
 </style></head><body><div id="app">
 <header><b>▌ТАКТИЧЕСКИЙ ПОИСК</b><span>LoRa 868 МГц</span><span id="clk">--:--:--</span></header>
-<section class="box"><h3>01 · КООРДИНАТЫ ЦЕЛИ</h3><div class="row"><input id="ll" placeholder="45.8326, 6.8652" inputmode="decimal" autocomplete="off"><button id="go">ПОКАЗАТЬ</button></div><p class="hint">вставьте координаты или примите от модуля — участок карты подберётся сам</p></section>
-<section class="box"><h3>02 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
-<section class="box"><h3>03 · СВЯЗЬ И РЕЖИМЫ</h3><div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
-<section class="box"><h3>04 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
+<section class="box"><h3>01 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
+<section class="box"><h3>02 · СВЯЗЬ И РЕЖИМЫ</h3><div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
+<section class="box"><h3>03 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
 <!-- Задача A: бейдж потери связи с маяком. Жёлтый «МАЯК МОЛЧИТ N с» (warn) /
      красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ» (lost). Заполняется bridge.js
      из s.nav.* (linkWarn/linkLost/rssiAge). Стрелки-возврата НЕТ: подсказка
@@ -62,14 +61,14 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
      для вычисления направления маяка. Заполняется bridge.js из onState. -->
 <div id="gpsbadge" style="display:none;margin:2px 0 4px;padding:4px 6px;border-radius:4px;font-size:12px;line-height:1.3"></div>
 <div id="st">ОЖИДАНИЕ КООРДИНАТ</div></section>
-<section class="box"><h3>05 · 3D-КАРТА УЧАСТКА</h3>
-<!-- Офлайн-карты (Block 05): нативный загрузчик регионов, карты ВСЕГДА ВКЛ.
+<section class="box"><h3>04 · 3D-КАРТА УЧАСТКА</h3>
+<!-- Офлайн-карты (Block 04): нативный загрузчик регионов, карты ВСЕГДА ВКЛ.
      Состав панели зафиксирован: координаты, размер, «Вокруг меня» /
      «Скачать район», прогресс, список + «✕ Удалить»/«Отмена», «Занято».
      Переключателей (#mflag/#mmap/#mtopo/#mdiag) больше нет: рельеф рендерится
      всегда, топослой — автоматически при наличии топотайлов (с атрибуцией).
      Стили ТОЛЬКО внутри #mapsPanel: основной CSS (flex:1 у input/select,
-     clip-path у button) не меняем — иначе ломается вёрстка блоков 01–04. -->
+     clip-path у button) не меняем — иначе ломается вёрстка блоков 01–03. -->
 <div id="mapsPanel" style="display:none;width:100%;flex-direction:column;gap:6px">
 <div class="row" style="gap:6px"><input id="mlatlon" placeholder="широта, долгота" inputmode="decimal" autocomplete="off" style="flex:1 1 140px;min-width:120px"><select id="msize" style="flex:0 1 auto;min-width:90px"><option value="3">3×3 км</option><option value="9" selected>9×9 км</option><option value="15">15×15 км</option></select></div>
 <div class="row" style="flex-wrap:wrap;gap:6px"><button id="mnear" style="flex:1 1 auto;min-width:130px">⬇ Вокруг меня</button><button id="mdownload" style="flex:1 1 auto;min-width:130px">⬇ Скачать район</button></div>
@@ -79,7 +78,7 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 </div>
 <canvas id="mv"></canvas><div id="info"></div>
 <div class="row"><button data-k="left">⟲</button><button data-k="fwd">▲</button><button data-k="back">▼</button><button data-k="right">⟳</button><button id="cam" class="on">Авто-кадр</button><button id="zi">＋</button><button id="zo">－</button></div></section>
-<p class="hint">WASD/стрелки — движение (симуляция) · карта: тяните — поворот и наклон, щипок или колесо — масштаб<br>Данные: OpenStreetMap (объекты) + карты высот Terrarium (рельеф). Офлайн-регион качается нативно (блок 05) и подхватывается автоматически при открытии карты.</p>
+<p class="hint">WASD/стрелки — движение (симуляция) · карта: тяните — поворот и наклон, щипок или колесо — масштаб<br>Данные: OpenStreetMap (объекты) + карты высот Terrarium (рельеф). Офлайн-регион качается нативно (блок 04) и подхватывается автоматически при открытии карты.</p>
 </div>
 <script>
 (function(){
@@ -208,11 +207,11 @@ function ensureAreaAround(la,lo,force){
   var my=loadSeq;
   loadArea(la,lo).finally(function(){if(my===loadSeq)areaLoading=false});
 }
-/* Участок для блока 05 ДО любого GNSS-фикса: источник — координаты цели
-   (поле блока 01), затем LN._ownPos. Без этого канва навсегда оставалась
+/* Участок для блока 04 ДО любого GNSS-фикса: источник — координаты цели,
+   затем LN._ownPos. Без этого канва навсегда оставалась
    в заглушке «ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…»: A создаётся только в build(),
    а build() вызывался исключительно из ensureAreaAround (по первому
-  ownPosFix). geoMode при этом НЕ ставим — симуляция/компас блоков 01–04
+  ownPosFix). geoMode при этом НЕ ставим — симуляция/компас блоков 01–03
    не затрагиваются, точка «себя» на карте остаётся виртуальной. */
 function ensureAreaFromTarget(){
   if(A)return;
@@ -351,8 +350,7 @@ $('gps').onclick=function(){
   geoMode=true;this.classList.add('on');st('ЖДУ ФИКСАЦИЮ ПОЗИЦИИ…');
   wid=navigator.geolocation.watchPosition(function(p){me.lat=p.coords.latitude;me.lon=p.coords.longitude;if(p.coords.heading!=null&&!isNaN(p.coords.heading)&&!compassOn&&p.coords.speed>.7)heading=p.coords.heading;
     if(A){var q=toXY(me.lat,me.lon);me.x=q[0];me.y=q[1];var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}},function(e){st('ОШИБКА ПОЗИЦИИ: '+e.message)},{enableHighAccuracy:true,maximumAge:2000,timeout:30000})};
-$('go').onclick=function(){var m=$('ll').value.match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);if(m)setTarget(+m[1],+m[2]);else st('ФОРМАТ: 45.8326, 6.8652')};
-$('demo').onclick=function(){$('ll').value='45.8326, 6.8652';setTarget(45.8326,6.8652)};
+$('demo').onclick=function(){setTarget(45.8326,6.8652)};
 $('auto').onclick=function(){auto=!auto;this.classList.toggle('on',auto)};
 document.querySelectorAll('[data-k]').forEach(function(b){var k=b.dataset.k;b.addEventListener('pointerdown',function(e){keys[k]=1;e.preventDefault()});['pointerup','pointerleave','pointercancel'].forEach(function(v){b.addEventListener(v,function(){keys[k]=0})})});
 var km={ArrowUp:'fwd',w:'fwd',ArrowDown:'back',s:'back',ArrowLeft:'left',a:'left',ArrowRight:'right',d:'right'};
@@ -466,9 +464,8 @@ $('nset').onclick=function(){
   if(window.LN&&LN.onSearchRequest){LN.onSearchRequest();return}
   st('ВВЕДИТЕ ID МОДУЛЯ ИЛИ НАЖМИТЕ ИСКАТЬ С ПУСТЫМ ПОЛЕМ');
 };
-var tmr=null;$('ll').addEventListener('input',function(){clearTimeout(tmr);tmr=setTimeout(function(){var m=$('ll').value.match(CR);if(m){setTarget(+m[1],+m[2]);ensureAreaFromTarget()}},700)});
 /* T2.4: обработчик #pre (легаси prefetch 3×3 км в IndexedDB) УДАЛЁН —
-   блок 06 убран из разметки, селектор размера переехал в блок 05 (#msize),
+   блок 05 убран из разметки, селектор размера переехал в блок 04 (#msize),
    загрузку делает нативный MapDownloader (кнопки #mnear/#mdownload). */
 $('cmp').onclick=async function(){
   try{if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){if(await DeviceOrientationEvent.requestPermission()!=='granted'){st('НЕТ ДОСТУПА К ДАТЧИКУ КОМПАСА');return}}}catch(e){}
@@ -885,8 +882,8 @@ window.LN={
   /* Пеленг от нативного движка; null — вернуть управление aim() */
   setBearing:function(b){nativeBrg=b},
   /* T2.5: сброс НАТИВНОЙ цели (bridge.js: «✕ сбросить маяк», nav.targetLat стал null).
-     tgt=null; участок A НЕ сбрасываем; флаг нативности снимаем. Ручную цель
-     (ввод в блоке 01) этот метод не трогает — её bridge.js не сбрасывает. */
+     tgt=null; участок A НЕ сбрасываем; флаг нативности снимаем. Ручной ввод
+     координат удалён из UI — сбрасываем только нативную цель. */
   clearTarget:function(){tgt=null;LN._tgtNative=false},
   /* Цель-маяк по координатам из node-db: метка на карте, стрелку ведёт нативный пеленг */
   setBearingTarget:function(la,lo){if(la!=null&&lo!=null&&isFinite(la)&&isFinite(lo))setTarget(la,lo,true)},
