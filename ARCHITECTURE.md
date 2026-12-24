@@ -502,46 +502,64 @@ SpatialLocator v2 — двухпроходная сетка, подгонка `n
 адаптивный пинг 8 с с бюджетом и откатом (T2.1); нормированные веса `(σ_r/σ_i)²` во всех фитах (T2.2);
 робастный RayFix IRLS (T2.3); теневой член градиента (T2.4).
 
-**Офлайн-карты (реализовано, см. §8.1):** `maps/TileStore` (PNG-хранилище регионов),
-`maps/MapDownloader` (единый загрузчик: DEM Terrarium + OSM/Overpass + опциональный
-OpenTopoMap), `maps/TileFileServer` (локальный HTTP 127.0.0.1 для WebView),
-`maps/ElevModel` (декод terrarium, bilinear, profile, buildContours), `maps/MapsFeature`
-(флаг `maps_enabled`). ЛЕГАСИ-prefetch участков 3×3 км в IndexedDB (блок 06) УДАЛЁН —
-единственный загрузчик региона нативный.
+**Офлайн-карты (реализовано, см. §8.1):** цепочка провайдеров DEM
+`maps/MapterhornDemProvider` (основной) → `maps/OpenTopoDataDemProvider` (fallback, только
+при `ok==0`), слой `maps/DemProvider` (`fetchTiles`/`sampleGrid`, `DemResult`),
+`maps/DemRaster` (Terrarium-кодек + квадрантная нарезка 512→256 + формула сетки U1),
+`maps/ElevEncoder` (`dem_grid` v2, LE, magic `LNDM`, 68-байтный заголовок),
+`maps/DemBreaker` (circuit-breaker c TTL + дневной бюджет), `maps/TileStore` (хранилище
+регионов + `Region.makeKey`/`normalizeKey`), `maps/MapDownloader` (единый загрузчик:
+DEM + OSM/Overpass + опциональный OpenTopoMap + P3-ретрай OSM), `maps/TileFileServer`
+(локальный HTTP 127.0.0.1), `maps/ElevModel` (декод, bilinear, profile, buildContours),
+`maps/MapsFeature` (флаг `maps_enabled`), `maps/MapsDebugLog` (файловый sink).
+ЛЕГАСИ-prefetch участков 3×3 км в IndexedDB (блок 06) УДАЛЁН — единственный загрузчик
+региона нативный; `TERRARIUM_MIRRORS = emptyList()` (AWS-ветка не активна).
 
 **Спроектировано, кода нет:** PmTilesReader (векторные PMTiles), Advisor-FSM + Narrator,
 ParticleFilter, BleChooser / DeviceConfigSync, LOS/«маяк за горой» (TerrainLos).
 
-### 8.1 Офлайн-карты: единый пайплайн (Фазы 0/1/2/4)
+### 8.1 Офлайн-карты: единый пайплайн (ревизия 3.1 + D1/Фаза 6)
 
 ```mermaid
 flowchart LR
   UI["блок 05 · WebView"] -->|"downloadRegion lat,lon,sizeKm"| MD["MapDownloader (CoroutineWorker)"]
-  MD -->|"DEM z10..14 per-tile"| S3["Terrarium S3"]
-  MD -->|"POST Overpass, ротация 3 зеркал"| OV["overpass mirrors"]
+  MD -->|"DEM z10..13: родитель 512² → квадрант 256²"| MH["Mapterhorn (tiles.mapterhorn.com, maxzoom 12)"]
+  MH -->|"ok==0 → fallback"| OT["OpenTopoData (srtm30m,aster30m, ≤1000/день)"]
+  MD -->|"POST Overpass, ротация 3 зеркал; P3-ретрай 1×/процесс"| OV["overpass mirrors"]
   MD -->|"опц. растр z12..13, ≤1 req/s"| OP["OpenTopoMap"]
   MD -->|"staging → commitStaging"| TS["TileStore filesDir/maps/<key>"]
   TS --> TFS["TileFileServer 127.0.0.1:<порт>"]
-  TFS -->|"/dem/, /osm/, /topo/"| UI
-  UI -->|"loadArea: OFFLINE → КЭШ → ОНЛАЙН → ДЕМО"| A["build() → A.Z / A.cols"]
+  TFS -->|"/dem/, /dem_grid/, /osm/, /topo/"| UI
+  UI -->|"loadOfflineArea: region → dem_grid.bin v2 + osm.json"| A["build() → A.Z / A.cols"]
 ```
 
 | Элемент | Контракт |
 |---|---|
 | Ключ региона | `TileStore.Region.makeKey` — `String.format(Locale.ROOT, "%.3f_%.3f_%d")`; `normalizeKey` допускает старые «запятные» ключи (ru-локаль) и мигрирует каталог при commit |
-| Зумы DEM | `DEFAULT_DEM_ZOOMS = 10..14` (было 0..12): z13/z14 дают реальное разрешение ≈9.5–19 м/px — без них при `pageZoom ≥ 1.3` было «DEM ПУСТ» |
-| Предохранитель | `MAX_TILES = 250`; 9×9 км = 66 тайлов, 15×15 = 156 при широте 47.5 |
-| Ошибки сети (T0.3) | `TileFetch.Data / Missing (404) / Error`; в прогресс уходят `ok`, `ok404`, `fail`, `error`. Ноль успешных тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
-| FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice|location` НЕ меняется |
-| Прогресс (T1.4) | `WorkManager.getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)` — работает для ЛЮБОГО региона; раньше был `getWorkInfosForUniqueWorkFlow` только по дефолтному Новочеркасску + затычка `mapsWorkObserved` |
+| Цепочка DEM | `MapterhornDemProvider` (основной) → `OpenTopoDataDemProvider` (fallback **только при `ok==0`**); `Open-Meteo` исключён (`enabled=false`). Частичный Mapterhorn (`ok>0, <100%`) коммитится как есть с NaN-дырами, дневную квоту OpenTopoData не тратит |
+| Зумы DEM | `DEFAULT_DEM_ZOOMS = 10..13` (ревизия 3.1): Mapterhorn z12@512px = standard z13@256px через **квадрантную нарезку** (`DemRaster.sliceToTerrariumPng`, без ресемплинга); **z14 НЕ запрашивается** — Mapterhorn отдаёт 404 выше z12 (`MAPTERHORN_MAX_ZOOM=12`, `NATIVE_DEM_ZOOM=13`) |
+| Предохранитель | `MAX_TILES = 250`; 9×9 км z10..13 = **30** тайлов, 15×15 = **56** (при широте 47.5) |
+| `dem_grid` v2 | `ElevEncoder.encodeGridV2`: magic `LNDM`, **68-байтный** LE-заголовок (version=2, rows, cols, latNorth, lonWest, dLat, dLon, rowOrder, source[16]), heights Float32 с offset 68, `row0=СЕВЕР` (`rowOrder=1`); v1-ридер (без magic) → `rowOrder=ЮГ`, геометрия из индекса. JS `bridge.js` читает **каждое** поле `DataView(…, true)` |
+| Сетка U1 | все расстояния в **метрах** (`sizeKm*1000`); `latNorth=lat0+(sizeKm*1000/2)/110540`, `lonWest=lon0−(sizeKm*1000/2)/(111320·cos(toRadians(lat0)))`; `cos` **только в радианах**. Запрещено `sizeKm/2/(км-per-grad)` без ×1000 (1000×-баг) |
+| Circuit-breaker (U3) | `DemBreaker` c TTL: 429 → `max(Retry-After, 1ч)`, 403 → 24ч; по истечении TTL источник снова пробуется (транзиентный 403 не уводит навсегда в fallback). `DemDailyBudget` для OpenTopoData переживает перезапуск (SharedPreferences) |
+| OpenTopoData | `POST /v1/srtm30m,aster30m` (multi-dataset), ≤100 точек/батч, пауза ≥1100 мс, дневной бюджет 1000; проверка бюджета **до первого запроса**; частичные точки коммитятся при покрытии ≥25% (`MIN_GRID_COVERAGE`), `source="opentopodata"` |
+| OSM/Overpass | `overpassQueryPure` — единственная строка запроса; скобочные селекторы; bbox-полуоси в метрах (1000×-фикс). `OSM_MIRRORS = [api.de, kumi, private.coffee]`, ротация при 429/504/timeout. Все зеркала легли → регион без `osm.json`, **честный бейдж**, регион не блокируется |
+| P3-ретрай OSM (D1) | `MainActivity.onResume()` → `schedulePoliteOsmRetryIfNeeded()`: для ready-региона с DEM и без OSM/топо — **один** вежливый повтор (`EXTRA_OSM_RETRY`) за процесс, backoff `MIN_OSM_RETRY_BACKOFF_MS=60_000`, через штатный enqueue (`cancelAllWorkByTag(TAG_PUBLIC)`+`REPLACE`); worker копирует готовый каталог в staging и вызывает только `fetchOsm` (DEM не перекачивает) |
+| Ошибки сети (T0.3) | в прогресс уходят `ok`, `ok404`, `fail`, `error`; `publishError` сохраняет снимок `done/total/pct`. Ноль успешных DEM-тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
+| FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice\|location` НЕ меняется |
+| Прогресс (T1.4) | `WorkManager.getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)` — работает для ЛЮБОГО региона; `activeDownloads()` парсит lat/lon/size из ключа через `Region.normalizeKey` |
 | Инициализация (T1.1) | `MapDownloader.init()` — в `NavApp.onCreate()`, не в `MainActivity` |
 | Cleartext (T1.5) | `res/xml/network_security_config.xml`: `base-config cleartextTrafficPermitted=false`, исключение только для `127.0.0.1` / `localhost` / `::1`; плюс `WebSettings.MIXED_CONTENT_ALWAYS_ALLOW` как страховка |
-| Маршруты сервера | `GET /dem/<key>/<z>/<x>/<y>.png`, `GET /osm/<key>.json` (application/json), `GET /topo/<key>/<z>/<x>/<y>.png`; CORS `*`, 404 без онлайн-fallback, path-traversal через `canonicalFile` |
-| JS local-first (T2.2) | `loadArea()` → `LN.maps.loadOffline()` (регион в пределах 0.25°, DEM z14 + osm.json) → IndexedDB-кэш → онлайн `fetchArea` (ротация зеркал) → демо. Статус: «ОФЛАЙН-РЕГИОН <key>» / «КЭШ» / «ОНЛАЙН» / «ДЕМО» |
-| Рендер (T2.3) | `LN.maps.renderFrame` УДАЛЁН: офлайн-DEM попадает в `A.Z`/`A.cols` штатного `build()`, поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда |
+| Маршруты сервера | `GET /dem/<key>/<z>/<x>/<y>.png`, `GET /dem_grid/<key>.bin`, `GET /osm/<key>.json` (application/json), `GET /topo/<key>/<z>/<x>/<y>.png`; CORS `*`, 404 без онлайн-fallback, path-traversal через `canonicalFile` |
+| JS local-first (T2.2) | `loadOfflineArea(lat,lon)` → `nearestRegion` (bbox+1км, правило D1) → `dem_grid.bin` (v2-заголовок: latNorth/lonWest/dLat/dLon/rowOrder ИЗ ЗАГОЛОВКА, не из bbox) + `osm.json`; нет `osm.json` → рельеф без подложки (не `null`). Статус «ОФЛАЙН-РЕГИОН <key>» |
+| Рендер (T2.3) | офлайн-DEM попадает в `A.Z`/`A.cols` штатного `build()`, поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда |
 | Блок 06 (T2.4) | Удалён (`#rg`/`#pre`/`#saved` и обработчик предзагрузки); селектор 3/9/15 км переехал в блок 05 (`#msize`) |
-| UI блока 05 (T1.6/T0.2) | «⬇ Вокруг меня» (`LN._ownPos` из `NavState.ownPosFix`), селектор `#msize`, «Отмена» (`regionCancel`), «Диагностика» (`#mdiagout`: код/ошибка по 6 эндпоинтам, timeout 10 с) |
-| Топо-слой (T4.1) | OpenTopoMap z12..13, ≤1 req/s, `USER_AGENT`; `tile.openstreetmap.org` НЕ качается (bulk/offline запрещён политикой проекта); атрибуция «© OpenStreetMap contributors, SRTM \| © OpenTopoMap (CC-BY-SA)» |
+| UI блока 05 (T1.6/T0.2) | «⬇ Вокруг меня» (`LN._ownPos` из `NavState.ownPosFix`), селектор `#msize`, «Отмена» (`regionCancel`), «Диагностика» (`#mdiagout`: код/ошибка по эндпоинтам `DIAG_TARGETS`, timeout 10 с) |
+| Бейдж OSM (D1-P2) | `#info`: при `!off && !d.noDem && !hasOsm && !A.topo` — «OSM-подложка отсутствует: Overpass недоступен — регион без улиц/зданий» (честная деградация вместо «поломки») |
+| Гард GPS (D1-P1) | `onchange #mregion`: ручной выбор готового региона перестраивает участок вокруг его центра (`forceReloadArea`); если GPS вне выбранного региона — пометка «GPS вне региона», правило D1 (авто-подбор) не тронуто |
+| WebConsole (D1-P4) | `MainActivity`: `WebChromeClient.onConsoleMessage` → logcat тег `LN.WebConsole` **строго под `BuildConfig.DEBUG`** (JS-ошибки видны без chromium-консоли) |
+| Атрибуция DEM | точная строка по `source` из v2-заголовка: Mapterhorn → «© Mapterhorn (mapterhorn.com/attribution) · © OpenStreetMap contributors»; OpenTopoData → «© OpenTopoData (opentopodata.org) · …» |
+| Топо-слой (T4.1) | OpenTopoMap z12..13, ≤1 req/s, `USER_AGENT`; `TOPO_MIRRORS=[a,b,c]` с ротацией; `tile.openstreetmap.org` НЕ качается (bulk/offline запрещён); все зеркала легли → «топо-слой недоступен», регион не блокируется; атрибуция «© OpenStreetMap contributors, SRTM \| © OpenTopoMap (CC-BY-SA)» |
 | Горизонтали (T4.2) | `ElevModel.contours` → `buildContours(model, …)`: реальный `tilesDir` вместо `File(".")`, долгота через `/(111320·cos(lat))`, седло marching squares (`cnt == 4`) разрешается по центру квадрата |
 
 ## 9. Тех-долг / известные проблемы
@@ -638,13 +656,19 @@ flowchart LR
 | Прогресс только по unique-work имени дефолтного региона | `getWorkInfosByTagFlow(TAG_PUBLIC)` — любой регион, дедуп по `id\|state\|pct\|error` (T1.4) |
 | `MapDownloader.init(activity)` в `startTileServerIfEnabled()` | `init()` в `NavApp.onCreate()` (T1.1) |
 | `makeKey` без локали → на ru-локали «47,488» = другой ключ | `Locale.ROOT` + `normalizeKey`/миграция каталога (T1.2) |
-| DEM z0..12 — при зуме страницы «DEM ПУСТ» | `DEFAULT_DEM_ZOOMS = 10..14` (T1.3) |
+| DEM z0..12 — при зуме страницы «DEM ПУСТ» | `DEFAULT_DEM_ZOOMS = 10..13` (ревизия 3.1: Mapterhorn maxzoom 12, z14 не отдаёт; квадрантная нарезка даёт нативный z13) |
 | WebView резал `http://127.0.0.1` (`ERR_CLEARTEXT_NOT_PERMITTED`) | `network_security_config.xml` (loopback-only) + `MIXED_CONTENT_ALWAYS_ALLOW` (T1.5) |
 | Два стека загрузки: легаси-prefetch 3×3 км в IndexedDB + нативный регион | один нативный загрузчик; IndexedDB — только онлайн-кэш; блок 06 удалён (T2.4) |
 | `renderFrame` подменял `drawMap` — при включённых картах пропадали цель/трек/эллипс/«ИДИТЕ» | данные региона идут в `A.Z`/`A.cols` штатного `build()` (T2.3) |
 | `osm.json` не сохранялся — офлайн-карта без подложки | Overpass с ротацией зеркал и backoff → `osm.json`; маршрут `/osm/<key>.json` (T2.1) |
 | `ElevModel.contours` читал `File(".")` и путал долготу | `buildContours(model, …)`, `/cos(lat)`, седло по центру квадрата (T4.2) |
 | `patch_engine.py` / `patch_service.py` в корне репозитория | удалены как разовые скрипты (T4.3) |
+| DEM тянулся из AWS Terrarium S3 (TLS-reset из текущей сети) | цепочка `MapterhornDemProvider` → `OpenTopoDataDemProvider`; `TERRARIUM_MIRRORS = emptyList()` |
+| `dem_grid` v1 без геометрии/ориентации — ридер угадывал bbox и ориентацию | `dem_grid` v2: 68-байтный LE-заголовок (magic `LNDM`, latNorth/lonWest/dLat/dLon/rowOrder/source), `row0=СЕВЕР`; parity writer↔reader (`DemV2ParityTest`) |
+| 404/403 от источника DEM «съедали» попытку или роняли регион | `DemBreaker` c TTL (429→≥1ч, 403→24ч) + `DemDailyBudget` для OpenTopoData; транзиентный 403 не уводит навсегда в fallback |
+| Пустая OSM-подложка выглядела как «карта сломалась» | честный бейдж «OSM-подложка отсутствует: Overpass недоступен» (D1-P2); P3 — один вежливый ретрай OSM за процесс (backoff ≥60с) |
+| Ручной выбор региона требовал перезапуска; GPS-вне-региона молчал | живой подхват (`lastCoveredKey` сбрасывается), гард «GPS вне региона» (D1-P1) |
+| JS-ошибки WebView невидимы без chromium-консоли | `WebChromeClient` → logcat `LN.WebConsole` строго под `BuildConfig.DEBUG` (D1-P4) |
 
 ## 10. Тесты и сборка
 
@@ -659,14 +683,17 @@ flowchart LR
 | [SpatialLocatorV2Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorV2Test.kt) | T3.2: восстановление ≤50 м в лесу (`n = 3.8`) и поле (`n = 2.2`), `b > 0` при данных с тенью и `b ≈ 0` без неё, ridge к `b → 0` без курсового разнообразия, совет вдоль большой оси, флаг зеркальной неоднозначности, облако ≥15 / ≤300 гипотез, guard неинформативности |
 | [SpatialLogTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLogTest.kt) | T3.1: 25 пакетов с 8 курсами → все 8 секторов сохранены, 25 пакетов с одним курсом → `MAX_PER_KEY`; лучший сэмпл выживает при децимации; prune по возрасту и по дистанции; `decimate = false` = прежнее кольцо; хронология `snapshot()` |
 | [SonifierTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SonifierTest.kt) | T3.3.3: монотонность S → частота, клампы диапазона, границы нормировки, выбор паттернов (молчание / нет сигнала / добор / цель рядом / треккинг), антидребезг `stateKey` |
-| [MapDownloaderTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/MapDownloaderTest.kt) | сетка `tilesForBbox` (Web Mercator, z0/z12), предохранитель 250, **T1.3 зумы `DEFAULT_DEM_ZOOMS = 10..14` и 66/156 тайлов для 9/15 км**, **T1.2 `Locale.ROOT`-ключ + `normalizeKey` миграции**, **T0.1 OverpassQL со скобочными селекторами**, **T0.3/T2.1 MIME-контракт `/dem/`, `/osm/`, `/topo/` и path-traversal**, **T0.2 список диагностических эндпоинтов**, **T2.1 три зеркала Overpass** |
+| [MapDownloaderTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/MapDownloaderTest.kt) | сетка `tilesForBbox` (Web Mercator, z0/z12), предохранитель 250, **зумы `DEFAULT_DEM_ZOOMS = 10..13` и 30/56 тайлов для 9/15 км (z14 не запрашивается)**, **`Locale.ROOT`-ключ + `normalizeKey` миграции**, **OverpassQL со скобочными селекторами + 1000×-фикс bbox-полуосей**, **MIME-контракт `/dem/`, `/dem_grid/`, `/osm/`, `/topo/` и path-traversal**, **список диагностических эндпоинтов**, **три зеркала Overpass**, правило покрытия региона `regionCovers`, fallback-решение `shouldFallbackToOpenTopoData`, **P3: `shouldRetryMissingOsm`, one-shot `tryClaimOsmRetry`, backoff `MIN_OSM_RETRY_BACKOFF_MS ≥ 60с`** |
 | [ElevModelTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/ElevModelTest.kt) | декод terrarium (`R·256+G+B/256−32768`), sentinel ≤ −32000, Мёртвое море −430 м как легитимный no-sentinel, отсутствие DEM-тайлов без падения, `project`/`haversine` |
+| [DemRasterTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemRasterTest.kt) | Terrarium encode/decode (carry B→G→R), quadrant slice 512→256, `planParents` (дедуп родителей), `gridGeometry` (формула U1), N2/U1 регрессии, `tilesForBbox` 30/56/66 |
+| [DemV2ParityTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemV2ParityTest.kt) | байтовый parity Kotlin-writer ↔ чистый JS-ридер: sentinel-значения против Big-endian, round-trip `encodeGridV2` (фикстура 49352 Б), асимметрия север/юг, v1-legacy (rowOrder=ЮГ, heights не перевёрнуты) |
+| [OpenTopoDataFallbackTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/OpenTopoDataFallbackTest.kt) | конфигурация fallback-ветки: батчи/пауза/бюджет, чистые JVM-константы и формулы |
 | ExampleUnitTest.kt | шаблонный тест (удалить при первом реальном тест-плане) |
 
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 242 теста, JVM, без устройства
+./gradlew :app:testDebugUnitTest     # 326 тестов, JVM, без устройства (0 падений)
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```
