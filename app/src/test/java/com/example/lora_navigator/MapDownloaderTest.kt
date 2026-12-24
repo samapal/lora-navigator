@@ -210,16 +210,19 @@ class MapDownloaderTest {
         assertTrue(list.any { it.contains("opentopomap.org") })
     }
 
-    /** T2.1 + N7: ротация зеркал Overpass — overpass-api.de ПЕРВЫЙ. */
+    /** T2.1 + N7: ротация зеркал Overpass — overpass-api.de ПЕРВЫЙ.
+     *  Фаза 7 (24.12): mail.ru добавлен 4-м — kumi+private.coffee вернули 504,
+     *  mail.ru ответил 200 (проверено live); контракт «≥3 зеркал, api.de первый». */
     @Test
     fun `overpass mirrors rotation list`() {
-        assertEquals(3, MapDownloader.OSM_MIRRORS.size)
+        assertEquals(4, MapDownloader.OSM_MIRRORS.size)
         assertTrue(
             "overpass-api.de должен быть первым в ротации",
             MapDownloader.OSM_MIRRORS.first().contains("overpass-api.de"),
         )
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.kumi.systems") })
         assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("overpass.private.coffee") })
+        assertNotNull(MapDownloader.OSM_MIRRORS.firstOrNull { it.contains("maps.mail.ru") })
     }
 
     // ══ D1: правило покрытия региона (parity с regionCovers в bridge.js) ══

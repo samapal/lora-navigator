@@ -239,6 +239,23 @@ class MapDownloader(
             Log.i(TAG, "регион $key: osm.json ${if (osmOk) "получен" else "не получен (рельеф без подложки)"}")
             dlog("osmOk=$osmOk")
 
+            // Фаза 7: пространственный индекс для векторного оверлея (опциональный
+            // post-step). Строится ТОЛЬКО при osmOk=true (экономия I/O/CPU при
+            // сбоях Overpass); при падении регион коммитится без индекса —
+            // WebView fallback-ится на растровый путь (docs/UNDERLAY_SPEC.md E).
+            val indexOk = if (osmOk) {
+                runCatching {
+                    val osmJson = JSONObject(File(staging, "osm.json").readText())
+                    val index = OsmIndexBuilder.buildOsmIndex(osmJson, lat0, lon0, sizeKm)
+                    File(staging, "osm_index.json").writeText(index.toString())
+                }.getOrElse { t ->
+                    Log.w(TAG, "OsmIndexBuilder failed: ${t.message}")
+                    dlog("osm_index: билдер упал (${t.message}) — регион без векторного индекса")
+                    false
+                }
+            } else false
+            dlog("osmIndexOk=$indexOk")
+
             // Фаза 4: опциональный растр OpenTopoMap.
             if (wantTopo) {
                 fetchTopo(staging, lat0, lon0, sizeKm, key)
@@ -758,6 +775,9 @@ class MapDownloader(
             "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter",
+            // Фаза 7 (поле 24.12): kumi+private.coffee вернули 504, mail.ru
+            // ответил 200 за ~5 с — добавлен в хвост ротации как рабочий резерв.
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         )
 
         /** T0.2: список эндпоинтов для кнопки «Диагностика» (JS делает HEAD/GET). */

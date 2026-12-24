@@ -125,6 +125,14 @@ class TileFileServer(private val store: TileStore) {
                 serveOsm(path, out)
                 return
             }
+            // Фаза 7: /osm_index/<key>.json — пространственный индекс оверлея.
+            // ВАЖНО: проверка ДО OSM_PREFIX невозможна (префиксы не пересекаются),
+            // но порядок фиксирован: /osm_index/ начинается с "/osm" — отдельная
+            // ветка обязательна, иначе ключ «index/...» ушёл бы в serveOsm.
+            if (path.startsWith(OSM_INDEX_PREFIX)) {
+                serveOsmIndex(path, out)
+                return
+            }
             // Фаза 4: /topo/<key>/<z>/<x>/<y>.png — растр OpenTopoMap
             if (path.startsWith(TOPO_PREFIX)) {
                 serveTopo(path, out)
@@ -178,6 +186,31 @@ class TileFileServer(private val store: TileStore) {
             return
         }
         respondFile(File(base, "osm.json"), base, out, "application/json")
+    }
+
+    /**
+     * Фаза 7: /osm_index/<key>.json — пространственный индекс векторного
+     * оверлея (OsmIndexBuilder). application/json, те же правила
+     * path-traversal. 404 без fallback: старый регион без индекса →
+     * WebView честно уходит на растровый путь.
+     */
+    private fun serveOsmIndex(path: String, out: OutputStream) {
+        val rel = path.removePrefix(OSM_INDEX_PREFIX).trimStart('/')
+        if (rel.isEmpty() || rel.contains("..") || !rel.lowercase().endsWith(".json")) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val key = rel.dropLast(5)
+        if (key.isEmpty() || key.contains('/')) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        val base = store.resolveTilesDir(key)
+        if (base == null) {
+            respond(out, 404, "Not Found", ByteArray(0))
+            return
+        }
+        respondFile(File(base, "osm_index.json"), base, out, "application/json")
     }
 
     /**
@@ -322,6 +355,9 @@ class TileFileServer(private val store: TileStore) {
         /** Фаза 2: GET /osm/<key>.json → filesDir/maps/<key>/osm.json. */
         const val OSM_PREFIX = "/osm/"
 
+        /** Фаза 7: GET /osm_index/<key>.json → filesDir/maps/<key>/osm_index.json. */
+        const val OSM_INDEX_PREFIX = "/osm_index/"
+
         /** Фаза 4: GET /topo/<key>/<z>/<x>/<y>.png → растр OpenTopoMap. */
         const val TOPO_PREFIX = "/topo/"
 
@@ -344,6 +380,11 @@ class TileFileServer(private val store: TileStore) {
          */
         fun contentType(path: String): String? = when {
             tileContentType(path) != null -> "image/png"
+            // Фаза 7: /osm_index/ ПРОВЕРЯЕТСЯ ДО /osm/ — префиксы "/osm/" и
+            // "/osm_index/" не пересекаются, но порядок защищает от опечаток.
+            path.startsWith(OSM_INDEX_PREFIX) &&
+                path.lowercase().endsWith(".json") &&
+                !path.contains("..") -> "application/json"
             path.startsWith(OSM_PREFIX) &&
                 path.lowercase().endsWith(".json") &&
                 !path.contains("..") -> "application/json"

@@ -54,6 +54,11 @@ class TileStore(private val context: Context) {
          * бинарную сетку; для подписи в списке нужен объединённый флаг.
          */
         val hasDemAny: Boolean = false,
+        /**
+         * Фаза 7: есть osm_index.json — WebView рисует векторный OSM-оверлей.
+         * false (в т.ч. у старых регионов) → fallback на растровый путь.
+         */
+        val hasOsmIndex: Boolean = false,
     ) {
         companion object {
             /**
@@ -177,8 +182,13 @@ class TileStore(private val context: Context) {
             d.isDirectory && d.walkTopDown().any { it.isFile && it.length() > 0 }
         }
         idxTmp.writeText(
-            region.copy(ready = true, hasOsm = File(staging, "osm.json").isFile, hasDemAny = hasDem || demPng)
-                .toJson(hasDem).toString(),
+            region.copy(
+                ready = true,
+                hasOsm = File(staging, "osm.json").isFile,
+                hasDemAny = hasDem || demPng,
+                // Фаза 7: индекс существует в staging — фиксируем в метаданных.
+                hasOsmIndex = File(staging, "osm_index.json").let { it.isFile && it.length() > 0 },
+            ).toJson(hasDem).toString(),
         )
         if (!idxTmp.renameTo(idx)) return false
         // 2) вычищаем старый вариант ключа (миграция запятых)
@@ -322,6 +332,7 @@ class TileStore(private val context: Context) {
             put("hasOsm", hasOsm)
             put("hasDem", hasDem)
             put("hasDemAny", hasDemAny)
+            put("hasOsmIndex", hasOsmIndex)
         }
 
         private fun fromJson(json: JSONObject): Region {
@@ -338,6 +349,8 @@ class TileStore(private val context: Context) {
                 hasDem = json.optBoolean("hasDem", false),
                 // Старые index.json без hasDemAny — считаем по hasDem.
                 hasDemAny = json.optBoolean("hasDemAny", json.optBoolean("hasDem", false)),
+                // Фаза 7: старые index.json без hasOsmIndex → false (растровый путь).
+                hasOsmIndex = json.optBoolean("hasOsmIndex", false),
             )
         }
     }

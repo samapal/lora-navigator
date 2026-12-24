@@ -117,7 +117,10 @@ async function getElev(lat,lon){
    relation["landuse"="forest"], node["place"]. Фильтры без скобок давали 400.
    T2.2: ротация зеркал при 429/504/timeout. overpass-api.de исключён:
    отвечает 406 для этого клиента и только замедляет загрузку. */
-var OVERPASS_MIRRORS=['https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+/* Фаза 7 (поле 24.12): mail.ru добавлен — kumi/private.coffee вернули 504,
+   mail.ru ответил 200 (проверено curl). overpass-api.de не добавлен: 406
+   для этого клиента (см. комментарий T0.1/T2.2 выше). */
+var OVERPASS_MIRRORS=['https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
 async function getOsm(lat,lon){
   var k=111320*Math.cos(lat*Math.PI/180),dLa=R/110540,dLo=R/k,b=[lat-dLa,lon-dLo,lat+dLa,lon+dLo].map(function(v){return v.toFixed(5)}).join(',');
   var q='[out:json][timeout:40];(way["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|corridor"]('+b+');way["building"]('+b+');way["natural"~"water|wood|scrub|heath|bare_rock|scree|wetland"]('+b+');way["landuse"]('+b+');way["waterway"~"river|stream|canal"]('+b+');way["leisure"~"park|pitch|garden"]('+b+');relation["natural"~"water|wood"]('+b+');relation["landuse"="forest"]('+b+');node["place"]('+b+'););out geom;';
@@ -220,7 +223,11 @@ function ensureAreaFromTarget(){
   ensureAreaAround(la,lo,true);
 }
 function build(lat,lon,d,off,topo){
-  A={lat0:lat,lon0:lon,Z:d.Z,off:off,topo:!!topo};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
+  /* Фаза 7: векторный индекс (osm_index.json, спарсенный ОДИН РАЗ в
+     bridge.js fetchOsmIndex при загрузке региона) — если есть, drawMap()
+     рисует ВЕКТОРНЫЙ оверлей через P()/G(); null (старый регион / битый
+     индекс / онлайн-участок) → растровый путь ниже, без регрессии. */
+  A={lat0:lat,lon0:lon,Z:d.Z,off:off,topo:!!topo,osmIndex:(d&&d.osmIndex&&d.osmIndex.buckets)?d.osmIndex:null};var k=kx(),dLa=R/110540,dLo=R/k,S=1024,cv=document.createElement('canvas');cv.width=cv.height=S;var c=cv.getContext('2d');
   function T(p){return[(p.lon-(lon-dLo))/(2*dLo)*S,(lat+dLa-p.lat)/(2*dLa)*S]}
   // Фаза 5: высотная рампа когда OSM пуст (иначе рельеф почти чёрный)
   var hasOsm=d.osm.elements&&d.osm.elements.length>0;
@@ -291,10 +298,18 @@ function build(lat,lon,d,off,topo){
   /* D1-P2: ЧЕСТНЫЙ бейдж вместо «поломки». Есть DEM (рельеф рисуется), но нет
      ни OSM-векторов (улицы/здания), ни топо-подложки — значит OSM не докачался
      (зеркала Overpass лежат). Пользователь не должен читать штатную деградацию
-     как «карта сломалась»: говорим прямо, что подложки нет и почему. */
+     как «карта сломалась»: говорим прямо, что подложки нет и почему.
+     Фаза 7: тип OSM-подложки — «вектор» (osm_index есть) vs «растр (старый
+     регион)» (индекса нет; SPEC C/E). */
+  var osmTypeBadge='';
+  if(A.osmIndex)osmTypeBadge=' · OSM: вектор';
+  else if(hasOsm)osmTypeBadge=' · OSM: растр (старый регион, перескачайте для crisp)';
   var osmMissingBadge=(!off&&!d.noDem&&!hasOsm&&!A.topo)
     ?' · OSM-подложка отсутствует: Overpass недоступен — регион без улиц/зданий':'';
-  $('info').textContent=(LN._areaSrc||'')+demAttr+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+osmMissingBadge+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
+  /* Фаза 7 C: атрибуция — при векторном индексе «(вектор)», при растровом
+     fallback — существующая строка без пометки. */
+  var osmAttr=A.osmIndex?' · © OpenStreetMap contributors (вектор)':'';
+  $('info').textContent=(LN._areaSrc||'')+demAttr+(A.topo?' · подложка OpenTopoMap z12–13 © OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)':'')+osmAttr+osmTypeBadge+osmMissingBadge+' · '+o.join(' · ')+(cnt.b?' · зданий: '+cnt.b:'')+' · перепад высот '+Math.round(zmax-zmin)+' м';
   if(tgt)setTarget(tgt.lat,tgt.lon,true);else st('КАРТА ВОКРУГ ПЕЛЕНГАТОРА — цель не выбрана');
   if(geoMode&&me.lat!=null){var q0=toXY(me.lat,me.lon);me.x=q0[0];me.y=q0[1]}
   if(!geoMode){var a2=Math.random()*TAU;me.x=Math.sin(a2)*1100;me.y=Math.cos(a2)*1100;trail=[]}}
@@ -498,6 +513,231 @@ function drawTerrain(w,h){
   t.lineWidth=.7*dpr;t.lineJoin='round';
   for(var n=0;n<order.length;n++){var q=order[n],a=((q/N)|0)*W+q%N,b=a+1,c2=a+W+1,d2=a+W;t.fillStyle=t.strokeStyle=A.cols[q];t.beginPath();t.moveTo(SX[a],SY[a]);t.lineTo(SX[b],SY[b]);t.lineTo(SX[c2],SY[c2]);t.lineTo(SX[d2],SY[d2]);t.closePath();t.fill();t.stroke()}}
 var orderA=null;
+/* ---------- Фаза 7: ВЕКТОРНЫЙ OSM-ОВЕРЛЕЙ (docs/UNDERLAY_SPEC.md) ----------
+   Рисует дороги/здания/заливки/place-подписи ВЕКТОРАМИ поверх рельефа —
+   вместо растровой запечки 1024×1024 → даунсэмпл 110×110 (размытые пятна).
+
+   ДАННЫЕ: A.osmIndex — уже РАСПАРСЕННЫЙ osm_index.json (fetchOsmIndex в
+   bridge.js, один раз при загрузке региона; НИКАКОГО JSON.parse в rAF).
+   Координаты бакетов — локальные метры от центра участка (x восток,
+   y север) — та же система, что P()/G().
+
+   ПРАВИЛА (SPEC B):
+   - вызывается ПОСЛЕ drawTerrain() и ДО crisp-оверлеев (labels/эллипс/трек
+     остаются поверх — не перекрываются);
+   - вершины проектируются через P(x,y,hAt(x,y)+offset) — ложатся на рельеф;
+   - ТОЛЩИНЫ ЛИНИЙ В МЕТРАХ: px = meters * sc, где sc — px/м текущего зума.
+     Иначе дороги «толстели» бы при зуме;
+   - LOD по zoom: <0.8 только motorway/trunk/primary + place + крупные water;
+     0.8–1.6 + secondary/tertiary + buildings; >1.6 полный набор;
+   - way короче ~2 px на экране пропускаются;
+   - на топо-подложке — globalAlpha 0.55, чтобы не глушить топо.
+   Бюджет: ≤8 мс/кадр на SD732G — см. UNDERLAY_SPEC.md D. */
+/* Таблица стилей: класс → [заливка, обводка, мин. LOD].
+   Порядок массива fills фиксирует Z-порядок: вода/лес ниже дорог. */
+var OV_FILL={
+  water:['#16384f',null,.6],wood:['#1c3a26',null,.6],scrub:['#2a3a24',null,.8],
+  bare_rock:['#33302c',null,1.6],landuse:['#262b31',null,1.6],leisure:['#23412c',null,.8],
+  building:['#2e343b','#3b434c',.8]};
+var OV_LINE={
+  motorway:['#a8842e',.6],primary:['#8c6a28',.6],secondary:['#6a6f58',.8],residential:['#4a525b',1.6],
+  river:['#1f4a6e',.6],stream:['#1f4a6e',.8]};
+function drawVectorOsm(w,h){
+  var idx=A.osmIndex;if(!idx)return;
+  var buckets=idx.buckets,grid=idx.grid|0,bm=idx.bucketM||250;
+  if(!grid||!buckets||!buckets.length)return;
+  /* Толщина линий В МЕТРАХ (SPEC B): px = meters * sc (sc — px/м текущего
+     зума). Минимум 0.8 px — иначе на дальнем зуме линии исчезают совсем. */
+  /* Видимые бакеты: обзорный радиус в метрах (гипотенуза канвы / (2*sc))
+     + запас на один бакет (way у границы дублируется в соседний). */
+  var viewR=Math.hypot(w,h)/(2*Math.max(.05,sc))+bm;
+  var sm=(idx.sizeM||3000)/2;
+  var bx0=Math.max(0,Math.floor((cx0-viewR+sm)/bm)),bx1=Math.min(grid-1,Math.floor((cx0+viewR+sm)/bm));
+  var by0=Math.max(0,Math.floor((cy0-viewR+sm)/bm)),by1=Math.min(grid-1,Math.floor((cy0+viewR+sm)/bm));
+  if(bx1<bx0||by1<by0)return;
+  /* Lookup бакетов по ключу by*grid+bx: парсим один раз за кадр (дешевле,
+     чем линейный поиск по каждому из ≤144 видимых ячеек). */
+  var bmap=null;
+  for(var q0=0;q0<buckets.length;q0++){
+    var b0=buckets[q0];bmap=bmap||{};bmap[(b0.by|0)*grid+(b0.bx|0)]=b0;
+  }
+  /* Топо-подложка: прозрачность 0.55 (SPEC C) — не глушить топо. */
+  var ga=mx.globalAlpha;if(A.topo)mx.globalAlpha=.55;
+  mx.lineJoin='round';mx.lineCap='round';
+  /* Сбор видимых объектов по классам (LOD-фильтр на этапе отрисовки). */
+  var fills={},lines=[];
+  for(var bi=by0;bi<=by1;bi++)for(var bj=bx0;bj<=bx1;bj++){
+    var b=bmap?bmap[bi*grid+bj]:null;if(!b)continue;
+    var fl=b.fills;if(fl)for(var fi=0;fi<fl.length;fi++)(fills[fl[fi].cls]=fills[fl[fi].cls]||[]).push(fl[fi]);
+    var ln=b.lines;if(ln)for(var lj=0;lj<ln.length;lj++)lines.push(ln[lj]);
+  }
+  /* 1) Заливки: water/wood/scrub/landuse → ПОД дорогами и зданиями.
+     Порядок ключей OV_FILL фиксирует Z-порядок (низ → верх).
+     ВАЖНО: building рисуется ПОСЛЕ дорог (см. ниже), не здесь. */
+  for(var cls in OV_FILL){
+    if(cls==='building')continue; // здания — после дорог
+    var st=OV_FILL[cls];if(zoom<st[2])continue;
+    var arr=fills[cls];if(!arr)continue;
+    mx.fillStyle=st[0];
+    for(var ai=0;ai<arr.length;ai++)strokeOrFillRing(arr[ai],st);
+  }
+  /* 2) Линии: waterway (river → stream), затем дороги от мелких к крупным
+     (крупные сверху). Толщина = w(м) * sc. */
+  var lineOrder=['stream','residential','secondary','primary','motorway','river'];
+  for(var li=0;li<lineOrder.length;li++){
+    var lcls=lineOrder[li],lst=OV_LINE[lcls];if(!lst||zoom<lst[1])continue;
+    mx.strokeStyle=lst[0];
+    for(var lj2=0;lj2<lines.length;lj2++){
+      var o=lines[lj2];if(o.cls!==lcls)continue;
+      drawOsmLine(o.pts,Math.max(.8,(o.w||5)*sc));
+    }
+  }
+  /* 2b) ЗДАНИЯ — после дорог (SPEC B: «дороги выше зданий» в理解 обратном
+     порядке: здания должны быть видны ПОД дорогами, но НАД землёй).
+     Если рисовать здания ДО дорог, они их перекрывают и дороги «пропадают». */
+  var bldgSt=OV_FILL['building'];
+  if(bldgSt&&zoom>=bldgSt[2]){
+    var bArr=fills['building'];
+    if(bArr){mx.fillStyle=bldgSt[0];for(var bi2=0;bi2<bArr.length;bi2++)strokeOrFillRing(bArr[bi2],bldgSt)}
+  }
+  mx.globalAlpha=ga;
+  /* 2c) НАЗВАНИЯ УЛИЦ (highway+name): точка-якорь в середине геометрии.
+     Дедуп по имени (улица = много way): первая точка выигрывает. LOD по классу:
+     motorway/primary ≥1.2, secondary ≥1.6, residential ≥2.2. Тонкая обводка. */
+  if(zoom>=1.2){
+    var seenStreet={};
+    /* Collision-кадр (фаза 7, итерация 2): сначала СОБИРАЕМ кандидатов
+       (position+угол+ширина), потом ранжируем по приоритету (дорога важнее —
+       motorway/primary > secondary > residential) и рисуем только тех, кто НЕ
+       пересекается уже placement'нутыми. Итог: если подпись одной дороги
+       накрывает три другие — остаются три (приоритетнее/раньше в обходе),
+       «нахлебник» не рисуется. Порядок внутри ранга детерминирован. */
+    var streetCands=[];
+    function collectStreetLabels(){
+      for(var di=by0;di<=by1;di++)for(var dj=bx0;dj<=bx1;dj++){
+        var db2=bmap?bmap[di*grid+dj]:null;if(!db2||!db2.streets)continue;
+        for(var dk=0;dk<db2.streets.length;dk++){
+          var st2=db2.streets[dk];
+          if(seenStreet[st2.n])continue;
+          var minZ=st2.cls==='motorway'||st2.cls==='primary'?1.2:st2.cls==='secondary'?1.6:2.2;
+          if(zoom<minZ)continue;
+          var pts2=st2.p;if(!pts2||pts2.length<2)continue;
+          /* Подпись ВДОЛЬ дороги: проектируем геометрию, середина экранного
+             пути + направление сегмента → угол наклона. */
+          var scr=[],tot=0,si;
+          for(si=0;si<pts2.length;si++){
+            var sxx=pts2[si][0],syy=pts2[si][1];
+            var sp2=P(sxx,syy,hAt(sxx,syy)+1.5);
+            scr.push(sp2);
+            if(si>0)tot+=Math.hypot(sp2[0]-scr[si-1][0],sp2[1]-scr[si-1][1]);
+          }
+          if(tot<24*dpr)continue;
+          var acc=0,mi=0,half=tot/2;
+          for(si=1;si<scr.length;si++){
+            var seg=Math.hypot(scr[si][0]-scr[si-1][0],scr[si][1]-scr[si-1][1]);
+            if(acc+seg>=half){mi=si;break}acc+=seg;
+          }
+          var mp=scr[mi];
+          if(mp[0]<-60||mp[0]>w+60||mp[1]<-20||mp[1]>h+20)continue;
+          var ang=Math.atan2(scr[mi][1]-scr[mi-1][1],scr[mi][0]-scr[mi-1][0]);
+          if(ang>Math.PI/2)ang-=Math.PI;else if(ang<-Math.PI/2)ang+=Math.PI;
+          streetCands.push({n:st2.n,x:mp[0],y:mp[1],a:ang,len:tot,
+            pri:st2.cls==='motorway'||st2.cls==='primary'?0:st2.cls==='secondary'?1:2});
+        }
+      }
+    }
+    collectStreetLabels();
+    /* Сортировка: по приоритету класса; при равном — по ДЛИНЕ ЭКРАННОГО пути
+       (desc). Это решает кейс «три параллельные улицы + одна пересекающая»:
+       пересечение обычно happens на коротком segment'е — короткий кандидат
+       уступает длинным и не рисуется. */
+    streetCands.sort(function(a,b){return a.pri-b.pri||b.len-a.len});
+    var placedBoxes=[];
+    var PAD=3*dpr; /* зазор между подписями — чтобы не «слипались» */
+    function tryPlace(x,y,ang,txtW){
+      var c=Math.abs(Math.cos(ang)),s=Math.abs(Math.sin(ang));
+      var fs=10*dpr,lh=fs*1.1;
+      var bw=txtW*c+lh*s+PAD,bh=txtW*s+lh*c+PAD; /* описанный AABB + зазор */
+      var x0=x-bw/2,y0=y-bh/2,x1=x+bw/2,y1=y+bh/2;
+      for(var pi=0;pi<placedBoxes.length;pi++){
+        var b=placedBoxes[pi];
+        if(x0<b[2]&&x1>b[0]&&y0<b[3]&&y1>b[1])return false; // пересечение
+      }
+      placedBoxes.push([x0,y0,x1,y1]);
+      return true;
+    }
+    mx.textAlign='center';mx.textBaseline='middle';
+    mx.font='italic '+(10*dpr)+'px monospace';
+    for(var ci=0;ci<streetCands.length;ci++){
+      var cd=streetCands[ci];
+      if(seenStreet[cd.n])continue; // имя уже подписано (предыдущий ранг)
+      var tw=mx.measureText(cd.n).width;
+      if(!tryPlace(cd.x,cd.y,cd.a,tw))continue; // коллизия — пропускаем
+      seenStreet[cd.n]=1;
+      mx.save();mx.translate(cd.x,cd.y);mx.rotate(cd.a);
+      mx.lineWidth=2.5*dpr;mx.strokeStyle='#0b0d0a';
+      mx.strokeText(cd.n,0,0);
+      mx.fillStyle='#c9b98a';mx.fillText(cd.n,0,0);
+      mx.restore();
+    }
+    mx.textBaseline='alphabetic';
+  }
+  /* 3) place-подписи: поверх вектора, но ПОД crisp-оверлеями (рисуем до
+     labels/эллипса drawMap). LOD: city/town/village ≥0.6, hamlet/suburb ≥1.6. */
+  mx.textAlign='center';
+  for(var ki=0;ki<buckets.length;ki++){
+    var labs=buckets[ki].labels;if(!labs)continue;
+    for(var mj=0;mj<labs.length;mj++){
+      var lb=labs[mj];
+      var minZ=(lb.place==='hamlet'||lb.place==='suburb')?1.6:.6;
+      if(zoom<minZ)continue;
+      var pp=P(lb.x,lb.y,hAt(lb.x,lb.y));
+      if(pp[0]<-40||pp[0]>w+40||pp[1]<-20||pp[1]>h+20)continue;
+      var sz=lb.place==='city'?13:lb.place==='town'?12:lb.place==='village'?11:10;
+      mx.font='bold '+(sz*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';
+      mx.strokeText(lb.name,pp[0],pp[1]);mx.fillStyle='#b9c4a2';mx.fillText(lb.name,pp[0],pp[1]);
+    }
+  }
+}
+/*Ring: проекция всех вершин через P(), фильтр «короче 2 px», заливка/обводка.
+  ВАЖНО (Фаза 7 отладка): фильтр «короче 2 px» считал по ХОРДЕ первой-последней
+  вершин — для замкнутых колец (здания) это почти всегда ~0 px, поэтому ВСЕ
+  здания отбрасывались. Теперь: хорда ИЛИ экранный периметр полилинии. */
+function strokeOrFillRing(f,st){
+  var rings=f.rings;if(!rings)return;
+  for(var ri=0;ri<rings.length;ri++){
+    var pts=rings[ri];if(!pts||pts.length<2)continue;
+    /* Пропуск мелких (SPEC B): хорда ИЛИ экранный периметр < 2 px.
+       Хорда первой-последней вершин НЕ годится для замкнутых полигонов. */
+    var a=pts[0],b2=pts[pts.length-1];
+    var p0=P(a[0],a[1],hAt(a[0],a[1])+.5),p1=P(b2[0],b2[1],hAt(b2[0],b2[1])+.5);
+    var chord=Math.hypot(p1[0]-p0[0],p1[1]-p0[1]);
+    if(chord<2){
+      /* Экранный периметр: сумма длин всех сегментов (≤ N проектиций). */
+      var per=0,ppx=p0[0],ppy=p0[1];
+      for(var q=1;q<pts.length;q++){
+        var pq=P(pts[q][0],pts[q][1],hAt(pts[q][0],pts[q][1])+.5);
+        per+=Math.hypot(pq[0]-ppx,pq[1]-ppy);ppx=pq[0];ppy=pq[1];
+        if(per>=2)break; // уже наверняка видим — не считаем до конца
+      }
+      if(per<2)continue;
+    }
+    mx.beginPath();
+    for(var i=0;i<pts.length;i++){var x=pts[i][0],y=pts[i][1],pp=P(x,y,hAt(x,y)+.5);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
+    mx.closePath();mx.fill();
+    if(st[1]){mx.lineWidth=Math.max(.5,1*dpr);mx.strokeStyle=st[1];mx.stroke()}
+  }
+}
+/*Линия: толщина УЖЕ в px (w_м*sc на вызывающей стороне); фильтр <2 px. */
+function drawOsmLine(pts,pxW){
+  if(!pts||pts.length<2)return;
+  var a=pts[0],b2=pts[pts.length-1];
+  var p0=P(a[0],a[1],hAt(a[0],a[1])+1),p1=P(b2[0],b2[1],hAt(b2[0],b2[1])+1);
+  if(Math.hypot(p1[0]-p0[0],p1[1]-p0[1])<2)return; // way короче ~2 px (SPEC B)
+  mx.lineWidth=pxW;mx.beginPath();
+  for(var i=0;i<pts.length;i++){var x=pts[i][0],y=pts[i][1],pp=P(x,y,hAt(x,y)+1);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
+  mx.stroke();
+}
 function drawMap(){
   dpr=fit(mv);var w=mv.width,h=mv.height;mx.setTransform(1,0,0,1,0,0);
   /* G4: заглушка при !A различает: нет фикса — «ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…», есть
@@ -522,6 +762,10 @@ function drawMap(){
   var key=[yaw.toFixed(3),pitch.toFixed(3),zoom.toFixed(3),Math.round(cx0),Math.round(cy0),w,h].join();
   if(key!==tkey||tA!==A){tkey=key;tA=A;drawTerrain(w,h)}
   mx.drawImage(tcv,0,0);
+  /* Фаза 7: векторный OSM-оверлей — ПОСЛЕ рельефа, ДО crisp-оверлеев
+     (labels/эллипс/трек/стрелка остаются поверх). Нет индекса → растровый
+     путь в build() уже отрисован в A.cols; здесь делаем только вектор. */
+  if(A.osmIndex)drawVectorOsm(w,h);
   mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';mx.fillStyle='#9a9a72';
   A.labels.forEach(function(l){var p=P(l.x,l.y,hAt(l.x,l.y));mx.strokeText(l.n,p[0],p[1]);mx.fillText(l.n,p[0],p[1])});
   function G(x,y,o){x=Math.max(-R,Math.min(R,x));y=Math.max(-R,Math.min(R,y));return P(x,y,hAt(x,y)+(o||0))}

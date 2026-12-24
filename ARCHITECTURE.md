@@ -525,12 +525,15 @@ flowchart LR
   UI["блок 05 · WebView"] -->|"downloadRegion lat,lon,sizeKm"| MD["MapDownloader (CoroutineWorker)"]
   MD -->|"DEM z10..13: родитель 512² → квадрант 256²"| MH["Mapterhorn (tiles.mapterhorn.com, maxzoom 12)"]
   MH -->|"ok==0 → fallback"| OT["OpenTopoData (srtm30m,aster30m, ≤1000/день)"]
-  MD -->|"POST Overpass, ротация 3 зеркал; P3-ретрай 1×/процесс"| OV["overpass mirrors"]
+  MD -->|"POST Overpass, ротация 4 зеркал; P3-ретрай 1×/процесс"| OV["overpass mirrors"]
+  OV -->|"osm.json"| OIB["OsmIndexBuilder (post-step, только при osmOk)"]
+  OIB -->|"osm_index.json (бакеты 250 м)"| TS
   MD -->|"опц. растр z12..13, ≤1 req/s"| OP["OpenTopoMap"]
   MD -->|"staging → commitStaging"| TS["TileStore filesDir/maps/<key>"]
   TS --> TFS["TileFileServer 127.0.0.1:<порт>"]
-  TFS -->|"/dem/, /dem_grid/, /osm/, /topo/"| UI
-  UI -->|"loadOfflineArea: region → dem_grid.bin v2 + osm.json"| A["build() → A.Z / A.cols"]
+  TFS -->|"/dem/, /dem_grid/, /osm/, /osm_index/, /topo/"| UI
+  UI -->|"loadOfflineArea: region → dem_grid.bin v2 + osm.json + osm_index.json"| A["build() → A.Z / A.cols / A.osmIndex"]
+  A -->|"A.osmIndex"| VO["drawVectorOsm() — векторный оверлей в drawMap()"]
 ```
 
 | Элемент | Контракт |
@@ -543,15 +546,16 @@ flowchart LR
 | Сетка U1 | все расстояния в **метрах** (`sizeKm*1000`); `latNorth=lat0+(sizeKm*1000/2)/110540`, `lonWest=lon0−(sizeKm*1000/2)/(111320·cos(toRadians(lat0)))`; `cos` **только в радианах**. Запрещено `sizeKm/2/(км-per-grad)` без ×1000 (1000×-баг) |
 | Circuit-breaker (U3) | `DemBreaker` c TTL: 429 → `max(Retry-After, 1ч)`, 403 → 24ч; по истечении TTL источник снова пробуется (транзиентный 403 не уводит навсегда в fallback). `DemDailyBudget` для OpenTopoData переживает перезапуск (SharedPreferences) |
 | OpenTopoData | `POST /v1/srtm30m,aster30m` (multi-dataset), ≤100 точек/батч, пауза ≥1100 мс, дневной бюджет 1000; проверка бюджета **до первого запроса**; частичные точки коммитятся при покрытии ≥25% (`MIN_GRID_COVERAGE`), `source="opentopodata"` |
-| OSM/Overpass | `overpassQueryPure` — единственная строка запроса; скобочные селекторы; bbox-полуоси в метрах (1000×-фикс). `OSM_MIRRORS = [api.de, kumi, private.coffee]`, ротация при 429/504/timeout. Все зеркала легли → регион без `osm.json`, **честный бейдж**, регион не блокируется |
+| OSM/Overpass | `overpassQueryPure` — единственная строка запроса; скобочные селекторы; bbox-полуоси в метрах (1000×-фикс). `OSM_MIRRORS = [api.de, kumi, private.coffee, maps.mail.ru]` (mail.ru добавлен в Фазе 7: kumi+private.coffee вернули 504 24.12, mail.ru — 200), ротация при 429/504/timeout. Все зеркала легли → регион без `osm.json`, **честный бейдж**, регион не блокируется |
+| Векторный оверлей (Фаза 7) | `docs/UNDERLAY_SPEC.md` — единственный источник правды. `OsmIndexBuilder` (чистый JVM, `OsmIndexBuilderTest`): osm.json → бакеты 250 м (grid 12/36), стилевые классы (highway/water/wood/scrub/bare_rock/landuse/leisure/building/place), координаты в ЛОКАЛЬНЫХ МЕТРАХ от центра региона (пересчёт lat/lon — в билдере, не в WebView). Строится post-step в `MapDownloader` **только при `osmOk=true`**; падение билдера → регион коммитится без индекса. `TileStore.Region.hasOsmIndex` (`optBoolean(…, false)` — backward compat). Маршрут `GET /osm_index/<key>.json`. JS: `bridge.js fetchOsmIndex()` — ОДИН фетч+парсинг на загрузку региона (не в rAF) → `A.osmIndex`. `drawVectorOsm()` в `drawMap()` после `drawTerrain()`, до crisp-оверлеев: LOD (<0.8 motorway/primary+place; 0.8–1.6 +secondary+buildings; >1.6 полный), толщины линий **в метрах** (`px = wм × sc`), фильтр way <2 px (хорда ИЛИ экранный периметр — хорда не годится для замкнутых колец: все здания отбрасывались), топо alpha 0.55. Названия улиц подписываются **вдоль** геометрии (середина экранного пути + наклон ±90°), collision-отбор: приоритет класса → длина экранного пути desc, AABB с зазором 3 px — пересекающаяся подпись не выводится. Адреса домов НЕ индексируются (карта перегружалась — решение пользователя 24.12). Нет индекса → растровый путь (fallback), бейдж «OSM: вектор» / «OSM: растр (старый регион)» |
 | P3-ретрай OSM (D1) | `MainActivity.onResume()` → `schedulePoliteOsmRetryIfNeeded()`: для ready-региона с DEM и без OSM/топо — **один** вежливый повтор (`EXTRA_OSM_RETRY`) за процесс, backoff `MIN_OSM_RETRY_BACKOFF_MS=60_000`, через штатный enqueue (`cancelAllWorkByTag(TAG_PUBLIC)`+`REPLACE`); worker копирует готовый каталог в staging и вызывает только `fetchOsm` (DEM не перекачивает) |
 | Ошибки сети (T0.3) | в прогресс уходят `ok`, `ok404`, `fail`, `error`; `publishError` сохраняет снимок `done/total/pct`. Ноль успешных DEM-тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
 | FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice\|location` НЕ меняется |
 | Прогресс (T1.4) | `WorkManager.getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)` — работает для ЛЮБОГО региона; `activeDownloads()` парсит lat/lon/size из ключа через `Region.normalizeKey` |
 | Инициализация (T1.1) | `MapDownloader.init()` — в `NavApp.onCreate()`, не в `MainActivity` |
 | Cleartext (T1.5) | `res/xml/network_security_config.xml`: `base-config cleartextTrafficPermitted=false`, исключение только для `127.0.0.1` / `localhost` / `::1`; плюс `WebSettings.MIXED_CONTENT_ALWAYS_ALLOW` как страховка |
-| Маршруты сервера | `GET /dem/<key>/<z>/<x>/<y>.png`, `GET /dem_grid/<key>.bin`, `GET /osm/<key>.json` (application/json), `GET /topo/<key>/<z>/<x>/<y>.png`; CORS `*`, 404 без онлайн-fallback, path-traversal через `canonicalFile` |
-| JS local-first (T2.2) | `loadOfflineArea(lat,lon)` → `nearestRegion` (bbox+1км, правило D1) → `dem_grid.bin` (v2-заголовок: latNorth/lonWest/dLat/dLon/rowOrder ИЗ ЗАГОЛОВКА, не из bbox) + `osm.json`; нет `osm.json` → рельеф без подложки (не `null`). Статус «ОФЛАЙН-РЕГИОН <key>» |
+| Маршруты сервера | `GET /dem/<key>/<z>/<x>/<y>.png`, `GET /dem_grid/<key>.bin`, `GET /osm/<key>.json` (application/json), `GET /osm_index/<key>.json` (Фаза 7, application/json), `GET /topo/<key>/<z>/<x>/<y>.png`; CORS `*`, 404 без онлайн-fallback, path-traversal через `canonicalFile` |
+| JS local-first (T2.2) | `loadOfflineArea(lat,lon)` → `nearestRegion` (bbox+1км, правило D1) → `dem_grid.bin` (v2-заголовок: latNorth/lonWest/dLat/dLon/rowOrder ИЗ ЗАГОЛОВКА, не из bbox) + `osm.json` + `osm_index.json` (Фаза 7, опционально: 404/битый → null → растровый fallback); нет `osm.json` → рельеф без подложки (не `null`). Статус «ОФЛАЙН-РЕГИОН <key>» |
 | Рендер (T2.3) | офлайн-DEM попадает в `A.Z`/`A.cols` штатного `build()`, поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда |
 | Блок 06 (T2.4) | Удалён (`#rg`/`#pre`/`#saved` и обработчик предзагрузки); селектор 3/9/15 км переехал в блок 05 (`#msize`) |
 | UI блока 05 (T1.6/T0.2) | «⬇ Вокруг меня» (`LN._ownPos` из `NavState.ownPosFix`), селектор `#msize`, «Отмена» (`regionCancel`), «Диагностика» (`#mdiagout`: код/ошибка по эндпоинтам `DIAG_TARGETS`, timeout 10 с) |

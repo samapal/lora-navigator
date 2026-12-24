@@ -1427,7 +1427,30 @@
           W×W (как getElev: R=1500 м вокруг цели, N=110, W=111);
        3. osm.json с /osm/<key>.json (опционально — нет файла = нет подложки).
      Возвращает null, если региона нет или DEM пуст — loadArea пойдёт дальше
-     (IndexedDB → онлайн → демо). Сетевых запросов, кроме 127.0.0.1, нет. */
+     (IndexedDB → онлайн → демо). Сетевых запросов, кроме 127.0.0.1, нет.
+
+     Фаза 7: дополнительно osm_index.json с /osm_index/<key>.json — лёгкий
+     пространственный индекс для ВЕКТОРНОГО оверлея. Фетч и парсинг — ОДИН
+     РАЗ при загрузке региона (НЕ в rAF-цикле drawMap): распарсенный объект
+     едет в build() как d.osmIndex → A.osmIndex. 404 (старый регион без
+     индекса) → osmIndex=null → честный fallback на растровый путь. */
+  async function fetchOsmIndex(regionKey) {
+    try {
+      var r = await fetch('http://127.0.0.1:' + PORT + '/osm_index/' + encodeURIComponent(regionKey) + '.json');
+      if (!r.ok) return null; // 404: старый регион без индекса — растровый путь
+      var idx = await r.json();
+      // Валидация формата: version + buckets — иначе считаем индекс битым
+      // (повреждённый файл → fallback, SPEC E: console.warn + растровый путь).
+      if (!idx || idx.version !== 1 || !Array.isArray(idx.buckets)) {
+        if (window.LN_DEBUG) console.warn('osm_index: невалидный формат — fallback на растр');
+        return null;
+      }
+      return idx;
+    } catch (e) {
+      if (window.LN_DEBUG) console.warn('osm_index fetch failed:', e && e.message);
+      return null;
+    }
+  }
   function pxX(lon, z) { return (lon + 180) / 360 * Math.pow(2, z) * 256; }
   function pxY(lat, z) {
     var r = lat * Math.PI / 180;
@@ -1572,6 +1595,9 @@
             if (osmResp.ok) osm = await osmResp.json();
           } catch (e) {}
 
+          // Фаза 7: векторный индекс — один фетч+парсинг на загрузку региона.
+          var osmIndex = await fetchOsmIndex(region.key);
+
           var topo = !!region.hasTopo;
           // U4: источник DEM для атрибуции в #info (из заголовка v2 / вывода v1).
           var demSrc = isV2 ? (function () {
@@ -1583,7 +1609,7 @@
             }
             return s;
           })() : 'open-meteo';
-          return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: false, demSource: demSrc };
+          return { Z: Zg, osm: osm, osmIndex: osmIndex, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: false, demSource: demSrc };
         }
       } catch (e) {
         console.warn('[LN.maps] Failed to read dem_grid.bin:', e);
@@ -1651,6 +1677,9 @@
       var r2 = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
       if (r2.ok) { osm = await r2.json(); hasOsm = true; }
     } catch (e) { /* нет osm.json — рельеф без подложки */ }
+    /* Фаза 7: векторный индекс — один фетч+парсинг на загрузку региона
+       (404 = старый регион → osmIndex=null → растровый путь). */
+    var osmIndex = await fetchOsmIndex(region.key);
     var topo = !!region.hasTopo;
     /* Регион, скачанный когда AWS Terrarium был недоступен, может содержать
        только OSM/топо. Тогда не возвращаем null: build() отрисует подложку
@@ -1662,7 +1691,7 @@
     if (!any) Zg = demoElevForOffline(RR, NN);
     // U4: растровый путь — источник DEM всегда Mapterhorn (z13, единственное
     // покрытие в цепочке).
-    return { Z: Zg, osm: osm, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: !any, demSource: 'mapterhorn' };
+    return { Z: Zg, osm: osm, osmIndex: osmIndex, key: region.key, lat0: lat, lon0: lon, topo: topo, noDem: !any, demSource: 'mapterhorn' };
   }
 
   function buildRegionCache(region, zoom) {

@@ -95,6 +95,10 @@ dependencies {
     // Юнит-тесты чистой математики ядра (Scan360, RayFix, RssiCalibrationWizard, AzimuthEstimator)
     testImplementation("junit:junit:4.13.2")
 
+    // Фаза 7: org.json для чистых JVM-тестов OsmIndexBuilder (в Android
+    // org.json встроен в платформу, на host-JVM нужен артефакт org.json:json).
+    testImplementation("org.json:json:20231013")
+
     // Instrumented tests (androidTest) - реальный LruCache, BitmapFactory
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test:runner:1.5.2")
