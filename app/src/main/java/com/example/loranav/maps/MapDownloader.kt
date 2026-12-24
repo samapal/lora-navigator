@@ -113,10 +113,19 @@ class MapDownloader(
         if (osmRetry) {
             val committed = store.region(key)
             val source = committed?.let { store.resolveTilesDir(it.key) }
+            /* PHYS-фикс (24.12): гейт P3 должен ЗЕРКАЛИТЬ shouldRetryMissingOsm
+               (MainActivity фильтрует кандидатов по нему). Раньше здесь стояло
+               «пропустить при committed.hasOsm» — регион с osm.json, но БЕЗ
+               osm_index.json отбрасывался уже внутри Worker'а: «P3 OSM retry
+               пропущен: suitable committed region not found», индекс не
+               достраивался, streets не рисовались. Теперь кандидат = готовый
+               регион с DEM, которому нужен OSM ИЛИ индекс. */
+            val needsOsmWork = committed != null && (!committed.hasOsm || !committed.hasOsmIndex)
             if (committed == null || source == null || !committed.ready ||
-                !committed.hasDemAny || committed.hasOsm
+                !committed.hasDemAny || !needsOsmWork
             ) {
-                dlog("P3 OSM retry пропущен: suitable committed region not found")
+                dlog("P3 OSM retry пропущен: suitable committed region not found " +
+                    "(ready=${committed?.ready} hasOsm=${committed?.hasOsm} hasOsmIndex=${committed?.hasOsmIndex})")
                 return@withContext Result.success()
             }
             runCatching { source.copyRecursively(staging, overwrite = true) }
@@ -124,6 +133,21 @@ class MapDownloader(
             val osmOk = runCatching { fetchOsm(staging, lat0, lon0, sizeKm) }.getOrElse {
                 dlog("P3 OSM retry: fetchOsm exception: ${it.message}")
                 false
+            }
+            /* PHYS-фикс (24.12, полевой провал): P3-повтор OSM качал osm.json,
+               но НЕ строил osm_index.json — главный путь (выше) его строит.
+               commitStaging записал hasOsmIndex=false, WebView получал 404 на
+               /osm_index/ и не рисовал векторный оверлей («OSM не загружается»)
+               при фактически скачанных 9.8 МБ osm.json. Строим индекс здесь же —
+               тот же код, что и в основном пути. */
+            if (osmOk) {
+                runCatching {
+                    val osmJson = JSONObject(File(staging, "osm.json").readText())
+                    val index = OsmIndexBuilder.buildOsmIndex(osmJson, lat0, lon0, sizeKm)
+                    File(staging, "osm_index.json").writeText(index.toString())
+                }.onFailure { t ->
+                    dlog("P3 OSM retry: osm_index билдер упал (${t.message})")
+                }
             }
             val accepted = store.commitStaging(
                 staging,
@@ -1038,12 +1062,21 @@ class MapDownloader(
             )
         }
 
+        /**
+         * PHYS-фикс (24.12, полевой провал): кандидат на P3-повтор — регион
+         * БЕЗ OSM ИЛИ с OSM, но без векторного индекса osm_index.json.
+         * Второй случай возник когда P3-ветка качала osm.json, не строя
+         * индекс: WebView получал 404 на /osm_index/ и не рисовал улицы/дома
+         * («карты в плохом качестве»). hasOsmIndex default=true — старые
+         * вызовы/тесты не меняются.
+         */
         internal fun shouldRetryMissingOsm(
             ready: Boolean,
             hasDem: Boolean,
             hasOsm: Boolean,
             hasTopo: Boolean,
-        ): Boolean = ready && hasDem && !hasOsm && !hasTopo
+            hasOsmIndex: Boolean = true,
+        ): Boolean = ready && hasDem && !hasTopo && (!hasOsm || !hasOsmIndex)
 
         const val MIN_OSM_RETRY_BACKOFF_MS = 60_000L
         const val RETRY_NOT_ALLOWED = -1L

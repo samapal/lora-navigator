@@ -573,6 +573,9 @@ class MainActivity : AppCompatActivity() {
         }
         nav.walkBearingDeg?.let { put("walkBearing", it) }
         nav.walkDistM?.let { put("walkDist", it) }
+        /* ARROW_TRACE: последние 10 строк трейса писателя стрелки — для
+           полевого UI (долгий тап на компас) без adb. */
+        if (nav.arrowTrace.isNotEmpty()) put("arrowTrace", JSONArray(nav.arrowTrace))
         /* Координаты цели RayFix — проброс для карты (проверка задачи B). */
         nav.rayFixLat?.let { put("rayLat", it) }
         nav.rayFixLon?.let { put("rayLon", it) }
@@ -974,6 +977,9 @@ class MainActivity : AppCompatActivity() {
                 ready = it.ready,
                 hasDem = it.hasDemAny,
                 hasOsm = it.hasOsm,
+                /* PHYS-фикс 24.12: регион с osm.json, но без osm_index.json —
+                   тоже кандидат (P3 достроит индекс, улицы/домы вернутся). */
+                hasOsmIndex = it.hasOsmIndex,
                 hasTopo = store.hasTopo(it.key),
             )
         }

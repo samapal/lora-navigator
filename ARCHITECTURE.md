@@ -1,11 +1,12 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
 > Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты,
-> HEAD после Commit 4 — тень тела / арбитраж / SpatialLocator-гейты). Всё, что помечено
-> «реализовано», существует в коде; раздел 9 отдельно перечисляет спроектированное, но
-> отсутствующее. Офлайн-карты описаны по ревизии
-> [DEM_SPEC.md](file:///Users/user/lora-navigator/docs/DEM_SPEC.md) 3.1 и принятым D1/Фаза 6
-> (цепочка Mapterhorn → OpenTopoData, формат `dem_grid` v2, зумы 10..13, D1-фиксы P1–P4).
+> HEAD после фиксов 24.12: гистерезис стрелки `SOURCE_SWITCH_STREAK=5` + ARROW_TRACE,
+> P3-retry OSM с построением `osm_index.json`). Всё, что помечено «реализовано», существует
+> в коде; раздел 9 отдельно перечисляет спроектированное, но отсутствующее. Офлайн-карты
+> описаны по ревизии [DEM_SPEC.md](file:///Users/user/lora-navigator/docs/DEM_SPEC.md) 3.1
+> и принятым D1/Фаза 6 (цепочка Mapterhorn → OpenTopoData, формат `dem_grid` v2, зумы
+> 10..13, D1-фиксы P1–P4) + Фаза 7 (векторный OSM-оверлей) + P3-фикс индекса 24.12.
 
 ## 1. Назначение и стек
 
@@ -80,16 +81,16 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 
 Файлы и строки:
 
-- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 1219 строк
-- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 671 строк
-- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1830 строк
-- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1692 строк
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2716 строк
-- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 401 строк
+- [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — 1231 строка
+- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 1003 строки
+- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1905 строк
+- [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — 1743 строки
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2815 строк
+- [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 400 строк
 - [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — 74 строки (B5/Т2)
 - [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — 88 строк (B5/Т3)
-- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1503 строк
-- [MapDownloader.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/MapDownloader.kt) — 1126 строк
+- [Scan360.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Scan360.kt) — 1503 строки
+- [MapDownloader.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/MapDownloader.kt) — 1200 строк
 - [MapterhornDemProvider.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/MapterhornDemProvider.kt) — 609 строк
 - [OpenTopoDataDemProvider.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/maps/OpenTopoDataDemProvider.kt) — 268 строк
 
@@ -313,9 +314,32 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
 
 - RUNNING: `bearing = scanPrompt.targetDeg` **немедленно**, без EMA (пользователь замирает
   по команде, задержка запрещена), `bearingSource = "scan-target"`;
-- иначе: смена источника только после `SOURCE_SWITCH_STREAK = 2` тиков преимущества,
+- иначе: смена источника только после `SOURCE_SWITCH_STREAK = 5` тиков преимущества
+  (PHYS-фикс 24.12: поднято с 2 — конкурирующие RF-источники на мультипате расходятся
+  на ~180° и дёргали стрелку «вперёд → назад → вбок»; 5 тиков при 1 Гц = 5 с гистерезиса),
   затем круговой EMA `BEARING_EMA_ALPHA = 0.35` c slew-limit `BEARING_MAX_SLEW_DPS = 30 °/с`.
   `bearingSource` — `"nav"` либо `"blind"`; доходит до UI полем `bearingSource`.
+- **Синхронизация `prev` при смене источника** (PHYS-фикс 24.12): `bearingSmoothBySource`
+  запоминает сглаженное значение уходящего источника; при подтверждённом ВОЗВРАТЕ EMA
+  стартует от последнего значения СОБСТВЕННОГО источника, а не от чужого курса —
+  переход между расходящимися на ~180° источниками больше не растягивается на секунды.
+
+#### ARROW_TRACE (полевая отладка 24.12)
+
+`traceArrow()` печатает в logcat (`Log.d`, тег `NavigatorEngine`) строку на каждый
+значимый тик `publishBearing` с дедупликацией (печатать только при изменении source /
+final ±2° / switched):
+
+```
+ARROW_TRACE: t=… src=blind raw_nav=… raw_blind=… final=… prev=… streak=… blindActive=… delta_deg=… switched=YES|no
+```
+
+Ключевой полевой сигнал: `switched=YES` с `delta_deg ≈ ±180°` — скачок источника.
+Raw-азимуты nav/blind раздельно: `recompute()` запоминает их в `lastRawNav`/`lastRawBlind`
+перед вызовом `publishBearing` (он получает уже слитое `blindRaw ?: rawBearing`).
+Последние ≤10 строк едут в UI: `NavState.arrowTrace` → `navJson` → `LN._arrowTrace`
+(bridge.js) → оверлей поверх розы компаса по долгому тапу (600 мс) на `#cv`
+(lora-navigator.html) — полевая диагностика без adb.
 
 ## 5. Контракты
 
@@ -333,6 +357,10 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
 `scanAlignErrDeg`, `passiveBins`.
 
 Слепой поиск: `blindPhase`, `blindMode`, `blindEstDistanceM`.
+
+Отладка стрелки (24.12): `arrowTrace: List<String>` — последние ≤10 строк ARROW_TRACE
+(источник, raw-азимуты nav/blind, дельта, switched); сериализуется в `navJson` полем
+`arrowTrace` и показывается в UI по долгому тапу на компас (см. §4 «Арбитраж стрелки»).
 
 Компас: `compassUntrusted`, `compassNote`, `headingAccuracyUnreliable`.
 
@@ -626,6 +654,7 @@ flowchart LR
 | OSM/Overpass | `overpassQueryPure` — единственная строка запроса; скобочные селекторы; bbox-полуоси в метрах (1000×-фикс). `OSM_MIRRORS = [api.de, kumi, private.coffee, maps.mail.ru]` (mail.ru добавлен в Фазе 7: kumi+private.coffee вернули 504 24.12, mail.ru — 200), ротация при 429/504/timeout. Все зеркала легли → регион без `osm.json`, **честный бейдж**, регион не блокируется |
 | Векторный оверлей (Фаза 7) | `docs/UNDERLAY_SPEC.md` — единственный источник правды. `OsmIndexBuilder` (чистый JVM, `OsmIndexBuilderTest`): osm.json → бакеты 250 м (grid 12/36), стилевые классы (highway/water/wood/scrub/bare_rock/landuse/leisure/building/place), координаты в ЛОКАЛЬНЫХ МЕТРАХ от центра региона (пересчёт lat/lon — в билдере, не в WebView). Строится post-step в `MapDownloader` **только при `osmOk=true`**; падение билдера → регион коммитится без индекса. `TileStore.Region.hasOsmIndex` (`optBoolean(…, false)` — backward compat). Маршрут `GET /osm_index/<key>.json`. JS: `bridge.js fetchOsmIndex()` — ОДИН фетч+парсинг на загрузку региона (не в rAF) → `A.osmIndex`. `drawVectorOsm()` в `drawMap()` после `drawTerrain()`, до crisp-оверлеев: LOD (<0.8 motorway/primary+place; 0.8–1.6 +secondary+buildings; >1.6 полный), толщины линий **в метрах** (`px = wм × sc`), фильтр way <2 px (хорда ИЛИ экранный периметр — хорда не годится для замкнутых колец: все здания отбрасывались), топо alpha 0.55. Названия улиц подписываются **вдоль** геометрии (середина экранного пути + наклон ±90°), collision-отбор: приоритет класса → длина экранного пути desc, AABB с зазором 3 px — пересекающаяся подпись не выводится. Адреса домов НЕ индексируются (карта перегружалась — решение пользователя 24.12). Нет индекса → растровый путь (fallback), бейдж «OSM: вектор» / «OSM: растр (старый регион)» |
 | P3-ретрай OSM (D1) | `MainActivity.onResume()` → `schedulePoliteOsmRetryIfNeeded()`: для ready-региона с DEM и без OSM/топо — **один** вежливый повтор (`EXTRA_OSM_RETRY`) за процесс, backoff `MIN_OSM_RETRY_BACKOFF_MS=60_000`, через штатный enqueue (`cancelAllWorkByTag(TAG_PUBLIC)`+`REPLACE`); worker копирует готовый каталог в staging и вызывает только `fetchOsm` (DEM не перекачивает) |
+| P3-фикс индекса (24.12, полевой провал «OSM не загружается») | **Два дефекта, оба исправлены:** (1) P3-ветка `downloadOnce` качала `osm.json`, но НЕ строила `osm_index.json` (шаг есть только в основном пути) → `commitStaging` писал `hasOsmIndex=false`, WebView получал 404 на `/osm_index/` → улицы/дома не рисовались при фактически скачанных 9.8 МБ osm.json. Теперь P3-ветка строит индекс сразу после успешного `fetchOsm` (тот же `OsmIndexBuilder`). (2) гейты P3 расходились: `MainActivity` фильтровал кандидатов по `shouldRetryMissingOsm` (расширен параметром `hasOsmIndex=true` default: кандидат = нет OSM **или** нет индекса), а внутри Worker стоял старый `committed.hasOsm → пропуск` — регион с osm.json без индекса отбрасывался («P3 OSM retry пропущен»). Теперь оба гейта зеркальны: `needsOsmWork = !hasOsm \|\| !hasOsmIndex` |
 | Ошибки сети (T0.3) | в прогресс уходят `ok`, `ok404`, `fail`, `error`; `publishError` сохраняет снимок `done/total/pct`. Ноль успешных DEM-тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
 | Ключ ошибки (R5b/c, D5 24.12) | `lastKey` в каждом снимке прогресса (`publish`/`publishError`); необработанный `Throwable` в `doWork` → `Result.failure(workDataOf("error", "key"))` с причиной (вместо безликого «задача упала»); `MainActivity` прокидывает `key` в payload `LN.onDownloadProgress`; UI печатает «ОШИБКА ЗАГРУЗКИ: регион <key>: …» и **не перекрывает** статус готового региона ошибкой ДРУГОЙ задачи (`p.key !== lastShownKey` → только logcat) |
 | FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice\|location` НЕ меняется |
@@ -770,6 +799,15 @@ flowchart LR
 | Пустая OSM-подложка выглядела как «карта сломалась» | честный бейдж «OSM-подложка отсутствует: Overpass недоступен» (D1-P2); P3 — один вежливый ретрай OSM за процесс (backoff ≥60с) |
 | Ручной выбор региона требовал перезапуска; GPS-вне-региона молчал | живой подхват (`lastCoveredKey` сбрасывается), гард «GPS вне региона» (D1-P1) |
 | JS-ошибки WebView невидимы без chromium-консоли | `WebChromeClient` → logcat `LN.WebConsole` строго под `BuildConfig.DEBUG` (D1-P4) |
+
+### Закрыто 24.12 (полевые провалы: стрелка + OSM-индекс) — не повторять:
+
+| Было | Стало |
+|---|---|
+| Стрелка в слепом поиске/Скан-360 скакала «вперёд → назад → вбок»: конкурирующие RF-источники (пассивная модель, градиент, spatial) на мультипате расходятся на ~180°, а гистерезис `SOURCE_SWITCH_STREAK=2` (2 с) не успевал гасить дребезг | `SOURCE_SWITCH_STREAK=5` (5 с) + синхронизация `bearingSmoothBySource` при ВОЗВРАТЕ источника (EMA стартует от собственного прошлого значения, а не от чужого курса) |
+| Причина скачка не была видна без adb: `publishBearing` писал только слитый bearing | `ARROW_TRACE` в logcat (raw_nav/raw_blind раздельно, delta_deg, switched, дедуп ±2°/source/switched) + те же ≤10 строк в UI по долгому тапу на компас |
+| Регион с `osm.json`, но без `osm_index.json` («карты в плохом качестве»: рельеф без улиц/домов): P3-ветка не строила индекс, а гейты P3 внутри Worker и в MainActivity расходились | P3-ветка строит `osm_index.json` сразу после `fetchOsm`; гейты зеркальны (`needsOsmWork = !hasOsm \|\| !hasOsmIndex` в обоих местах); `shouldRetryMissingOsm(+hasOsmIndex)` |
+| Тесты гистерезиса жёстко кодировали «2 тика = стрелка» | циклы `until SOURCE_SWITCH_STREAK + 2` — тесты не зависят от значения константы (393/393 зелёных) |
 
 ## 10. Тесты и сборка
 

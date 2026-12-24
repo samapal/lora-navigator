@@ -215,12 +215,19 @@ class NavigatorEngineTest {
         val r = e.scanDebugResult
         assertTrue("passive-результат с confidence > 0.3", r != null && r.confidence > 0.3)
 
-        // Гистерезис источника (T5) требует 2 тиков преимущества: второй тик
-        // подтверждает источник, и стрелка публикуется.
+        // Гистерезис источника (T5, PHYS-фикс 24.12: SOURCE_SWITCH_STREAK=5)
+        // требует N тиков преимущества: первый тик источник ещё не
+        // подтверждён, стрелка публикуется после подтверждения.
         val bearing = e.state().bearingDeg
         assertNull("первый тик: источник ещё не подтверждён гистерезисом", bearing)
-        e.tick(nowMs = t + 1_000L)
-        val bearing2 = e.state().bearingDeg
+        var bearing2: Double? = null
+        var t2 = t + 1_000L
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK) {
+            e.tick(nowMs = t2)
+            bearing2 = e.state().bearingDeg
+            if (bearing2 != null) break
+            t2 += 1_000L
+        }
         assertTrue("стрелка определена после гистерезиса: $bearing2", bearing2 != null)
         assertEquals("стрелка = φ скана, а не лучам", r!!.bearingDeg, bearing2!!, 1.0)
     }
@@ -345,11 +352,16 @@ class NavigatorEngineTest {
         // порога gate (confidence ≥ MEDIUM > 0.3), blind-арбитр ведёт стрелку.
         var t = e.rotateFullCircle(2_000L, decreasing = true)
         e.tick(nowMs = t)
-        // Гистерезис источника (T5): первый тик ещё не подтверждает источник,
-        // стрелка публикуется со второго.
-        t += 1_000L
-        e.tick(nowMs = t)
-        val first = e.state().bearingDeg
+        // Гистерезис источника (T5, PHYS-фикс 24.12: SOURCE_SWITCH_STREAK=5):
+        // источник подтверждается серией тиков, стрелка публикуется после
+        // подтверждения.
+        var first: Double? = null
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            t += 1_000L
+            e.tick(nowMs = t)
+            first = e.state().bearingDeg
+            if (first != null) break
+        }
         assertTrue("первоначальная стрелка есть", first != null)
         // Прямой тест гистерезиса: два тика подряд с ОДНАКОВЫМ raw —
         // bearing стабилен (EMA не дрожжит), источник не меняется.
@@ -1002,11 +1014,17 @@ class NavigatorEngineTest {
         assertNotNull("ручной скан дал результат", r)
         assertTrue("confidence > 0.3", r!!.confidence > 0.3)
 
-        // Дva тика для гистерезиса источника.
-        e.tick(nowMs = t)
-        e.tick(nowMs = t + 1_000L)
+        // Гистерезис источника (PHYS-фикс 24.12: SOURCE_SWITCH_STREAK=5):
+        // тикаем серию до подтверждения источника.
+        var bearing: Double? = null
+        var t2 = t
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            e.tick(nowMs = t2)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+            t2 += 1_000L
+        }
 
-        val bearing = e.state().bearingDeg
         assertNotNull("свежий scan ведёт стрелку", bearing)
         assertEquals(
             "стрелка = φ скана",

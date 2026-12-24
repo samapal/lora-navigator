@@ -532,7 +532,22 @@ function drawCompass(){
   var tg=lastAb!=null?angDiff(lastAb,heading):(Date.now()/8)%360;
   arrow=(arrow+angDiff(tg,arrow)*.2+360)%360;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.shadowColor='#f22';cx.shadowBlur=14*d;
   cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();
-  cx.shadowBlur=0;cx.fillStyle='#050505';cx.beginPath();cx.arc(0,0,Rr*.05,0,TAU);cx.fill();cx.strokeStyle='#ff2a2a';cx.lineWidth=2*d;cx.stroke()}
+  cx.shadowBlur=0;cx.fillStyle='#050505';cx.beginPath();cx.arc(0,0,Rr*.05,0,TAU);cx.fill();cx.strokeStyle='#ff2a2a';cx.lineWidth=2*d;cx.stroke();
+  /* ARROW_TRACE (полевая отладка 24.12): при длинном тапе на компас —
+     последние 10 строк трейса писателя стрелки поверх розы (без adb).
+     Данные — LN._arrowTrace (пишет bridge.js из NavState.arrowTrace). */
+  if(arrowTraceVisible&&window.LN&&LN._arrowTrace&&LN._arrowTrace.length){
+    cx.save();cx.setTransform(1,0,0,1,0,0);
+    cx.fillStyle='rgba(5,5,5,.85)';cx.fillRect(0,0,w,w);
+    cx.fillStyle='#2de05f';cx.font=(8.5*d)+'px monospace';cx.textAlign='left';cx.textBaseline='top';
+    var tl=LN._arrowTrace;for(var ti=0;ti<tl.length;ti++)cx.fillText(tl[ti],4*d,(4+ti*10)*d);
+    cx.fillStyle='#ffd400';cx.fillText('ARROW_TRACE (клик — скрыть)',4*d,(4+tl.length*10)*d);
+    cx.restore()}}
+/* ARROW_TRACE: долгий тап на компас переключает показ трейса. */
+var arrowTraceVisible=false,arrowTraceTimer=null;
+cv.addEventListener('touchstart',function(){arrowTraceTimer=setTimeout(function(){arrowTraceVisible=!arrowTraceVisible},600)},{passive:true});
+cv.addEventListener('touchend',function(){if(arrowTraceTimer){clearTimeout(arrowTraceTimer);arrowTraceTimer=null}},{passive:true});
+cv.addEventListener('touchmove',function(){if(arrowTraceTimer){clearTimeout(arrowTraceTimer);arrowTraceTimer=null}},{passive:true});
 /* ---------- 3D map ---------- */
 var mv=$('mv'),mx=mv.getContext('2d'),SX=new Float32Array(W*W),SY=new Float32Array(W*W),sc,ox,oy,dpr=1;
 function P(x,y,z){var c=Math.cos(yaw),s=Math.sin(yaw),X=x-cx0,Y=y-cy0,rx=X*c-Y*s,ry=X*s+Y*c;return[ox+rx*sc,oy-ry*sc*Math.sin(pitch)-(z-A.zmin)*1.5*sc*Math.cos(pitch),ry]}

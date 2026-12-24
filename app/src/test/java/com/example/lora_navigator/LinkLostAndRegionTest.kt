@@ -147,10 +147,17 @@ class LinkLostAndRegionTest {
             e.onOwnFix(ownFix(45.0 + i * 0.00018, 35.0 + (i % 2) * 0.00018, tt))
             e.onSample(beaconSample(rssi = -70 - i * 6), nowMs = tt)
         }
-        // Гистерезис источника (SOURCE_SWITCH_STREAK=2) — два тика.
-        e.tick(tt + 1_000)
-        e.tick(tt + 2_000)
-        assertNotNull("до потери стрелку ведёт градиент", e.state().bearingDeg)
+        // PHYS-фикс 24.12: гистерезис SOURCE_SWITCH_STREAK=5 — тикаем
+        // серию до подтверждения источника (не зависим от константы).
+        var tickMs = tt
+        var bearing: Double? = null
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            tickMs += 1_000
+            e.tick(tickMs)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+        }
+        assertNotNull("до потери стрелку ведёт градиент", bearing)
 
         e.tick(tt + NavigatorEngine.LINK_LOST_MS + 1_000)
         assertTrue(e.linkLost)
@@ -172,9 +179,17 @@ class LinkLostAndRegionTest {
            разнос базы 90° ≥ 30° — оценка валидна. */
         e.addDebugRay(RayFix.Ray(45.0000, 35.0000, 0.0, 1.0, t / 1000L))
         e.addDebugRay(RayFix.Ray(45.0009, 35.0000, 90.0, 1.0, t / 1000L))
-        e.tick(t + 1_000)
-        e.tick(t + 2_000)
-        assertNotNull("до потери стрелку ведёт RayFix", e.state().bearingDeg)
+        // PHYS-фикс 24.12: гистерезис SOURCE_SWITCH_STREAK=5 — тикаем
+        // серию до подтверждения источника.
+        var tickMs = t
+        var rayBrg: Double? = null
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            tickMs += 1_000
+            e.tick(tickMs)
+            rayBrg = e.state().bearingDeg
+            if (rayBrg != null) break
+        }
+        assertNotNull("до потери стрелку ведёт RayFix", rayBrg)
 
         e.tick(t + NavigatorEngine.LINK_LOST_MS + 1_000)
         assertTrue(e.linkLost)

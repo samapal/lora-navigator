@@ -872,6 +872,11 @@
       relTxt +
       '\n' + (nav.advice || '') + scanTxt;
 
+    /* ARROW_TRACE (полевая отладка 24.12): последние 10 строк трейса писателя
+       стрелки — видны по долгому тапу на компас (#cv), без adb в поле.
+       Ключевой сигнал: switched=YES с delta_deg ≈ ±180° — скачок источника. */
+    window.LN._arrowTrace = nav.arrowTrace || [];
+
     if (nav.targetLat != null && nav.targetLon != null) {
       /* T2.5: помечаем цель как нативную — при исчезновении nav.targetLat
          её сбросит LN.clearTarget() (см. начало onState). */

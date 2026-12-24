@@ -1553,6 +1553,10 @@ class NavigatorEngine {
            точки»), а не остаться только в NavState. */
         updateBearingDivergence(fix, grad)
         // Единый писатель стрелки: гистерезис источника + сглаживание.
+        // Raw-азимуты обоих писателей — для ARROW_TRACE (publishBearing
+        // получает уже слитое значение, а трейсу нужны раздельные).
+        lastRawNav = rawBearing
+        lastRawBlind = blindRaw
         publishBearing(blindRaw ?: rawBearing, nowMs)
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
@@ -1666,6 +1670,17 @@ class NavigatorEngine {
     /** Тиков подряд, что новый источник удерживает преимущество. */
     private var sourceStreak = 0
 
+    /**
+     * PHYS-фикс (нестабильная стрелка): сырой азимут, которым источник
+     * УДЕРЖИВАЛ стрелку в момент ухода. Нужен для синхронизации [bearingSmooth]
+     * при ВОЗВРАТЕ источника: при скачке на ~180° (φ скана vs градиент)
+     * возврат к старому источнику пересчитывал EMA от текущего (чужого)
+     * курса и растягивал переход на секунды — полевой симптом «стрелка
+     * вперёд → резко назад → вбок». Срезая сглаживание до последнего
+     * значения СОБСТВЕННОГО источника, убераем этот «переходник».
+     */
+    private var bearingSmoothBySource: HashMap<String, Double> = HashMap()
+
     /** Сглаженный азимут стрелки (круговой EMA по времени), градусы. */
     private var bearingSmooth: Double? = null
 
@@ -1732,14 +1747,29 @@ class NavigatorEngine {
         val prev = bearingSmooth
         val switching = source != bearingSource
         if (switching) {
+            /* PHYS-фикс: значение, которым УХОДЯЩИЙ источник держал стрелку,
+               запоминается — при ВОЗВРАТЕ EMA стартует от него, а не от
+               чужого курса (иначе переход между расходящимися на ~180°
+               источниками растягивался бы на секунды: полевой симптом
+               «вперёд → резко назад → вбок»). */
+            bearingSource?.let { old -> bearingSmooth?.let { v -> bearingSmoothBySource[old] = v } }
             sourceStreak++
             if (sourceStreak < SOURCE_SWITCH_STREAK) {
                 // Преимущество нового источника ещё не подтверждено —
                 // держим предыдущий (уже сглаженный) курс.
                 bearing = prev
+                Log.d(TAG, "BEARING_SRC hold: src=$source prevSrc=$bearingSource streak=$sourceStreak raw=$raw final=$bearing")
                 return
             }
             sourceStreak = 0
+            /* PHYS-фикс: подтверждённая смена — синхронизируем сглаживание
+               с ПОСЛЕДНИМ значением НОВОГО источника (если он уже вёл
+               стрелку раньше): стрелка встаёт на его прошлый курс вместо
+               медленного EMA-перехода через 180°. */
+            bearingSmoothBySource[source]?.let { saved ->
+                bearingSmooth = saved
+                bearingSmoothMs = nowMs
+            }
             bearingSource = source
         } else {
             sourceStreak = 0
@@ -1759,6 +1789,65 @@ class NavigatorEngine {
         bearingSmooth = smoothed
         bearingSmoothMs = nowMs
         bearing = smoothed
+        bearingSource?.let { bearingSmoothBySource[it] = smoothed }
+        traceArrow(nowMs, source, prev, switching)
+    }
+
+    // ── ARROW_TRACE: трейс писателя стрелки (полевая отладка 24.12) ───────
+
+    /** Raw-азимут «nav»-ветки (computeBearing) последнего тика — для трейса. */
+    private var lastRawNav: Double? = null
+
+    /** Raw-азимут blind-арбитража (updateBlind) последнего тика — для трейса. */
+    private var lastRawBlind: Double? = null
+
+    /**
+     * Ключ последней напечатанной строки ARROW_TRACE — дедупликация: печатаем
+     * только если изменилось source / final (±2°) / switched, иначе logcat
+     * засоряется однотипными тиками.
+     */
+    private var lastArrowTraceKey: String? = null
+
+    /** Кольцевой буфер последних ARROW_TRACE-строк — для UI без adb. */
+    private val arrowTrace = ArrayDeque<String>()
+
+    /** Последние ARROW_TRACE-строки (свежие в конце, ≤ 10) — для UI/диагностики. */
+    val arrowTraceDebug: List<String> get() = arrowTrace.toList()
+
+    private fun fmtDeg(v: Double?): String = v?.let { "%.0f".format(it) } ?: "null"
+
+    /**
+     * Трейс КАЖДОГО publishBearing: источник, raw-азимуты nav/blind, final,
+     * prev, streak, дельта направления и флаг переключения. Ключевой полевой
+     * сигнал: switched=YES с delta_deg ≈ ±180° — тот самый «резко назад».
+     */
+    private fun traceArrow(nowMs: Long, source: String, prev: Double?, switching: Boolean) {
+        val final = bearing
+        val delta = if (prev != null && final != null) {
+            var d = final - prev
+            while (d > 180) d -= 360
+            while (d < -180) d += 360
+            "%.0f".format(d)
+        } else "n/a"
+        // Дедупликация ±2°: final квантуется до 2°-сетки; switched всегда печатается.
+        val gridKey = "$source|${final?.let { (it / 2.0).toInt() }}|$switching"
+        if (gridKey == lastArrowTraceKey && !switching) return
+        lastArrowTraceKey = gridKey
+        val line = buildString {
+            append("t=").append(nowMs / 1000)
+            append(" src=").append(source)
+            append(" raw_nav=").append(fmtDeg(lastRawNav))
+            append(" raw_blind=").append(fmtDeg(lastRawBlind))
+            append(" final=").append(fmtDeg(final))
+            append(" prev=").append(fmtDeg(prev))
+            append(" streak=").append(sourceStreak)
+            append(" blindActive=").append(blindArrowActive)
+            append(" delta_deg=").append(delta)
+            append(" switched=").append(if (switching) "YES" else "no")
+        }
+        arrowTrace.addLast(line)
+        while (arrowTrace.size > 10) arrowTrace.removeFirst()
+        Log.d(TAG, "ARROW_TRACE: $line")
     }
 
     /**
@@ -2522,6 +2611,8 @@ class NavigatorEngine {
             region = navRegion,
             walkBearingDeg = walkBearingDeg,
             walkDistM = walkDistM,
+            // ── ARROW_TRACE: полевая отладка писателя стрелки ──
+            arrowTrace = arrowTrace.toList(),
         )
     }
 
@@ -2649,10 +2740,18 @@ class NavigatorEngine {
 
         /**
          * Гистерезис источника: новый источник (scan ↔ blind ↔ градиент)
-         * übernimmt стрелку только после 2 тиков преимущества подряд —
+         * übernimmt стрелку только после N тиков преимущества подряд —
          * одиночные всплески «лучше» больше не дёргают bearing.
+         *
+         * PHYS-фикс (нестабильная стрелка 24.12): поднято с 2 до 5 — при
+         * 1 Гц это 5 с гистерезиса. Конкурирующие RF-источники (пассивная
+         * модель круга, градиент, spatial) на мультипате расходятся на
+         * ~180° и дёргают друг друга быстрее, чем 2 тика успевали погасить
+         * всплеск: полевой симптом — «стрелка вперёд → резко назад → вбок».
+         * 5 тиков отсекают дребезг; смена после РЕАЛЬНОГО преимущества
+         * всё равно происходит за 5 с — инертность в пределах нормы.
          */
-        const val SOURCE_SWITCH_STREAK = 2
+        const val SOURCE_SWITCH_STREAK = 5
 
         /** Круговой EMA сглаживания bearing: α = 0.35 за тик. */
         const val BEARING_EMA_ALPHA = 0.35

@@ -320,4 +320,12 @@ data class NavState(
     val walkBearingDeg: Double? = null,
     /** Длина шага «куда идти», м; null — оценки нет. */
     val walkDistM: Double? = null,
+
+    // ── ARROW_TRACE: полевая отладка писателя стрелки (24.12) ────────────────
+    /**
+     * Последние строки ARROW_TRACE (≤ 10, свежие в конце): кто вёл стрелку
+     * в последние тики — источник, raw-азимуты nav/blind, дельта, switched.
+     * Показываются в UI по долгому тапу на компас — без adb в поле.
+     */
+    val arrowTrace: List<String> = emptyList(),
 )

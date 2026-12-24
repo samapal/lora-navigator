@@ -140,10 +140,19 @@ class GoToTest {
             ),
             nowMs = t,
         )
-        e.tick(nowMs = t + 1_000L)
+        // PHYS-фикс 24.12: гистерезис источника SOURCE_SWITCH_STREAK=5 —
+        // тикаем серию до подтверждения источника (стрелка публикуется).
+        var bearing: Double? = null
+        var tickMs = t + 1_000L
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            e.tick(nowMs = tickMs)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+            tickMs += 1_000L
+        }
         val st = e.state()
         assertEquals(NavMode.GO_TO, st.mode)
-        assertNotNull("bearing обязан быть при GO_TO без RSSI", st.bearingDeg)
+        assertNotNull("bearing обязан быть при GO_TO без RSSI", bearing)
         assertTrue(
             "advice: ИДИТЕ К ТОЧКЕ GPS, а не ОЖИДАНИЕ ПАКЕТОВ. Факт: ${st.advice}",
             st.advice.contains("ИДИТЕ К ТОЧКЕ GPS"),
@@ -349,10 +358,19 @@ class GoToTest {
             beaconSample(rssi = -100, pos = beaconPos(45.0018, 35.0, nowSec)),
             nowMs = t,
         )
-        e.tick(nowMs = t + 1_000L)
+        // PHYS-фикс 24.12: гистерезис источника SOURCE_SWITCH_STREAK=5 —
+        // тикаем серию до подтверждения источника (стрелка публикуется).
+        var bearing: Double? = null
+        var tickMs = t + 1_000L
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            e.tick(nowMs = tickMs)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+            tickMs += 1_000L
+        }
         val st = e.state()
         assertEquals(NavMode.GO_TO, st.mode)
-        assertNotNull("bearing при грубой своей позиции обязан быть", st.bearingDeg)
+        assertNotNull("bearing при грубой своей позиции обязан быть", bearing)
         assertTrue(st.ownCoarseUsed)
         assertNotNull("distanceM для GO_TO считается от ownDisplay", st.distanceM)
         // Градиент грубым фиксом не растёт.

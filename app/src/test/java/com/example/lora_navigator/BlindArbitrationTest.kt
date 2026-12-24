@@ -155,10 +155,17 @@ class BlindArbitrationTest {
         for (en in log) e.addSpatialSampleDebug(en.tMs, en.lat, en.lon, en.sDb)
         e.tick(nowMs = t0 + 2_000L)
         assertNotNull("spatialFix в движке есть", e.spatialFixDebug)
-        // Первый тик: источник ещё не подтверждён гистерезисом (SOURCE_SWITCH_STREAK=2).
+        // PHYS-фикс 24.12: гистерезис SOURCE_SWITCH_STREAK=5 — тикаем
+        // серию до подтверждения источника (поведение не зависит от константы).
         assertNull("первый тик: гистерезис", e.state().bearingDeg)
-        e.tick(nowMs = t0 + 3_000L)
-        val bearing = e.state().bearingDeg
+        var t = t0 + 3_000L
+        var bearing: Double? = null
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            e.tick(nowMs = t)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+            t += 1_000L
+        }
         assertNotNull("стрелка определена после гистерезиса", bearing)
         // Стрелка ≈ на цель (азимут с origin на target ≈ 0° = север).
         val expected = Geo.bearing(originLat, originLon, targetLat, targetLon)
