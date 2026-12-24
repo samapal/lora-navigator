@@ -421,4 +421,42 @@ class MapDownloaderTest {
         val r = DemResult.TilesWritten(tilesWritten = 30, partial = false)
         assertFalse(MapDownloader.shouldFallbackToOpenTopoData(r))
     }
+
+    // ══ P3: bounded OSM retry for a ready DEM-only region ══
+
+    @Test
+    fun `missing OSM is retried only for ready DEM without OSM or topo`() {
+        assertTrue(MapDownloader.shouldRetryMissingOsm(true, true, false, false))
+        assertFalse(MapDownloader.shouldRetryMissingOsm(false, true, false, false))
+        assertFalse(MapDownloader.shouldRetryMissingOsm(true, false, false, false))
+        assertFalse(MapDownloader.shouldRetryMissingOsm(true, true, true, false))
+        assertFalse(MapDownloader.shouldRetryMissingOsm(true, true, false, true))
+    }
+
+    @Test
+    fun `OSM retry policy allows one attempt per process after sixty seconds`() {
+        val now = 1_000_000L
+
+        // A retry already scheduled in this process is never repeated.
+        assertEquals(
+            MapDownloader.RETRY_NOT_ALLOWED,
+            MapDownloader.tryClaimOsmRetry(previousAttemptMs = now, nowMs = now + 60_000L),
+        )
+        // A fresh process may claim the single slot exactly once; the now()
+        // clock starts at app launch, so no additional wall-clock wait applies.
+        assertEquals(
+            now,
+            MapDownloader.tryClaimOsmRetry(previousAttemptMs = 0L, nowMs = now),
+        )
+        // And a second claim within the same process is refused.
+        assertEquals(
+            MapDownloader.RETRY_NOT_ALLOWED,
+            MapDownloader.tryClaimOsmRetry(previousAttemptMs = 0L, nowMs = now + 60_000L),
+        )
+    }
+
+    @Test
+    fun `OSM retry backoff contract is at least sixty seconds`() {
+        assertEquals(60_000L, MapDownloader.MIN_OSM_RETRY_BACKOFF_MS)
+    }
 }

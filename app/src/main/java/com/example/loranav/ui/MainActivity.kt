@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     /* ── Офлайн-карты (Block 05): изолированный модуль maps ──
        Логика блоков 01–04 не зависит от этих полей. */
     private var tileServer: TileFileServer? = null
+    private var osmRetryLastAttemptMs = 0L
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
@@ -898,6 +899,7 @@ class MainActivity : AppCompatActivity() {
         val arr = JSONArray()
         var totalBytes = 0L
         store.listRegions().forEach { r ->
+            maybeEnqueuePoliteOsmRetry(store, r)
             val bytes = store.dirSizeBytes(r.key)
             totalBytes += bytes
             arr.put(JSONObject().apply {
@@ -943,6 +945,43 @@ class MainActivity : AppCompatActivity() {
             put("totalBytes", totalBytes)
             put("regions", arr)
         }.toString()
+    }
+
+    /**
+     * P3: один вежливый повтор OSM на регион за время жизни процесса.
+     *
+     * Повтор намеренно отправляется через обычный MapDownloader work с
+     * EXTRA_OSM_RETRY: сохраняется существующий путь cancelAllWorkByTag +
+     * REPLACE и наблюдатель прогресса. Если Overpass снова недоступен, готовый
+     * регион остаётся валидным, а P2-бейдж показывает отсутствие OSM.
+     */
+    private fun maybeEnqueuePoliteOsmRetry(store: TileStore, region: TileStore.Region) {
+        if (!MapsFeature.isEnabled(this)) return
+        if (!MapDownloader.shouldRetryMissingOsm(
+                ready = region.ready,
+                hasDem = region.hasDemAny,
+                hasOsm = region.hasOsm,
+                hasTopo = store.hasTopo(region.key),
+            )
+        ) return
+
+        val activeTask = runCatching {
+            WorkManager.getInstance(this)
+                .getWorkInfosByTag(MapDownloader.regionTag(region.key))
+                .get()
+                .any { !it.state.isFinished }
+        }.getOrDefault(false)
+        if (activeTask) return
+
+        val allowedAt = MapDownloader.tryClaimOsmRetry(osmRetryLastAttemptMs)
+        if (allowedAt < 0L) return
+        osmRetryLastAttemptMs = allowedAt
+        runCatching {
+            MapDownloader.enqueueOsmRetry(this, region.key, region.lat0, region.lon0, region.sizeKm)
+            Log.i(TAG, "maps: P3 единичный вежливый повтор OSM для ${region.key}")
+        }.onFailure {
+            Log.w(TAG, "maps: P3 повтор OSM не поставлен: ${it.message}")
+        }
     }
 
     /** Активная задача докачки одного региона (для списка «загрузка… N%»). */

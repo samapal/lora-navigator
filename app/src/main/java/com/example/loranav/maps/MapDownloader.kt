@@ -86,9 +86,10 @@ class MapDownloader(
         val zooms = inputData.getInt(EXTRA_ZMIN, TileStore.DEFAULT_DEM_ZOOMS.first)..
             inputData.getInt(EXTRA_ZMAX, TileStore.DEFAULT_DEM_ZOOMS.last)
         val wantTopo = inputData.getBoolean(EXTRA_TOPO, false)
+        val osmRetry = inputData.getBoolean(EXTRA_OSM_RETRY, false)
         val normKey = TileStore.Region.normalizeKey(key)
         dlog("params key=$key normKey=$normKey lat=$lat0 lon=$lon0 sizeKm=$sizeKm " +
-            "zooms=${zooms.first}..${zooms.last} topo=$wantTopo")
+            "zooms=${zooms.first}..${zooms.last} topo=$wantTopo osmRetry=$osmRetry")
 
         // Предохранитель: расчётное количество тайлов
         val demTiles = tilesForBbox(lat0, lon0, sizeKm, (zooms.first..zooms.last))
@@ -101,6 +102,34 @@ class MapDownloader(
         }
 
         val staging = store.stagingDir(key)
+
+        // P3: единственный повтор OSM для уже готового региона. Не скачиваем
+        // DEM заново и не создаём второй OSM-путь: переносим готовый каталог
+        // обратно в staging и один раз вызываем существующий fetchOsm ниже.
+        if (osmRetry) {
+            val committed = store.region(key)
+            val source = committed?.let { store.resolveTilesDir(it.key) }
+            if (committed == null || source == null || !committed.ready ||
+                !committed.hasDemAny || committed.hasOsm
+            ) {
+                dlog("P3 OSM retry пропущен: suitable committed region not found")
+                return@withContext Result.success()
+            }
+            runCatching { source.copyRecursively(staging, overwrite = true) }
+                .onFailure { dlog("P3 OSM retry: staging copy failed: ${it.message}") }
+            val osmOk = runCatching { fetchOsm(staging, lat0, lon0, sizeKm) }.getOrElse {
+                dlog("P3 OSM retry: fetchOsm exception: ${it.message}")
+                false
+            }
+            val accepted = store.commitStaging(
+                staging,
+                committed,
+            )
+            publish(demTiles.size, demTiles.size, ok = 0, ok404 = 0, failed = 0, lastError = "")
+            dlog("P3 OSM retry: osmOk=$osmOk accepted=$accepted")
+            return@withContext if (accepted) Result.success() else Result.failure()
+        }
+
         var ok = 0
         var ok404 = 0
         var failed = 0
@@ -863,6 +892,7 @@ class MapDownloader(
         const val EXTRA_ZMIN = "zmin"
         const val EXTRA_ZMAX = "zmax"
         const val EXTRA_TOPO = "topo"
+        const val EXTRA_OSM_RETRY = "osmRetry"
 
         /**
          * AWS Terrarium elevation-tiles был единственным источником DEM.
@@ -947,8 +977,61 @@ class MapDownloader(
             enqueueInternal(context, key, lat, lon, sizeKm, topo = true)
         }
 
+        /**
+         * P3: единственный вежливый повтор OSM для готового региона без osm.json.
+         *
+         * Повтор идёт через штатный путь enqueue (TAG_PUBLIC + REPLACE), а не
+         * через прямой вызов fetchOsm. Поэтому DEM не скачивается заново: в
+         * первом же рабочем потоке он находит committed dem_grid.bin и сохраняет
+         * его как готовый артефакт, затем выполняет единственную попытку OSM.
+         */
+        fun enqueueOsmRetry(context: Context, key: String, lat: Double, lon: Double, sizeKm: Double) {
+            enqueueInternal(
+                context = context,
+                key = key,
+                lat = lat,
+                lon = lon,
+                sizeKm = sizeKm,
+                topo = false,
+                osmRetry = true,
+            )
+        }
+
+        internal fun shouldRetryMissingOsm(
+            ready: Boolean,
+            hasDem: Boolean,
+            hasOsm: Boolean,
+            hasTopo: Boolean,
+        ): Boolean = ready && hasDem && !hasOsm && !hasTopo
+
+        const val MIN_OSM_RETRY_BACKOFF_MS = 60_000L
+        const val RETRY_NOT_ALLOWED = -1L
+        const val RETRY_BACKOFF_WAIT_MS = -2L
+        private val osmRetryClaimAttempt = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Claims the single per-process retry slot. [previousAttemptMs] is the
+         * timestamp of a retry already scheduled during this process (0 for none).
+         * Returns the allowed enqueue time, or a negative sentinel.
+         */
+        internal fun tryClaimOsmRetry(
+            previousAttemptMs: Long,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Long {
+            if (previousAttemptMs > 0L) return RETRY_NOT_ALLOWED
+            if (!osmRetryClaimAttempt.compareAndSet(false, true)) return RETRY_NOT_ALLOWED
+            val elapsed = nowMs - previousAttemptMs
+            return if (elapsed < MIN_OSM_RETRY_BACKOFF_MS) RETRY_BACKOFF_WAIT_MS else nowMs
+        }
+
         private fun enqueueInternal(
-            context: Context, key: String, lat: Double, lon: Double, sizeKm: Double, topo: Boolean,
+            context: Context,
+            key: String,
+            lat: Double,
+            lon: Double,
+            sizeKm: Double,
+            topo: Boolean,
+            osmRetry: Boolean = false,
         ) {
             // Отменяем ВСЕ предыдущие задачи — одна загрузка за раз
             // (иначе два Worker долбят источник одновременно → 429).
@@ -962,6 +1045,7 @@ class MapDownloader(
                 .putInt(EXTRA_ZMIN, TileStore.DEFAULT_DEM_ZOOMS.first)
                 .putInt(EXTRA_ZMAX, TileStore.DEFAULT_DEM_ZOOMS.last)
                 .putBoolean(EXTRA_TOPO, topo)
+                .putBoolean(EXTRA_OSM_RETRY, osmRetry)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 workName(key),
