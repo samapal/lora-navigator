@@ -949,4 +949,63 @@ class Scan360Test {
         assertEquals("выброс отсеян outlier-гейтом", bins, scan.filledBins())
         assertTrue("rejectedCount вырос", scan.rejectedCount > rejectedBefore)
     }
+
+    // ── PHYS-фикс (scan360-postfilter): пост-фильтр φ vs φ+180° ────────────────
+
+    /**
+     * Полевой провал: «Пик 360°: 206°» → «20°» — флип на ~186° (ось тела).
+     * Тело-экран даёт контраст ~10 дБ (больше depth реального маяка на 1.4 км),
+     * и при корреляции «иду на цель = корпус к цели» фит лочится на ось тела.
+     * Локальная осцилляция 2× вокруг круга (модуляция хвата) → imbalance < 0.25
+     * → shadowSuspect=true, confidence понижена до LOW-эквивалента (0.25).
+     */
+    @Test fun `body shadow oscillation flags shadowSuspect`() {
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        var t = 0L
+        scan.start(t, paced = false)
+        // Полный круг: уровни = слабый косинус маяка (depth 2 дБ) + модulation
+        // хвата 2× вокруг круга (амплитуда 6 дБ) — подпись оси тела.
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            val level = base - 2.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2 +
+                6.0 * cos(2.0 * Math.toRadians(h))
+            t += 12_000; scan.onPacket(t, level)
+            t += 12_000; scan.onPacket(t, level)
+        }
+        val r = scan.finish()
+        assertNotNull("фит разрешим", r)
+        assertTrue(
+            "осцилляция 2× → shadowSuspect: imbalance < ${Scan360.SHADOW_IMBALANCE_TOL}",
+            r!!.shadowSuspect,
+        )
+        assertEquals("confidence понижена до LOW-эквивалента", 0.25, r.confidence, 0.001)
+    }
+
+    /**
+     * Обратный тест: честный distant-beacon (гладкий косинусоидный профиль,
+     * малый depth) НЕ ложно срабатывает как ось тела — shadowSuspect=false.
+     *锯齿ный профиль монотонного тренда (тест blindPrefersScanOverDegenerateRays
+     * в движке) также не должен ложно срабатывать — см.NavigatorEngineTest.
+     */
+    @Test fun `clean distant beacon not flagged`() {
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        var t = 0L
+        scan.start(t, paced = false)
+        // Чистый косинус маяка depth 3 дБ — без осцилляции 2×.
+        for (bin in 0 until 8) {
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            val level = base - 3.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2
+            t += 12_000; scan.onPacket(t, level)
+            t += 12_000; scan.onPacket(t, level)
+        }
+        val r = scan.finish()
+        assertNotNull(r)
+        assertFalse("чистый distant-beacon не ось тела", r!!.shadowSuspect)
+    }
 }

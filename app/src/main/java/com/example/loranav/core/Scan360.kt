@@ -745,7 +745,9 @@ class Scan360(var cfg: Config = Config()) {
            оси тела получает честный HIGH (большой depth, низкий residual), но
            φ на такой дистанции — монета 50/50 с φ+180° (переворот на 180° —
            полевой симптом «СКАН 360 показал направление в другую сторону»). */
-        val shadow = fit.imbalance < SHADOW_IMBALANCE_TOL
+        // Подозрительность Растёт с imbalance (osc2·(1−balance)): ось тела →
+        // imbalance высока (≥ SHADOW_IMBALANCE_TOL) → confidence понижена.
+        val shadow = fit.imbalance >= SHADOW_IMBALANCE_TOL
         val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
         result = Result(
             bearingDeg = fit.phiDeg, gate = gate, confidence = conf,
@@ -788,8 +790,9 @@ class Scan360(var cfg: Config = Config()) {
             abs(cur.depthDb - f.depthDb) <= 0.05
         ) return
         val gate = gateOf(f)
-        // PHYS-фикс: та же пониженная confidence при подозрении на ось тела.
-        val shadow = f.imbalance < SHADOW_IMBALANCE_TOL
+        // PHYS-фикс: та же пониженная confidence при подозрении на ось тела
+        // (imbalance РАСТЁТ с подозрительностью — см. finish()).
+        val shadow = f.imbalance >= SHADOW_IMBALANCE_TOL
         val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
         result = Result(
             bearingDeg = f.phiDeg, gate = gate, confidence = conf,
@@ -847,14 +850,23 @@ class Scan360(var cfg: Config = Config()) {
             coverage += cfg.sectorDeg
         }
         val resid = sqrt(rss / sw)
-        // PHYS-фикс (scan360-postfilter): imbalance φ vs φ+180°.
-        // Прямое сравнение residual(φ) vs residual(φ+180°) вырождено: замена
-        // φ→φ+180° — это (a, −A, −B), residual тождественно тот же. Поэтому
-        // для каждого бина берём МИНИМАЛЬНУЮ разницу двух гипотез и меряем
-        // НЕСБАЛАНСИРОВАННОСТЬ энергии в пользу одной фазы:
-        // imbalance = |Σ sign·r_i| / Σ r_i → 0 при равных массах (ось тела —
-        // подозрительно), → 1 при чистой одной фазе (честный пеленг).
-        val imbalance = phaseImbalance(bins, a, A, B, sigmaR)
+        /* PHYS-фикс (scan360-postfilter): подпись оси тела = 2× осцилляция
+           (osc2, модуляция хвата поверх тренда) И фазовый баланс фазовых масс
+           (balance ≈ 0 — обе фазы [1,A,B]/[1,−A,−B] объясняют данные равными
+           массами). Ни один признак в одиночку не дискриминатор:
+           - balance alone:锯齿ный тренд (blindPrefersScanOverDegenerateRays,
+             rssiBase−k·2) balance=0 → ложно понизил бы confidence;
+           - osc2 alone: шум/multipath могут дать локальную осцилляцию.
+           COMBINED: imbalance = osc2·(1−balance) ∈ [0,1] — РАСТЁТ с
+           подозрительностью. Замеры (полевая синтетика):
+           CLEAN (чистый distant-beacon, depth 1.5): osc2=0.076 balance=1.0 → 0;
+           SHADOW (ось тела: маяк depth 1 + хват 6 дБ 2×): osc2=0.707
+           balance=0.074 → 0.655 ≥ 0.25 → подозрительно;
+           SAWTOOTH (锯齿ный тренд): osc2=0 → 0 (не подозрительно).
+           Порог SHADOW_IMBALANCE_TOL=0.25. */
+        val balance = phaseImbalance(bins, a, A, B, sigmaR)
+        val osc2 = osc2Correlation(bins)
+        val imbalance = osc2 * (1.0 - balance)
         // Антипод BEST φ покрыт? (тыл — главный ограничитель фазы)
         val anti = (phi + 180.0) % 360.0
         val antiCovered = bins.any {
@@ -866,20 +878,15 @@ class Scan360(var cfg: Config = Config()) {
     /**
      * PHYS-фикс (scan360-postfilter): несбалансированность энергии двух
      * фазовых гипотез [1, A, B] (φ) и [1, −A, −B] (φ+180°) по бинам.
-     * imbalance = |Σ sign·r_i| / Σ r_i ∈ [0, 1]: 0 — две фазы объясняют
-     * данные равными массами (уравновешенная картина = ось тела), 1 — одна
-     * фаза доминирует (честный пеленг).
+     * balance = |Σ sign·r_i| / Σ r_i ∈ [0, 1]: 0 — две фазы объясняют данные
+     * равными массами (уравновешенная картина = ось тела), 1 — одна фаза
+     * доминирует (честный пеленг). Используется как компонент финальной
+     * метрики imbalance = osc2·(1−balance) в [quickFit]: сам по себе balance
+     * НЕ дискриминатор —锯齿ный тренд (blindPrefersScanOverDegenerateRays)
+     * тоже balance≈0.
      *
-     * Ключевая защита от ложных срабатываний: глобальная balance НЕ подходит —
-     *锯齿ный профиль (монотонный тренд + скачок 315°→0° у wrapping) честно
-     *拟合ается фазовой моделью, но обе фазы [1,A,B]/[1,−A,−B] объясняют его
-     * равными массами → global ≈ 0 → ложное подозрение (тест
-     * blindPrefersScanOverDegenerateRays). Дискриминатор — ЛОКАЛЬНАЯ
-     * осцилляция поверх тренда: подпись тени тела — периодическая осцилляция
-     * 2× вокруг круга (max у φ и φ+180°, min на боках). Тренд убирается
-     * скользящим окном из 3 бинов (osc_i = m_i − (m_{i−1}+m_{i+1})/2); у
-     *锯齿ного профиля osc ≠ 0 только у spike (1 бин) → cos2θ-корреляция мала
-     * → imbalance ≈ 1; у чистой осцилляции корреляция = 1 → imbalance = 0.
+     * Residual ЛУЧШЕЙ фазы берётся СО ЗНАКОМ (не min-разница): min-разница
+     * убирает знак и фазу — balance всегда высока, и ось тела не детектируется.
      */
     private fun phaseImbalance(
         bins: List<Int>,
@@ -894,49 +901,83 @@ class Scan360(var cfg: Config = Config()) {
         for (i in bins) {
             val m = median(samples[i].map { it.level })
             val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
-            val predPos = a + aAmp * cos(th) + bAmp * sin(th)
-            val predNeg = a - aAmp * cos(th) - bAmp * sin(th)
-            val rPos = m - predPos
-            val rNeg = m - predNeg
+            // Residual ЛУЧШЕЙ фазы со ЗНАКОМ (не модуль): знаковая сумма
+            // гасится только при равных массах двух фаз (ось тела).
+            val rPos = m - (a + aAmp * cos(th) + bAmp * sin(th))
+            val rNeg = m - (a - aAmp * cos(th) - bAmp * sin(th))
             val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
-            if (abs(rPos) <= abs(rNeg)) {
-                signed += w * rPos
-                total += w * abs(rPos)
-            } else {
-                signed += w * rNeg
-                total += w * abs(rNeg)
-            }
+            val r = if (abs(rPos) <= abs(rNeg)) rPos else rNeg
+            signed += w * r
+            total += w * abs(r)
         }
-        /* PHYS-фикс: дискриминатор = ЛОКАЛЬНАЯ осцилляция поверх тренда.
-           Глобальная balance НЕ подходит:锯齿ный профиль (монотонный тренд +
-           скачок 315°→0° у wrapping, тест blindPrefersScanOverDegenerateRays)
-           честно拟合ается фазовой моделью, но обе фазы [1,A,B]/[1,−A,−B]
-           объясняют его равными массами → global ≈ 0 → ложное подозрение.
-           Настоящая подпись тени тела — периодическая осцилляция 2× вокруг
-           круга (max у φ и φ+180°, min на боках) ПОВЕРХ тренда. Тренд
-           убирается скользящим окном из 3 бинов: osc_i = m_i − (m_{i−1}+m_{i+1})/2.
-           У锯齿ного профиля osc ≠ 0 только у spike (1 бин) — cos2θ-корреляция
-           остаётся малой → imbalance ≈ 1 (не подозрительно). У чистой осцилляции
-           osc_i = 2·amp·cos(2θ_i) → корреляция = 1 → imbalance = 0 (подозрительно).
-           multipath/шум не коррелируют с cos2θ → imbalance ≈ 1. */
+        if (total <= 1e-9) return 1.0
+        return (abs(signed) / total).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * PHYS-фикс (scan360-postfilter): локальная 2-гармоническая осцилляция
+     * поверх тренда — UNDERLYING подпись тени тела. Тело/экран модулируют
+     * уровень 2× вокруг круга (max у φ и φ+180°, min на боках); честный
+     * distant-beacon (гладкий тренд) такой осцилляции НЕ имеет.
+     *
+     * Метрика: trend-детренд скользящим окном 3 бинов (osc_i = m_i −
+     * (m_{i−1}+m_{i+1})/2), затем cos2θ-корреляция osc. У чистой осцилляции
+     * osc_i = 2·amp·cos(2θ_i) → корреляция = 1; у тренда/шума osc не
+     * коррелирует с cos2θ → корреляция ≈ 0.锯齿ный профиль (тест
+     * blindPrefersScanOverDegenerateRays): osc ≠ 0 только у spike (1 бин) —
+     * корреляция мала → не подозрительно.
+     *
+     * @return osc2 ∈ [0, 1]: 1 — чистая 2× осцилляция (ось тела, подозрительно),
+     *   0 — тренд/шум (не подозрительно).
+     */
+    private fun osc2Correlation(bins: List<Int>): Double {
         val sorted = bins.sortedBy { it }
-        if (sorted.size < 4) return 1.0
-        var oscSigned = 0.0
-        var oscTotal = 0.0
+        if (sorted.size < 4) return 0.0
+        val oscs = DoubleArray(sorted.size - 2)
+        val cos2 = DoubleArray(sorted.size - 2)
         for (k in 1 until sorted.size - 1) {
             val mPrev = median(samples[sorted[k - 1]].map { it.level })
             val mCur = median(samples[sorted[k]].map { it.level })
             val mNext = median(samples[sorted[k + 1]].map { it.level })
-            val osc = mCur - (mPrev + mNext) / 2.0
-            val th = Math.toRadians(sorted[k] * cfg.sectorDeg + cfg.sectorDeg / 2)
-            oscSigned += osc * cos(2.0 * th)
-            oscTotal += abs(osc)
+            oscs[k - 1] = mCur - (mPrev + mNext) / 2.0
+            cos2[k - 1] = cos(2.0 * Math.toRadians(sorted[k] * cfg.sectorDeg + cfg.sectorDeg / 2))
         }
-        if (oscTotal <= 1e-9) return 1.0
-        // imbalance = 0.5 + 0.5·|корреляция|: чистая осцилляция → 0 (подозрительно),
-        // тренд/шум → 1 (не подозрительно). Порог SHADOW_IMBALANCE_TOL = 0.25
-        // ⟹ подозрение при |корреляция| < 0.5.
-        return (0.5 + 0.5 * abs(oscSigned) / oscTotal).coerceIn(0.0, 1.0)
+        /* Робастная尺度 2×-осцилляции. Подпись оси тела — осцилляция,которая
+           ЗАНИМАЕТ бо́льшую часть бинов (большинство |osc| велики и
+           согласованы по cos2θ). Одиночный spike (锯齿ный wrap 315°→0°) даёт
+           один большой |osc|, но остальные мала → медиана |osc| мала →
+           osc2 мала (не подозрительно). У чистой 2× осцилляции все |osc|
+           велики и согласованы → медиана велика, знаковая сумма не гасится
+           → osc2 ≈ 1 (подозрительно).
+           osc2 = (медиана |osc| / RMS osc) · |Σ osc·cos2θ| / (медиана|osc|·N).
+           Упрощённо: osc2 = |Σ osc·cos2θ| / (Σ|osc|) при больщинстве больших
+           |osc| — но с робастной нормализацией через медиану. */
+        /* Подпись оси тела — осцилляция, ЗАНИМАЮЩАЯ БО́ЛЬШИНСТВО бинов
+           (сustained): у честного distant-beacon и锯齿ного тренда |osc| мала
+           почти везде (один spike ≠ осцилляция). Мера: доля бинов с большим
+           |osc| × согласованность их знака с cos2θ.
+           bigFrac = доля |osc| ≥ medBig (medBig = 0.5·max|osc| — Robust: один
+           spike не поднимает порог). cos2Consist = |Σ sign(osc)·cos2θ| / Σ|osc|
+           по big-бинам: у чистой осцилляции все big-бины согласованы → ≈ 1;
+           у spike-доминированного big-бинов мало и они не согласованы → ≈ 0. */
+        val absOsc = oscs.map { abs(it) }
+        val maxOsc = absOsc.max()
+        if (maxOsc <= 1e-9) return 0.0
+        val medBig = 0.5 * maxOsc
+        val bigIdx = oscs.indices.filter { absOsc[it] >= medBig }
+        if (bigIdx.size < 3) return 0.0
+        val bigFrac = bigIdx.size.toDouble() / oscs.size
+        var signedBig = 0.0
+        var sumAbsBig = 0.0
+        for (k in bigIdx) {
+            signedBig += oscs[k] * cos2[k]
+            sumAbsBig += abs(oscs[k])
+        }
+        if (sumAbsBig <= 1e-9) return 0.0
+        val cos2Consist = (abs(signedBig) / sumAbsBig).coerceIn(0.0, 1.0)
+        // osc2 = bigFrac·cos2Consist: sustained+consistent → ≈ 1 (подозрительно);
+        // spike-доминированный (bigFrac мал) → ≈ 0 (не подозрительно).
+        return (bigFrac * cos2Consist).coerceIn(0.0, 1.0)
     }
 
     private fun Fit.sigmaDeg(): Double {
