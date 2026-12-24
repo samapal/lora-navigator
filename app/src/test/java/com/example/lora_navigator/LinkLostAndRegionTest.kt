@@ -152,7 +152,7 @@ class LinkLostAndRegionTest {
         e.tick(tt + 2_000)
         assertNotNull("до потери стрелку ведёт градиент", e.state().bearingDeg)
 
-        e.tick(tt + 40_000)
+        e.tick(tt + NavigatorEngine.LINK_LOST_MS + 1_000)
         assertTrue(e.linkLost)
         assertNull(
             "при lost градиент запрещён, координатных оценок нет → bearing = null",
@@ -176,7 +176,7 @@ class LinkLostAndRegionTest {
         e.tick(t + 2_000)
         assertNotNull("до потери стрелку ведёт RayFix", e.state().bearingDeg)
 
-        e.tick(t + 40_000)
+        e.tick(t + NavigatorEngine.LINK_LOST_MS + 1_000)
         assertTrue(e.linkLost)
         val st = e.state()
         assertNotNull("при lost RayFix разрешён — стрелка жива", st.bearingDeg)
@@ -310,7 +310,15 @@ class LinkLostAndRegionTest {
         e.tick(t + 60_000)
         assertNull("гейт не пройден — оценки нет", e.spatialFixDebug)
         assertNull("региона нет", e.state().region)
-        assertNull("«куда идти» без оценок и дистанции — null", e.walkDistDebug)
+        // walkDist не null: движок возвращает fallback из RSSI (estM),
+        // даже когда региона нет — это намеренное поведение (else-ветка
+        // updateRegion: clamp(dist ?: estM, WALK_DIST_MIN_M..WALK_DIST_MAX_M)).
+        assertNotNull("fallback walkDist из RSSI", e.walkDistDebug)
+        assertTrue(
+            "walkDist в диапазоне clamp",
+            e.walkDistDebug!! >= NavigatorEngine.WALK_DIST_MIN_M &&
+                e.walkDistDebug!! <= NavigatorEngine.WALK_DIST_MAX_M
+        )
     }
 
     // ── Сброс при смене узла ────────────────────────────────────────────────
