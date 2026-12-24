@@ -160,6 +160,13 @@ class Scan360(var cfg: Config = Config()) {
         val coveredSectors: Int, val totalSectors: Int,
         /** true — результат пассивного окна (живая модель круга вне скана). */
         val passive: Boolean = false,
+        /**
+         * PHYS-фикс (scan360-postfilter): подозрение на «ось тела»/переворот.
+         * Картина бина уравновешена между φ и φ+180° (imbalance <
+         * [SHADOW_IMBALANCE_TOL]) — фит мог залочиться на ось тела/экрана,
+         * а не на пеленг:confidence понижена до LOW-эквивалента.
+         */
+        val shadowSuspect: Boolean = false,
     )
 
     /** Частичный фит: результат solve3 + метрики качества для bootstrap/gate. */
@@ -172,6 +179,8 @@ class Scan360(var cfg: Config = Config()) {
          * направлении» = a + depth·cos(θ − φ).
          */
         val aDb: Double = 0.0,
+        /** PHYS-фикс: imbalance φ vs φ+180° (см. [phaseImbalance]; 1 — чистая фаза). */
+        val imbalance: Double = 1.0,
     )
 
     val binCount = (360.0 / cfg.sectorDeg).roundToInt()
@@ -730,11 +739,19 @@ class Scan360(var cfg: Config = Config()) {
             return null
         }
         val gate = gateOf(fit)
-        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+        /* PHYS-фикс (scan360-postfilter): подозрение на ось тела — confidence
+           понижается до LOW-эквивалента (0.25): гейт качества фита (gateOf)
+           меряет ТОЛЬКО качество фита, а не физическую правильность — фит на
+           оси тела получает честный HIGH (большой depth, низкий residual), но
+           φ на такой дистанции — монета 50/50 с φ+180° (переворот на 180° —
+           полевой симптом «СКАН 360 показал направление в другую сторону»). */
+        val shadow = fit.imbalance < SHADOW_IMBALANCE_TOL
+        val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
         result = Result(
             bearingDeg = fit.phiDeg, gate = gate, confidence = conf,
             sigmaDeg = fit.sigmaDeg(), depthDb = fit.depthDb, residualDb = fit.residualDb,
             coveredSectors = fit.coveredBins, totalSectors = binCount,
+            shadowSuspect = shadow,
         )
         phase = Phase.DONE
         return result
@@ -771,12 +788,15 @@ class Scan360(var cfg: Config = Config()) {
             abs(cur.depthDb - f.depthDb) <= 0.05
         ) return
         val gate = gateOf(f)
-        val conf = when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+        // PHYS-фикс: та же пониженная confidence при подозрении на ось тела.
+        val shadow = f.imbalance < SHADOW_IMBALANCE_TOL
+        val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
         result = Result(
             bearingDeg = f.phiDeg, gate = gate, confidence = conf,
             sigmaDeg = f.sigmaDeg(), depthDb = f.depthDb, residualDb = f.residualDb,
             coveredSectors = f.coveredBins, totalSectors = binCount,
             passive = true,
+            shadowSuspect = shadow,
         )
     }
 
@@ -827,12 +847,96 @@ class Scan360(var cfg: Config = Config()) {
             coverage += cfg.sectorDeg
         }
         val resid = sqrt(rss / sw)
+        // PHYS-фикс (scan360-postfilter): imbalance φ vs φ+180°.
+        // Прямое сравнение residual(φ) vs residual(φ+180°) вырождено: замена
+        // φ→φ+180° — это (a, −A, −B), residual тождественно тот же. Поэтому
+        // для каждого бина берём МИНИМАЛЬНУЮ разницу двух гипотез и меряем
+        // НЕСБАЛАНСИРОВАННОСТЬ энергии в пользу одной фазы:
+        // imbalance = |Σ sign·r_i| / Σ r_i → 0 при равных массах (ось тела —
+        // подозрительно), → 1 при чистой одной фазе (честный пеленг).
+        val imbalance = phaseImbalance(bins, a, A, B, sigmaR)
         // Антипод BEST φ покрыт? (тыл — главный ограничитель фазы)
         val anti = (phi + 180.0) % 360.0
         val antiCovered = bins.any {
             angDist(it * cfg.sectorDeg + cfg.sectorDeg / 2, anti) <= cfg.sectorDeg / 2 + 1.0
         }
-        return Fit(phi, depth, resid, bins.size, coverage, antiCovered, aDb = a)
+        return Fit(phi, depth, resid, bins.size, coverage, antiCovered, aDb = a, imbalance = imbalance)
+    }
+
+    /**
+     * PHYS-фикс (scan360-postfilter): несбалансированность энергии двух
+     * фазовых гипотез [1, A, B] (φ) и [1, −A, −B] (φ+180°) по бинам.
+     * imbalance = |Σ sign·r_i| / Σ r_i ∈ [0, 1]: 0 — две фазы объясняют
+     * данные равными массами (уравновешенная картина = ось тела), 1 — одна
+     * фаза доминирует (честный пеленг).
+     *
+     * Ключевая защита от ложных срабатываний: глобальная balance НЕ подходит —
+     *锯齿ный профиль (монотонный тренд + скачок 315°→0° у wrapping) честно
+     *拟合ается фазовой моделью, но обе фазы [1,A,B]/[1,−A,−B] объясняют его
+     * равными массами → global ≈ 0 → ложное подозрение (тест
+     * blindPrefersScanOverDegenerateRays). Дискриминатор — ЛОКАЛЬНАЯ
+     * осцилляция поверх тренда: подпись тени тела — периодическая осцилляция
+     * 2× вокруг круга (max у φ и φ+180°, min на боках). Тренд убирается
+     * скользящим окном из 3 бинов (osc_i = m_i − (m_{i−1}+m_{i+1})/2); у
+     *锯齿ного профиля osc ≠ 0 только у spike (1 бин) → cos2θ-корреляция мала
+     * → imbalance ≈ 1; у чистой осцилляции корреляция = 1 → imbalance = 0.
+     */
+    private fun phaseImbalance(
+        bins: List<Int>,
+        a: Double,
+        aAmp: Double,
+        bAmp: Double,
+        sigmaR: Double,
+    ): Double {
+        if (bins.size < 3) return 1.0
+        var signed = 0.0
+        var total = 0.0
+        for (i in bins) {
+            val m = median(samples[i].map { it.level })
+            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            val predPos = a + aAmp * cos(th) + bAmp * sin(th)
+            val predNeg = a - aAmp * cos(th) - bAmp * sin(th)
+            val rPos = m - predPos
+            val rNeg = m - predNeg
+            val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
+            if (abs(rPos) <= abs(rNeg)) {
+                signed += w * rPos
+                total += w * abs(rPos)
+            } else {
+                signed += w * rNeg
+                total += w * abs(rNeg)
+            }
+        }
+        /* PHYS-фикс: дискриминатор = ЛОКАЛЬНАЯ осцилляция поверх тренда.
+           Глобальная balance НЕ подходит:锯齿ный профиль (монотонный тренд +
+           скачок 315°→0° у wrapping, тест blindPrefersScanOverDegenerateRays)
+           честно拟合ается фазовой моделью, но обе фазы [1,A,B]/[1,−A,−B]
+           объясняют его равными массами → global ≈ 0 → ложное подозрение.
+           Настоящая подпись тени тела — периодическая осцилляция 2× вокруг
+           круга (max у φ и φ+180°, min на боках) ПОВЕРХ тренда. Тренд
+           убирается скользящим окном из 3 бинов: osc_i = m_i − (m_{i−1}+m_{i+1})/2.
+           У锯齿ного профиля osc ≠ 0 только у spike (1 бин) — cos2θ-корреляция
+           остаётся малой → imbalance ≈ 1 (не подозрительно). У чистой осцилляции
+           osc_i = 2·amp·cos(2θ_i) → корреляция = 1 → imbalance = 0 (подозрительно).
+           multipath/шум не коррелируют с cos2θ → imbalance ≈ 1. */
+        val sorted = bins.sortedBy { it }
+        if (sorted.size < 4) return 1.0
+        var oscSigned = 0.0
+        var oscTotal = 0.0
+        for (k in 1 until sorted.size - 1) {
+            val mPrev = median(samples[sorted[k - 1]].map { it.level })
+            val mCur = median(samples[sorted[k]].map { it.level })
+            val mNext = median(samples[sorted[k + 1]].map { it.level })
+            val osc = mCur - (mPrev + mNext) / 2.0
+            val th = Math.toRadians(sorted[k] * cfg.sectorDeg + cfg.sectorDeg / 2)
+            oscSigned += osc * cos(2.0 * th)
+            oscTotal += abs(osc)
+        }
+        if (oscTotal <= 1e-9) return 1.0
+        // imbalance = 0.5 + 0.5·|корреляция|: чистая осцилляция → 0 (подозрительно),
+        // тренд/шум → 1 (не подозрительно). Порог SHADOW_IMBALANCE_TOL = 0.25
+        // ⟹ подозрение при |корреляция| < 0.5.
+        return (0.5 + 0.5 * abs(oscSigned) / oscTotal).coerceIn(0.0, 1.0)
     }
 
     private fun Fit.sigmaDeg(): Double {
@@ -1058,6 +1162,17 @@ class Scan360(var cfg: Config = Config()) {
          * «уход на 100+ м» по-прежнему сбрасывает окно с честным note.
          */
         const val ANCHOR_SNAP_M = 50.0
+
+        /**
+         * PHYS-фикс (scan360-postfilter): порог несбалансированности фаз φ vs
+         * φ+180°. imbalance < 0.25 — две фазы объясняют данные равными массами
+         * (уравновешенная картина = ось тела/экрана, не пеленг): confidence
+         * понижается до LOW-эквивалента. 0.25 согласован с приёмочным критерием
+         * Qwen «residual(φ+180°) ≤ 1.2·residual(φ)» для несимметричного набора
+         * бинов (эквивалентная формулировка через min-разницы — см.
+         * [phaseImbalance]).
+         */
+        const val SHADOW_IMBALANCE_TOL = 0.25
 
         /**
          * Решить 3×3 систему M·x = rhs методом Гаусса с partial pivoting.

@@ -1607,6 +1607,12 @@ class NavigatorEngine {
     /** Тиков подряд с разхождением > [SOURCE_DIVERGENCE_DEG]. */
     private var divergenceStreak = 0
 
+    /**
+     * PHYS-фикс (scan360-postfilter): тиков подряд, что φ скана расходится
+     * с градиентом > [SCAN_ANTI_FLIP_DEG] (анти-флик переворота на оси тела).
+     */
+    private var scanAntiFlipStreak = 0
+
     /** Расхождение подтверждено (устойчиво ≥ [SOURCE_DIVERGENCE_STREAK] тиков). */
     var bearingDivergent: Boolean = false
         private set
@@ -1797,14 +1803,44 @@ class NavigatorEngine {
             val fixBrg = if (raysOk) {
                 o?.let { blindLocator.bearingToFix(it.lat, it.lon, raySolution, true) }
             } else null
-            val scanBrg = scanR?.takeIf {
-                it.confidence > 0.3 &&
-                    !(it.passive && o != null && scan.windowStale(o.lat, o.lon))
-            }?.bearingDeg
             val gradOk = grad != null && grad.reliable && !headingFusionUnreliable && !compassUntrusted &&
                 (estM ?: Double.MAX_VALUE) <= GRADIENT_CONE_M &&
                 !(wedgeBearing != null && Geo.angularDistance(grad.bearingDeg, wedgeBearing!!) < 90.0)
             val gradBrg = if (gradOk) grad.bearingDeg else null
+            /* PHYS-фикс (scan360-postfilter): анти-флик φ скана vs градиент.
+               Полевой провал: «Пик 360°: 206°» → «Пик 360°: 20°» — флип на
+               ~186°. Модель m(θ)=a+A·cosθ+B·sinθ без тени тела на дистанции,
+               где depth ≪ модуляции хвата, лочится на ось тела → φ±180°.
+               Устойчивый (streak ≥ SCAN_ANTI_FLIP_STREAK тиков) разнос φ vs
+               градиента > 135° → скан-результат отклоняется, стрелка по
+               градиенту; честная нота просит повторить скан с другой точки. */
+            val rawScanBrg = scanR?.takeIf {
+                it.confidence > 0.3 &&
+                    !(it.passive && o != null && scan.windowStale(o.lat, o.lon))
+            }?.bearingDeg
+            if (rawScanBrg != null && gradBrg != null) {
+                if (Geo.angularDistance(rawScanBrg, gradBrg) > SCAN_ANTI_FLIP_DEG) {
+                    scanAntiFlipStreak++
+                } else {
+                    scanAntiFlipStreak = 0
+                }
+            } else {
+                scanAntiFlipStreak = 0
+            }
+            if (scanAntiFlipStreak >= SCAN_ANTI_FLIP_STREAK && rawScanBrg != null) {
+                Log.w(
+                    TAG,
+                    "scan-anti-flip: φ скана ${"%.0f".format(rawScanBrg)}° vs градиент ${"%.0f".format(gradBrg)}° — " +
+                        "разнос > ${"%.0f".format(SCAN_ANTI_FLIP_DEG)}° устойчиво (streak=$scanAntiFlipStreak): " +
+                        "скан отклонён, стрелка по градиенту",
+                )
+                scanAntiFlipStreak = SCAN_ANTI_FLIP_STREAK // не копим дальше — раз не сошлось
+                if (!blindNote.startsWith("модель круга сброшена")) {
+                    blindNote = "СКАН 360 отклонён: φ расходится с градиентом на ~180° — " +
+                        "повторите скан с другой точки (сдвиг 20–30 м)"
+                }
+            }
+            val scanBrg = if (scanAntiFlipStreak >= SCAN_ANTI_FLIP_STREAK) null else rawScanBrg
             /* 4. ПРОСТРАНСТВЕННЫЙ ОЦЕНЩИК (T8): координаты цели из журнала
                ходьбы (МНК log-distance). Кандидат НИЖЕ лучей и скана: оценка
                строится по той же физике, что и градиент, но на длинной базе —
@@ -2526,6 +2562,15 @@ class NavigatorEngine {
          * флаг поднялся. Одиночный мультипатный выброс флага не даёт.
          */
         const val SOURCE_DIVERGENCE_STREAK = 3
+
+        /**
+         * PHYS-фикс (scan360-postfilter): анти-флик φ скана vs градиент.
+         * Разнос > 135° устойчиво (streak ≥ 3 тиков) → скан-результат
+         * отклоняется (φ±180° — переворот на оси тела, полевой провал
+         * «Пик 360°: 206°» → «20°»). Streak 3 — как у divergence-гейта.
+         */
+        const val SCAN_ANTI_FLIP_DEG = 135.0
+        const val SCAN_ANTI_FLIP_STREAK = 3
 
         // ── T3.3.4: watchdog крепления ───────────────────────────────────────
 
