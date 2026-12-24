@@ -244,6 +244,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // C2: регистрация сенсора — в сервисе; здесь только диагностика кадров.
         frameDiagStart()
+        // P3: единственный допустимый триггер — возвращение Activity на экран.
+        // Повтор не выполняется при каждом regionsJson()/onRegionList и не чаще
+        // одного раза за процесс благодаря one-shot slot в MapDownloader.
+        schedulePoliteOsmRetryIfNeeded()
         /* Разрешение на точную геолокацию обычно выдают в системном диалоге /
            настройках, НЕ перезапуская приложение. Без этой проверки сервис
            оставался бы подписан без GPS весь сеанс: здесь переподнимаем
@@ -896,10 +900,13 @@ class MainActivity : AppCompatActivity() {
      */
     private fun regionsJson(): String {
         val store = TileStore(this)
+        // P3: повтор принадлежит списку регионов, а не его сериализации для JS.
+        // Намеренно не вызываем side-effecting enqueue из тела формирования JSON,
+        // чтобы каждый путь к onRegionList не мог поставить повторную работу.
+        val regions = store.listRegions()
         val arr = JSONArray()
         var totalBytes = 0L
-        store.listRegions().forEach { r ->
-            maybeEnqueuePoliteOsmRetry(store, r)
+        regions.forEach { r ->
             val bytes = store.dirSizeBytes(r.key)
             totalBytes += bytes
             arr.put(JSONObject().apply {
@@ -955,32 +962,47 @@ class MainActivity : AppCompatActivity() {
      * REPLACE и наблюдатель прогресса. Если Overpass снова недоступен, готовый
      * регион остаётся валидным, а P2-бейдж показывает отсутствие OSM.
      */
-    private fun maybeEnqueuePoliteOsmRetry(store: TileStore, region: TileStore.Region) {
-        if (!MapsFeature.isEnabled(this)) return
-        if (!MapDownloader.shouldRetryMissingOsm(
-                ready = region.ready,
-                hasDem = region.hasDemAny,
-                hasOsm = region.hasOsm,
-                hasTopo = store.hasTopo(region.key),
+    /**
+     * P3 запускается от жизненного цикла Activity, а не от сериализации
+     * regionsJson(). Отложенный вызов не блокирует первый ответ списка и не
+     * открывает второй слот: one-shot защита находится внутри MapDownloader.
+     */
+    private fun schedulePoliteOsmRetryIfNeeded() {
+        val store = TileStore(this)
+        val candidates = store.listRegions().filter {
+            MapDownloader.shouldRetryMissingOsm(
+                ready = it.ready,
+                hasDem = it.hasDemAny,
+                hasOsm = it.hasOsm,
+                hasTopo = store.hasTopo(it.key),
             )
-        ) return
-
-        val activeTask = runCatching {
-            WorkManager.getInstance(this)
-                .getWorkInfosByTag(MapDownloader.regionTag(region.key))
-                .get()
-                .any { !it.state.isFinished }
-        }.getOrDefault(false)
-        if (activeTask) return
-
-        val allowedAt = MapDownloader.tryClaimOsmRetry(osmRetryLastAttemptMs)
-        if (allowedAt < 0L) return
-        osmRetryLastAttemptMs = allowedAt
-        runCatching {
-            MapDownloader.enqueueOsmRetry(this, region.key, region.lat0, region.lon0, region.sizeKm)
-            Log.i(TAG, "maps: P3 единичный вежливый повтор OSM для ${region.key}")
-        }.onFailure {
-            Log.w(TAG, "maps: P3 повтор OSM не поставлен: ${it.message}")
+        }
+        if (candidates.isEmpty()) return
+        lifecycleScope.launch {
+            val candidate = candidates.firstOrNull { region ->
+                val activeTask = runCatching {
+                    WorkManager.getInstance(this@MainActivity)
+                        .getWorkInfosByTag(MapDownloader.regionTag(region.key))
+                        .get()
+                        .any { !it.state.isFinished }
+                }.getOrDefault(false)
+                !activeTask
+            } ?: return@launch
+            val allowedAt = MapDownloader.tryClaimOsmRetry(osmRetryLastAttemptMs)
+            if (allowedAt < 0L) return@launch
+            osmRetryLastAttemptMs = allowedAt
+            runCatching {
+                MapDownloader.enqueueOsmRetry(
+                    this@MainActivity,
+                    candidate.key,
+                    candidate.lat0,
+                    candidate.lon0,
+                    candidate.sizeKm,
+                )
+                Log.i(TAG, "maps: P3 единичный вежливый повтор OSM для ${candidate.key}")
+            }.onFailure {
+                Log.w(TAG, "maps: P3 повтор OSM не поставлен: ${it.message}")
+            }
         }
     }
 
