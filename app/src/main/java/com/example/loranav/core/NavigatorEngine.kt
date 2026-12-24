@@ -1977,6 +1977,13 @@ class NavigatorEngine {
      *  2. RayFix (σ ≤ [RAY_REGION_SIGMA_M], разнос базы ≥ [RAY_REGION_BASE_DEG]°);
      *  3. SpatialLocator (informative, σ ≤ [SPATIAL_REGION_SIGMA_M]) — эллипс облака.
      *
+     * PHYS-фикс (region-fix): gps-регион строится ТОЛЬКО от отфильтрованного
+     * фикса. Вилка Δ-suppressed: [state] гасит targetLat при
+     * deltaFailStreak ≥ DELTA_FAIL_MAX && FIELD_FIT (пин/красная линия
+     * исчезают), но updateRegion строил gps-регион от сырого
+     * beacon.currentFix() — зона рисовалась, стрелка уходила в blind-арбитраж
+     * и перехватывалась фантомным spatial. Теперь одно условие для обоих.
+     *
      * «Куда идти»: азимут = текущий bearing (единый писатель [publishBearing]);
      * дистанция — по источнику региона: GO_TO → distanceM; spatial → совет
      * вдоль большой оси (adviceM); ray → дистанция до пересечения лучей;
@@ -1988,8 +1995,11 @@ class NavigatorEngine {
         estM: Double?,
         nowMs: Long,
     ) {
+        // PHYS-фикс: то же условие deltaSuppressed, что и в state().
+        val deltaSuppressedRegion = deltaFailStreak >= DELTA_FAIL_MAX &&
+            calibration.calibrationSource == RssiCalibration.Source.FIELD_FIT
         navRegion = when {
-            fix != null && fix.sigmaM <= GO_TO_SIGMA_M -> NavRegion(
+            fix != null && fix.sigmaM <= GO_TO_SIGMA_M && !deltaSuppressedRegion -> NavRegion(
                 source = "gps",
                 lat = fix.lat,
                 lon = fix.lon,
