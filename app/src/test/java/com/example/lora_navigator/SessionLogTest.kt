@@ -86,4 +86,35 @@ class SessionLogTest {
         assertEquals(5L * 1024 * 1024, SessionLog.MAX_FILE_BYTES)
         assertEquals(3, SessionLog.MAX_FILES)
     }
+
+    /**
+     * R7: снимок картового модуля — event="map-snapshot" + строка mapSnapshot
+     * сериализуется и экранируется (кавычки/переводы строк внутри значения).
+     */
+    @Test
+    fun mapSnapshotSerializesAndEscapes() {
+        val log = SessionLog()
+        val e = SessionLog.Entry(
+            tMs = 1_700_000_000_000L,
+            event = "map-snapshot",
+            mapSnapshot = "plotApprox=45.00000,35.00000;own=45.00000,35.00000,age=2s;target=null,valid=false;streak=3;region=spatial",
+        )
+        val json = log.serialize(e)
+        assertTrue("event=map-snapshot", json.contains("\"event\":\"map-snapshot\""))
+        assertTrue("поле mapSnapshot", hasField(json, "mapSnapshot"))
+        assertTrue("содержимое снимка", json.contains("plotApprox=45.00000"))
+        assertTrue("streak в снимке", json.contains("streak=3"))
+        assertTrue("region в снимке", json.contains("region=spatial"))
+        // Одна строка — ни одного перевода строки внутри (JSONL).
+        assertFalse("JSONL: без \\n внутри записи", json.contains('\n'))
+    }
+
+    /** R7: mapSnapshot=null (обычная запись пакета) — поле не пишется. */
+    @Test
+    fun mapSnapshotOmittedWhenNull() {
+        val log = SessionLog()
+        val e = SessionLog.Entry(tMs = 1L, event = "scan-start")
+        val json = log.serialize(e)
+        assertFalse("mapSnapshot не пишется при null", hasField(json, "mapSnapshot"))
+    }
 }

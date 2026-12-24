@@ -1096,6 +1096,11 @@ class MainActivity : AppCompatActivity() {
                             runCatching {
                                 wmLog.appendText("  id=${info.id} state=${info.state} pct=${p.getInt("pct", 0)} ok=${p.getInt("ok", 0)} fail=${p.getInt("fail", 0)} err='$err'\n")
                             }
+                            /* R5b (D5-фикс): ключ региона задачи — из снимка
+                               прогресса (publish/publishError кладут key).
+                               UI печатает «регион <key>: …» и не перекрывает
+                               статус готового региона ошибкой ДРУГОЙ задачи. */
+                            val taskKey = p.getString("key")
                             val sig = "${info.id}|${info.state}|${p.getInt("pct", 0)}|$err"
                             if (lastProgressSigById[info.id] == sig) return@forEach
                             lastProgressSigById[info.id] = sig
@@ -1106,6 +1111,7 @@ class MainActivity : AppCompatActivity() {
                                 put("fail", p.getInt("fail", 0))
                                 put("error", err)
                                 put("state", info.state.name)
+                                taskKey?.let { put("key", it) }
                             }
                             postToWeb("LN.onDownloadProgress($json)")
                             /* R3/2.4: список регионов обновляется при СМЕНЕ

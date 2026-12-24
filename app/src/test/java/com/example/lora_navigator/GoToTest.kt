@@ -238,13 +238,15 @@ class GoToTest {
     }
 
     /**
-     * Калиброванная модель + Δ>15 дБ ×3 + возраст позиции >60 с → блокировка.
+     * R3 (H1-фикс, дефект D3 полевого прогона 24.12):
+     * Калиброванная модель + Δ>15 дБ ×3 → Δ-ОТКЛОНЕНИЕ цели при ЛЮБОМ age.
      *
-     * T3.3: блокировать GO_TO теперь имеет право ТОЛЬКО источник FIELD_FIT
-     * (мастер по точкам 10/30/100 м — измерены и уровень, и наклон). Поэтому
-     * тест выставляет именно его, а не просто isCalibrated: однотап-калибровка
-     * (ONE_TAP) наклон не измеряет, и Δ-тест по ней блокировать не должен —
-     * это проверяется отдельным тестом [deltaNotBlockingOneTap].
+     * Раньше блокировка GO_TO требовала возраст позиции >60 с, и last-known
+     * координаты маяка БЕЗ GNSS-фиксации со свежими RTC-часами (age≈0)
+     * обходили её вечно — пин/красная линия рисовались на фантомной цели.
+     * Теперь K=3 последовательных Δ-фейлов → beacon.rejectCurrent() при
+     * любом age: targetLat=null, режим не GO_TO. Счётчик по-прежнему
+     * FIELD_FIT-only (T3.3: ONE_TAP не блокирует — [deltaNotBlockingOneTap]).
      */
     @Test
     fun deltaBlockingCalibratedStale() {
@@ -267,12 +269,16 @@ class GoToTest {
         }
         val st = e.state()
         assertTrue("Δ-серия отказов обязана расти, факт ${st.deltaFailStreak}", st.deltaFailStreak >= 3)
-        // Позиция ещё свежая (age ≤ 60 с): блокировки НЕТ — GO_TO жив.
-        assertNull("свежая позиция: Δ-серия ещё не блокирует", st.goToBlockedReason)
-        assertEquals(NavMode.GO_TO, st.mode)
-        /* «Стареем»: пакет с координатами и timeSec = (nowMs − 90 с):
-           currentFix().ageS = 90 > 60 при той же Δ-серии ≥ 3 → блокировка
-           с явной причиной (позиция в пределах MAX_USABLE_AGE_S=300 с). */
+        /* R3: позиция СВЕЖАЯ (age ≤ 60 с) — но Δ-серия уже отклонила цель:
+           targetLat=null (пин исчез), GO_TO недостижим. Age-гейт больше не
+           спасает фантомную цель — в этом и состоял дефект D3. */
+        assertNull(
+            "R3: Δ-серия×3 отклоняет цель при ЛЮБОМ age (age≈0 здесь)",
+            st.targetLat,
+        )
+        assertFalse("после Δ-отклонения режим не GO_TO", st.mode == NavMode.GO_TO)
+        /* «Стареем» больше не нужно: цель уже отклонена на свежей позиции.
+           Повторный пакет с той же расходящейся Δ-серией цель не возвращает. */
         e.onSample(
             beaconSample(
                 rssi = -60,
@@ -282,8 +288,7 @@ class GoToTest {
         )
         e.tick(nowMs = t + 201_000L)
         val st2 = e.state()
-        assertNotNull("age>60 с + Δ-серия×3 → блокировка с явной причиной", st2.goToBlockedReason)
-        assertTrue(st2.goToBlockedReason!!.contains("Δ-тест"))
+        assertNull("протухшая позиция тоже не возвращается как цель", st2.targetLat)
         assertFalse(st2.mode == NavMode.GO_TO)
     }
 
@@ -468,8 +473,9 @@ class GoToTest {
     }
 
     /**
-     * T3.3: FIELD_FIT блокирует GO_TO при расходящейся Δ и старой позиции —
-     * единственный источник с измеренным наклоном.
+     * R3 (H1-фикс, D3): FIELD_FIT + расходящаяся Δ-серия ×3 → цель ОТКЛОНЕНА
+     * (targetLat=null) при ЛЮБОМ возрасте позиции — раньше требовалось
+     * age>60 с, и свежая фантомная цель проходила.
      */
     @Test
     fun deltaBlockingFieldFitStale() {
@@ -489,6 +495,9 @@ class GoToTest {
         }
         val st = e.state()
         assertTrue("Δ-серия обязана расти, факт ${st.deltaFailStreak}", st.deltaFailStreak >= 3)
-        assertNotNull("FIELD_FIT: блокировка обязана быть", st.goToBlockedReason)
+        /* R3: после Δ-серии цель отклонена при ЛЮБОМ age — targetLat=null
+           (пин/красная линия исчезают), GO_TO недостижим. */
+        assertNull("FIELD_FIT + Δ-серия → цель отклонена (targetLat=null)", st.targetLat)
+        assertFalse("после Δ-отклонения режим не GO_TO", st.mode == NavMode.GO_TO)
     }
 }

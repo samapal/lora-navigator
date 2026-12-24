@@ -653,6 +653,7 @@
     if (s.selected != null) {
       if (s.selected !== selectedNum) {
         selectedNum = s.selected;
+
         lastSig = '';
         renderNodes();
         var known = knownNodes[s.selected];
@@ -730,7 +731,13 @@
     );
 
     /* Слепой поиск («ПОИСК БЕЗ КООРДИНАТ»): подсвечиваем кнопку и показываем
-       фазу.Advice (nav.advice) уже содержит пошаговую инструкцию движка. */
+       фазу.Advice (nav.advice) уже содержит пошаговую инструкцию движка.
+       D2 (blind-suppress): единый писатель индикатора для drawMap() — при
+       blindMode=true GPS-цель (пин + красная пунктирная линия) НЕ рисуется:
+       движок в этом режиме намеренно игнорирует GPS маяка (updateBlind),
+       а координата last-known без GNSS — фантом (поле 24.12: пин на 1.4 км
+       при зелёной зоне spatial ±24 м). Гейт — в drawMap (lora-navigator.html). */
+    window.LN._blindMode = !!nav.blindMode;
     var blindBtn = $('blind');
     if (blindBtn) blindBtn.classList.toggle('on', !!nav.blindMode);
 
@@ -1031,7 +1038,14 @@
     autoLoadDone = true;
     var fr = ready[0];
     console.log('AUTO-LOAD: показываю регион ' + fr.key + ' @ ' + fr.lat0 + ',' + fr.lon0 + ' (нет GPS-фикса, PORT=' + PORT + ')');
-    if (LN.setTarget) LN.setTarget(fr.lat0, fr.lon0);
+    /* R2/R6 (D1-фикс, полевые 24.12): показываем КАРТУ региона, но НЕ ставим
+       его целью. Раньше setTarget(центр региона) делал центр последнего
+       скачанного района ЦЕЛЬЮ на холодном старте: фантомная красная линия
+       и якорь участка на старом районе (дефект D1). forceReloadArea грузит
+       участок вокруг центра региона и tgt НЕ трогает (статус «цель не
+       выбрана» — честно). */
+    if (LN.forceReloadArea) LN.forceReloadArea(fr.lat0, fr.lon0);
+    else if (LN.setTarget) LN.setTarget(fr.lat0, fr.lon0);
   }
 
   /* Публичный API модуля (вызывается из Kotlin через evaluateJavascript). */
@@ -1112,11 +1126,21 @@
       /* «задача упала» — заглушка без диагностики. Если Kotlin не прислал
          текст ошибки, но failed>0, показываем счётчик и подсказку о сети:
          молчаливый отказ («ОШИБКА ЗАГРУЗКИ: задача упала») не позволял
-         отличить блокировку тайлов сетью от бага в коде. */
+         отличить блокировку тайлов сетью от бага в коде.
+         R5b (D5-фикс): ошибка печатается С КЛЮЧОМ региона и фазой; если это
+         ошибка ДРУГОГО ключа (p.key !== lastShownKey, а показан другой
+         регион) — статус готового региона НЕ перекрываем (только log). */
       var msg = err || (failed > 0
         ? 'все DEM-тайлы не загружены (' + failed + ') — источник рельефа недоступен; OSM/топо-слой можно скачать отдельно'
         : 'задача упала');
-      if (el) { el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + msg + (failed && err ? ' · failed: ' + failed : ''); el.style.color = '#ff6a5a'; }
+      var keyTxt = p.key ? ('регион ' + p.key + ': ') : '';
+      var showsOtherRegion = lastShownKey != null && p.key != null && p.key !== lastShownKey;
+      if (el && !showsOtherRegion) {
+        el.textContent = 'ОШИБКА ЗАГРУЗКИ: ' + keyTxt + msg + (failed && err ? ' · failed: ' + failed : '');
+        el.style.color = '#ff6a5a';
+      } else if (window.LN_DEBUG) {
+        console.warn('[D0] onDownloadProgress: ошибка ДРУГОГО региона пропущена (показан ' + lastShownKey + ', задача ' + p.key + ')');
+      }
       cmdLater('regionList');
       return;
     }
@@ -1161,6 +1185,12 @@
     var m = (($('mlatlon') || {}).value || '').match(/(-?\d+\.?\d*)\s*[,; ]\s*(-?\d+\.?\d*)/);
     var lat = m ? m[1] : '47.4877', lon = m ? m[2] : '40.0806';
     var size = selectedSizeKm();
+    /* R5b (D5-фикс, полевые 24.12): явное действие — НЕ блокируем, но
+       честно предупреждаем, что область уже покрыта готовым регионом
+       (иначе пользователь качает зря и получает «ОШИБКА ЗАГРУЗКИ» поверх
+       рабочего региона). */
+    var covWarn = nearestRegion(parseFloat(lat), parseFloat(lon));
+    if (covWarn) st('ВНИМАНИЕ: область уже покрыта регионом ' + covWarn.key + ' — перезаписываем по явному запросу');
     cmd('downloadRegion', lat + ',' + lon + ',' + size);
     st('СКАЧИВАНИЕ РАЙОНА ' + lat + ', ' + lon + ' (' + size + '×' + size + ' км)…');
     var el = $('mprog');
@@ -1182,6 +1212,16 @@
     var inp = $('mlatlon');
     if (inp) inp.value = lat + ', ' + lon;
     var size = selectedSizeKm();
+    /* R5a (D5-фикс, полевые 24.12): НЕ ставить задачу, если область уже
+       покрыта готовым регионом. Раньше «Вокруг меня» ставило WorkManager-задачу
+       на новый ключ даже при покрытом bbox; её провал («Mapterhorn: ни одного
+       тайла» / «задача упала») печатался в #mprog как «ОШИБКА ЗАГРУЗКИ» и
+       перекрывал статус ГОТОВОГО региона (дефект D5). */
+    var cov = nearestRegion(parseFloat(lat), parseFloat(lon));
+    if (cov) {
+      st('ОБЛАСТЬ УЖЕ ПОКРЫТА ГОТОВЫМ РЕГИОНОМ (' + cov.key + ') — скачивание не требуется');
+      return;
+    }
     cmd('downloadRegion', lat + ',' + lon + ',' + size);
     st('СКАЧИВАНИЕ ВОКРУГ МЕНЯ ' + lat + ', ' + lon + ' (' + size + '×' + size + ' км)…');
     var el = $('mprog');
@@ -1382,11 +1422,12 @@
     var op = LN._ownPos;
     var lat = op && op.lat != null ? op.lat : null;
     var lon = op && op.lon != null ? op.lon : null;
-    if (lat == null && LN._tgtNative && LN._tgtLat != null && LN._tgtLon != null) {
-      lat = LN._tgtLat; lon = LN._tgtLon;
-    }
+    /* R2 (D2-фикс, полевые 24.12): фолбэк центра на ЦЕЛЬ УБРАН — участок
+       перестраивается только вокруг своей позиции. Раньше ложная цель
+       (last-known маяка без GNSS) утягивала here участок на старый район
+       через минуту после холодного старта (синяя точка «прыгала»). */
     if (lat == null || lon == null) {
-      dlog0('maybeReloadForRegion: выход — нет ownPos/target (линк d)');
+      dlog0('maybeReloadForRegion: выход — нет ownPos (линк d; фолбэк на цель запрещён R2)');
       return;
     }
     var r = nearestRegion(lat, lon);

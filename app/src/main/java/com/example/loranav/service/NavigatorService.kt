@@ -1380,6 +1380,57 @@ class NavigatorService : Service() {
             gripAbsR8 = lastAbsR8,
             gripTransition = System.currentTimeMillis() < gripTransitionUntilMs,
         )
+        // R7: снимок картового модуля в JSONL + logcat (рейт-лимит 5 с —
+        // не на каждый кадр; полевое воспроизведение D1–D5 читается из лога
+        // без chrome://inspect).
+        maybeLogMapSnapshot()
+    }
+
+    /** R7: рейт-лимит снимков картового модуля, мс. */
+    private var lastMapSnapshotMs = 0L
+
+    /**
+     * R7: JSONL-снимок {t, plotApprox, ownPos+age, target, targetValid,
+     * deltaFailStreak, regionSource}. Нативный аналог plotCenter = ownDisplay:
+     * центр участка = своя позиция (R2-фикс); при РУЧНОМ выборе региона
+     * (#mregion в bridge.js) центр ≠ своя позиция — поле названо plotApprox,
+     * аппроксимация намеренная (см. SessionLog.Entry.mapSnapshot).
+     */
+    private fun maybeLogMapSnapshot() {
+        val now = System.currentTimeMillis()
+        if (now - lastMapSnapshotMs < 5_000L) return
+        lastMapSnapshotMs = now
+        val st = engine.state()
+        val own = engine.ownDisplay
+        val target = st.targetLat
+        val targetLon = st.targetLon
+        val regionSrc = st.region?.source ?: "none"
+        val snap = buildString {
+            append("plotApprox=")
+            if (own != null) append("${"%.5f".format(own.lat)},${"%.5f".format(own.lon)}") else append("null")
+            append(";own=")
+            if (own != null) append("${"%.5f".format(own.lat)},${"%.5f".format(own.lon)},age=${(now - engine.lastOwnFixMs) / 1000}s") else append("null")
+            append(";target=")
+            if (target != null && targetLon != null) append("${"%.5f".format(target)},${"%.5f".format(targetLon)}") else append("null")
+            append(",valid=").append(if (target != null) "true" else "false")
+            append(";streak=").append(engine.diagDeltaFailStreak)
+            engine.diagDeltaRejectReason?.let { append(";reject=").append(it) }
+            append(";region=").append(regionSrc)
+        }
+        Log.i(TAG, "MAP-SNAPSHOT $snap")
+        val entry = SessionLog.Entry(
+            tMs = now,
+            event = "map-snapshot",
+            mapSnapshot = snap,
+        )
+        val line = sessionLog.serialize(entry)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val w = logFile ?: return@runCatching
+                w.write(line); w.write("\n")
+                logBytes += line.length + 1
+            }.onFailure { Log.w(TAG, "sessionLog: map-snapshot не записан: ${it.message}") }
+        }
     }
 
     /** GPS-листENER уже зарегистрирован — повторные попытки не нужны. */

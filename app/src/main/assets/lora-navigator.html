@@ -84,6 +84,38 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 (function(){
 var $=function(i){return document.getElementById(i)},TAU=Math.PI*2,R=1500,N=110,W=N+1;
 var A=null,tgt=null,me={x:0,y:0,lat:null,lon:null},heading=0,arrow=0,rssi=-120,rssiHW=null,estD=0,auto=false,geoMode=false,keys={},trail=[];
+/* D1 (трек): МИРОВОЙ формат trail. Элементы {lat,lon,tsMs,brk?} —absolute
+   координаты, НЕ зависят от центра участка A. Проекция в локальные метры —
+   в момент отрисовки (drawMap через toXY()). Раньше хранились ЛОКАЛЬНЫЕ [x,y]
+   от центра A: при перестройке участка (build(), смена A) старые точки
+   переинтерпретировались относительно нового центра и уезжали за ±R, а G()
+   клампил их к границе кадра → фантомный диагональный луч к углу.
+   brk=true — маркер РАЗРЫВА сегмента (телепорт-гейт): рисующий делает moveTo,
+   а не lineTo, чтобы не соединять distant-точки прямой. */
+var TRAIL_GAP_M=300;    /* D1/T3: разрыв сегмента при телепорте нового фикса */
+var TRAIL_MAX_PTS=250;  /* D1/T4: лимит точек */
+var TRAIL_MAX_MS=30*60*1000; /* D1/T4: лимит возраста по времени */
+/* D1: добавить мировую точку трека. ВЫЗЫВАТЬ только при A!=null (нужен toXY
+   для порога записи и телепорт-гейта). Возвращает true, если точка добавлена. */
+function trailPush(la,lon){
+  var now=Date.now(),q=toXY(la,lon),l=trail[trail.length-1];
+  /* Первая точка после холодного старта (trail пуст) — пишем БЕЗ телепорт-гейта:
+     сравнивать не с чем. */
+  if(!l){trail.push({lat:la,lon:lon,tsMs:now});return true}
+  var d=Math.hypot(q[0]-toXY(l.lat,l.lon)[0],q[1]-toXY(l.lat,l.lon)[1]);
+  /* Дедуп: слияние с последней точкой при шаге ≤ 8 м (штатный порог записи). */
+  if(d<=8)return false;
+  /* Телепорт-гейт (≥ TRAIL_GAP_M): точку НЕ выбрасываем (иначе после реального
+     прыжка трек потерял бы истинную позицию и следующая точка сомкнула бы
+     фантомный сегмент). Пишем с маркером brk — рисующий оборвёт сегмент (moveTo)
+     и продолжит с честной новой позиции. */
+  var brk=d>=TRAIL_GAP_M;
+  trail.push({lat:la,lon:lon,tsMs:now,brk:brk});
+  /* Т4: обрезка по количеству и по возрасту (хвост — самое старое). */
+  while(trail.length>TRAIL_MAX_PTS)trail.shift();
+  while(trail.length>1&&now-trail[0].tsMs>TRAIL_MAX_MS)trail.shift();
+  return true;
+}
 var yaw=-0.6,pitch=0.85,zoom=1,order=null,orderYaw=null;
 var cx0=0,cy0=0,camOn=true,sh=0,compassOn=false,nodes=Object.create(null),sel=null,triSide=0,lastAb=null,loadSeq=0,rssiT=0,RH=[],ai=true,blind=false,NP=500,PS=null,PW=null,est2=null,spread=999,route=null,planTo=null,planFrom=null,look=null,advice='',lu=null,hp=[],nativeBrg=null;
 function st(t){$('st').textContent=t}
@@ -207,18 +239,20 @@ function ensureAreaAround(la,lo,force){
   var my=loadSeq;
   loadArea(la,lo).finally(function(){if(my===loadSeq)areaLoading=false});
 }
-/* Участок для блока 04 ДО любого GNSS-фикса: источник — координаты цели,
-   затем LN._ownPos. Без этого канва навсегда оставалась
-   в заглушке «ОЖИДАНИЕ GPS ПЕЛЕНГАТОРА…»: A создаётся только в build(),
-   а build() вызывался исключительно из ensureAreaAround (по первому
-  ownPosFix). geoMode при этом НЕ ставим — симуляция/компас блоков 01–03
-   не затрагиваются, точка «себя» на карте остаётся виртуальной. */
+/* R2 (дефект D2, полевые 24.12): центр участка — ТОЛЬКО своя позиция.
+   Раньше цель была ПЕРВЫМ источником (tgt приоритетнее ownPos): ложная цель
+   (last-known маяка без GNSS) утягивала центр участка и красную линию на
+   старый район. Цель якорем быть не может — она рисуется ПОВЕРХ участка,
+   а не задаёт его. Без ownPos участок не строим: tryAutoLoad (bridge.js)
+   покажет готовый регион без цели, здесь — честный статус (R5d). */
 function ensureAreaFromTarget(){
   if(A)return;
   var la=null,lo=null;
-  if(tgt&&isFinite(tgt.lat)&&isFinite(tgt.lon)){la=tgt.lat;lo=tgt.lon}
-  else if(LN._ownPos&&LN._ownPos.lat!=null&&LN._ownPos.lon!=null){la=LN._ownPos.lat;lo=LN._ownPos.lon}
-  if(la==null||lo==null)return;
+  if(LN._ownPos&&LN._ownPos.lat!=null&&LN._ownPos.lon!=null){la=LN._ownPos.lat;lo=LN._ownPos.lon}
+  if(la==null||lo==null){
+    st('НЕТ GNSS-ФИКСА — участок не строится: включите геолокацию или выберите регион вручную');
+    return;
+  }
   ensureAreaAround(la,lo,true);
 }
 function build(lat,lon,d,off,topo){
@@ -349,7 +383,8 @@ $('gps').onclick=function(){
   if(wid!==null){navigator.geolocation.clearWatch(wid);wid=null;geoMode=false;this.classList.remove('on');return}
   geoMode=true;this.classList.add('on');st('ЖДУ ФИКСАЦИЮ ПОЗИЦИИ…');
   wid=navigator.geolocation.watchPosition(function(p){me.lat=p.coords.latitude;me.lon=p.coords.longitude;if(p.coords.heading!=null&&!isNaN(p.coords.heading)&&!compassOn&&p.coords.speed>.7)heading=p.coords.heading;
-    if(A){var q=toXY(me.lat,me.lon);me.x=q[0];me.y=q[1];var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}},function(e){st('ОШИБКА ПОЗИЦИИ: '+e.message)},{enableHighAccuracy:true,maximumAge:2000,timeout:30000})};
+    /* D1: мировой формат через trailPush (guard if(A) сохранён). */
+    if(A){var q=toXY(me.lat,me.lon);me.x=q[0];me.y=q[1];trailPush(me.lat,me.lon)}},function(e){st('ОШИБКА ПОЗИЦИИ: '+e.message)},{enableHighAccuracy:true,maximumAge:2000,timeout:30000})};
 $('demo').onclick=function(){setTarget(45.8326,6.8652)};
 $('auto').onclick=function(){auto=!auto;this.classList.toggle('on',auto)};
 document.querySelectorAll('[data-k]').forEach(function(b){var k=b.dataset.k;b.addEventListener('pointerdown',function(e){keys[k]=1;e.preventDefault()});['pointerup','pointerleave','pointercancel'].forEach(function(v){b.addEventListener(v,function(){keys[k]=0})})});
@@ -766,7 +801,12 @@ function drawMap(){
   mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';mx.fillStyle='#9a9a72';
   A.labels.forEach(function(l){var p=P(l.x,l.y,hAt(l.x,l.y));mx.strokeText(l.n,p[0],p[1]);mx.fillText(l.n,p[0],p[1])});
   function G(x,y,o){x=Math.max(-R,Math.min(R,x));y=Math.max(-R,Math.min(R,y));return P(x,y,hAt(x,y)+(o||0))}
-  if(tgt&&tgt.x!=null&&!tgt.hidden){mx.strokeStyle='#e8352f';mx.lineWidth=3*dpr;mx.setLineDash([8*dpr,6*dpr]);var a1=G(me.x,me.y,3),b1=G(tgt.x,tgt.y,3);mx.beginPath();mx.moveTo(a1[0],a1[1]);mx.lineTo(b1[0],b1[1]);mx.stroke();mx.setLineDash([]);
+  /* D2 (blind-suppress): при blindMode=true GPS-цель НЕ рисуется (пин + красная
+     пунктирная линия + distance-подпись). Индикатор — LN._blindMode (пишет
+     bridge.js из nav.blindMode). Движок в blindMode игнорирует GPS маяка;
+     координата last-known без GNSS — фантом. tgt НЕ очищаем: при выключении
+     blindMode пин возвращается без перезагрузки участка. */
+  if(tgt&&tgt.x!=null&&!tgt.hidden&&!(window.LN&&LN._blindMode)){mx.strokeStyle='#e8352f';mx.lineWidth=3*dpr;mx.setLineDash([8*dpr,6*dpr]);var a1=G(me.x,me.y,3),b1=G(tgt.x,tgt.y,3);mx.beginPath();mx.moveTo(a1[0],a1[1]);mx.lineTo(b1[0],b1[1]);mx.stroke();mx.setLineDash([]);
     var dm2=Math.round(Math.hypot(tgt.x-me.x,tgt.y-me.y)),mdx=(a1[0]+b1[0])/2,mdy=(a1[1]+b1[1])/2-6*dpr;mx.font='bold '+(12*dpr)+'px monospace';mx.lineWidth=4*dpr;mx.strokeStyle='#0b0d0a';mx.strokeText(dm2+' м',mdx,mdy);mx.fillStyle='#d9a13b';mx.fillText(dm2+' м',mdx,mdy);
     var g0=G(tgt.x,tgt.y),g1=G(tgt.x,tgt.y,70),pl=(Date.now()%1200)/1200;mx.lineWidth=2*dpr;mx.strokeStyle='#d93025';mx.beginPath();mx.moveTo(g0[0],g0[1]);mx.lineTo(g1[0],g1[1]);mx.stroke();
     mx.globalAlpha=1-pl;mx.beginPath();mx.ellipse(g0[0],g0[1],(8+pl*30)*dpr,(4+pl*15)*dpr,0,0,TAU);mx.stroke();mx.globalAlpha=1;mx.fillStyle='#d93025';mx.beginPath();mx.arc(g1[0],g1[1],8*dpr,0,TAU);mx.fill();mx.fillStyle='#fff';mx.beginPath();mx.arc(g1[0],g1[1],3*dpr,0,TAU);mx.fill();
@@ -798,11 +838,30 @@ function drawMap(){
     var wml=G(me.x+Math.sin(wh)*wk.dist*0.55,me.y+Math.cos(wh)*wk.dist*0.55,26);
     mx.textAlign='center';mx.font='bold '+(12*dpr)+'px monospace';mx.lineWidth=4*dpr;mx.strokeStyle='#0b0d0a';
     var wlabel='ИДИТЕ ~'+Math.round(wk.dist)+' м';mx.strokeText(wlabel,wml[0],wml[1]);mx.fillStyle='#ffd400';mx.fillText(wlabel,wml[0],wml[1]);}
-  /* Трек: при linkLost — ярче и пунктиром (подсказка возврата «по треку», НЕ стрелка). */
+  /* Трек: при linkLost — ярче и пунктиром (подсказка возврата «по треку», НЕ стрелка).
+     D1/T1: точки трека — МИРОВЫЕ {lat,lon}; проекция через toXY() ТЕКУЩЕГО центра A
+     (трек переживает перестройку участка: старые точки не «телепортируются»).
+     D1/T2: точки ВНЕ участка (|x|>R или |y|>R) НЕ клампятся (в отличие от G()) —
+     сегмент, уходящий за границу, обрывается (следующая видимая точка начинается
+     с moveTo). Никаких фантомных лучей к углам кадра.
+     D1/T3: brk=true (телепорт-гейт при записи) — разрыв сегмента (moveTo). */
   var trHl=window.LN&&LN.linkLost;
   mx.strokeStyle=trHl?'#9fc6ff':'#4a7fd8';mx.lineWidth=(trHl?5:3)*dpr;
   if(trHl)mx.setLineDash([10*dpr,7*dpr]);
-  mx.beginPath();trail.forEach(function(t,k){var p=G(t[0],t[1],2);k?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.stroke();
+  mx.beginPath();
+  var trOpen=false; /* открыт ли текущий сегмент (после moveTo был lineTo) */
+  trail.forEach(function(t){
+    if(t.brk)trOpen=false; /* явный разрыв сегмента (телепорт-гейт записи) */
+    var q=toXY(t.lat,t.lon);
+    /* hAt() клампит индексы сетки, поэтому для точки ВНЕ участка он вернул бы
+       высоту КРАЯ (валидное число) — точку нельзя рисовать через hAt, иначе
+       вернём клампинг. inBounds=false → обрыв сегмента (T2). */
+    var inB=Math.abs(q[0])<=R&&Math.abs(q[1])<=R;
+    if(!inB){trOpen=false;return} /* за участком — обрыв, НЕ кламп */
+    var p=P(q[0],q[1],hAt(q[0],q[1])+2);
+    if(trOpen)mx.lineTo(p[0],p[1]);else{mx.moveTo(p[0],p[1]);trOpen=true}
+  });
+  mx.stroke();
   mx.setLineDash([]);
   var m0=G(me.x,me.y,3),hr=heading*Math.PI/180,m1=G(me.x+Math.sin(hr)*90,me.y+Math.cos(hr)*90,3);
   mx.strokeStyle='rgba(66,133,244,.6)';mx.lineWidth=6*dpr;mx.beginPath();mx.moveTo(m0[0],m0[1]);mx.lineTo(m1[0],m1[1]);mx.stroke();
@@ -834,7 +893,10 @@ function frame(t){requestAnimationFrame(frame);
      Двойное EMA давало лаг, зависящий от FPS: под нагрузкой карты роза
      догоняла курс секундами. else-ветка симулятора — не трогаем. */
   if(compassOn)heading=sh;else heading=(heading+rot*100*dt+360)%360;
-  if(A&&!geoMode){var s=60*dt*fw,h=heading*Math.PI/180;me.x=Math.max(-R,Math.min(R,me.x+Math.sin(h)*s));me.y=Math.max(-R,Math.min(R,me.y+Math.cos(h)*s));tr+=Math.abs(s);if(tr>12){tr=0;trail.push([me.x,me.y]);if(trail.length>250)trail.shift()}}
+  /* D1: симуляторная ветка — трек в МИРОВОМ формате. Ветка выполняется при A!=null
+     (внешний guard), поэтому обратный пересчёт x/y→lat/lon безопасен; при !A
+     трек не пишем (единый формат с setOwn через trailPush). */
+  if(A&&!geoMode){var s=60*dt*fw,h=heading*Math.PI/180;me.x=Math.max(-R,Math.min(R,me.x+Math.sin(h)*s));me.y=Math.max(-R,Math.min(R,me.y+Math.cos(h)*s));tr+=Math.abs(s);if(tr>12){tr=0;trailPush(A.lat0+me.y/110540,A.lon0+me.x/kx())}}
   drawCompass();if(t-lm>66){lm=t;/* T2.3: renderFrame больше НЕ подменяет drawMap —
      офлайн-DEM уже лежит в A.Z/A.cols (LN.maps.loadOffline → build), поэтому
      цель/трек/эллипс/линия «ИДИТЕ» рисуются всегда. Хук оставлен для
@@ -847,16 +909,20 @@ window.LN={
   nodeUpd:nodeUpd,pick:pick,setTarget:setTarget,status:st,
   /* Своя позиция от нативного GPS: выключает симуляцию движения */
   setOwn:function(la,lo){me.lat=la;me.lon=lo;geoMode=true;
-    if(A){var q=toXY(la,lo);me.x=q[0];me.y=q[1];
-      var l=trail[trail.length-1];if(!l||Math.hypot(q[0]-l[0],q[1]-l[1])>8){trail.push(q);if(trail.length>250)trail.shift()}}
+    /* D1: guard if(A) сохранён — при !A в трек не пишем (toXY без A вернул бы [0,0]).
+       Формат записи — МИРОВОЙ {lat,lon,tsMs} через trailPush (порог >8 м и
+       телепорт-гейт TRAIL_GAP_M считаются в мировых метрах). */
+    if(A){var q=toXY(la,lo);me.x=q[0];me.y=q[1];trailPush(la,lo)}
     /* Карта вокруг пеленгатора: при !A — принудительная загрузка вокруг фикса
        (обходит кулдаун), при уходе >1200 м от центра A — с кулдауном 30 с.
        Guards (areaLoading + кулдаун) внутри ensureAreaAround; при tgt!=null
-       участок по-прежнему выбирает setTarget — сюда не лезем. */
-    if(!tgt){
-      if(!A)ensureAreaAround(la,lo,true);
-      else if(Math.max(Math.abs((lo-A.lon0)*kx()),Math.abs((la-A.lat0)*110540))>1200)ensureAreaAround(la,lo,false);
-    }},
+       R2 (D2-фикс): гейт «при tgt!=null не перестраиваем» СНЯТ — центр
+       участка следует за своей позицией ВСЕГДА (уход >1200 м от центра A
+       перестраивает участок даже при выбранной цели). Иначе ложная цель
+       удерживала якорь старого района: синяя точка уезжала, карта оставалась
+       на месте (дефект D2 полевого прогона 24.12). */
+    if(!A)ensureAreaAround(la,lo,true);
+    else if(Math.max(Math.abs((lo-A.lon0)*kx()),Math.abs((la-A.lat0)*110540))>1200)ensureAreaAround(la,lo,false);},
   /* R4/2.5: принудительная перестройка ТЕКУЩЕГО участка вокруг своей позиции.
      Вызывается из bridge.js, когда докачался офлайн-регион, покрывающий
      пеленгатор: без него участок остаётся онлайн/демо до ухода >1200 м от

@@ -262,6 +262,9 @@ class NavigatorEngine {
      * пока только Δ-серия — единственная действующая блокировка.
      */
     private fun goToBlockedReason(): String? {
+        // T3.3: без изменений (Δ-серия + age>60 с). H1-фикс отклонения при
+        // ЛЮБОМ age выполняется в recompute() → beacon.rejectCurrent() —
+        // advice уходит в ветку «COLD: расхождение с сигналом…».
         if (deltaFailStreak < DELTA_FAIL_MAX) return null
         if ((beacon.currentFix()?.ageS ?: 0.0) <= 60.0) return null
         return "Δ-тест: координаты расходятся с сигналом $deltaFailStreak раз(а) подряд" +
@@ -450,6 +453,12 @@ class NavigatorEngine {
 
     /** Число лучей в трекере — тесты σ-гейта. */
     val rayCountDebug: Int get() = rayFix.size()
+
+    /** R7: серия Δ-отклонений — для JSONL-снимка картового модуля. */
+    val diagDeltaFailStreak: Int get() = deltaFailStreak
+
+    /** R7: причина последнего Δ-отклонения цели (null — не отклонялась). */
+    val diagDeltaRejectReason: String? get() = beacon.lastRejectReason
 
     /** Добавить луч напрямую (тесты: вырожденный/полный rayFix). */
     fun addDebugRay(ray: RayFix.Ray) {
@@ -1425,16 +1434,12 @@ class NavigatorEngine {
         /* G4: Δ считается по СЫРОМУ S (lastRawS), не по smoothedRssi: сглаженное
            отстаёт на 30–60 с и при движении систематически смещает Δ. */
         deltaDb = if (dist != null && lastRawS != null) lastRawS!! - calibration.predict(dist) else null
-        // G4: некалиброванная модель не блокирует GO_TO — пороги дБ на ней
-        // систематически смещены; считаем серию отказов только по калиброванной.
+        // G4/T3.3: серию отказов Δ-теста считаем ТОЛЬКО по калиброванной
+        // FIELD_FIT модели (наклон n измерен; ONE_TAP/DEFAULT дают
+        // систематический уклон Δ — регрессия deltaNotBlockingOneTap).
+        // Семантика счётчика прежняя; R3 меняет только AGE-гейт — он
+        // переехал в rejectCurrent ниже (отклонение при ЛЮБОМ age).
         deltaFailStreak = when {
-            /* T3.3: блокировать GO_TO имеет право ТОЛЬКО FIELD_FIT — мастер
-               по точкам 10/30/100 м, где измерен и уровень, и наклон.
-               ONE_TAP сдвигает кривую по вертикали, но наклон n не измерен:
-               ошибочный n (лес 3.8 при принятых 3.0) даёт систематический
-               уклон Δ на всех дистанциях дальше точки калибровки, и Δ-тест
-               обвинил бы не GPS, а собственное незнание наклона.
-               DEFAULT — заглушка rssi1m = −30, Δ на ней бессмысленна вовсе. */
             deltaDb == null || calibration.calibrationSource != RssiCalibration.Source.FIELD_FIT -> 0
             // Порог по КАЖДОМУ пересчёту (recompute идёт и на тике 1 Гц):
             // одна и та же расходящаяся позиция даёт серию отказов быстрее,
@@ -1442,6 +1447,16 @@ class NavigatorEngine {
             abs(deltaDb!!) > DELTA_TOL_DB -> deltaFailStreak + 1
             else -> 0
         }
+        /* R3 (H1-фикс, дефекты D3/D4): Δ-счётчик НЕ отклоняет фикс здесь —
+           rejectCurrent() обнулил бы lastFix, dist стал бы null и Δ-счётчик
+           сбросился в 0 на следующем пересчёте (серия никогда не доживает до
+           DELTA_FAIL_MAX в state()). Вместо деструктивного reject серия
+           копится и читается НЕДИСтруктивно в точках потребления:
+           - goToBlocked (FIELD_FIT): блокирует GO_TO при streak≥MAX при ЛЮБОМ
+             age (убран age>60 гейт — он обходил fresh-RTC last-known вечно);
+           - state(): targetLat=null при streak≥MAX (пин/красная линия исчезают).
+           Счётчик FIELD_FIT-only (T3.3): ONE_TAP/DEFAULT не отклоняют —
+           наклон не измерен, их защитой остаётся age>60 гейт goToBlocked. */
 
         // Выбор режима. Приоритет: насыщение приёмника → FOUND, ближняя зона → CLOSE,
         // валидный GPS маяка → GO_TO (если RSSI ему не противоречит), иначе градиент/COLD.
@@ -1452,9 +1467,17 @@ class NavigatorEngine {
         val closeThreshold =
             if (inCloseZone) RssiCalibration.CLOSE_DBM + CLOSE_HYSTERESIS_DB
             else RssiCalibration.CLOSE_DBM
-        // G2/G4: блокируем GO_TO только при повторяющемся расхождении И
-        // подозрительно старой позиции (свежая позиция — Δ-шум не приговор).
-        val goToBlocked = deltaFailStreak >= DELTA_FAIL_MAX && (beacon.currentFix(nowMs)?.ageS ?: 0.0) > 60.0
+        /* G2/G4/T3.3/R3: блокировка GO_TO.
+           - FIELD_FIT: Δ-серия × DELTA_FAIL_MAX при ЛЮБОМ age (H1-фикс: убран
+             age>60 гейт — он вечно обходил last-known координаты маяка без
+             GNSS со свежими RTC-часами; дефект D3/D4).
+           - ONE_TAP/DEFAULT: прежняя защита Δ-серия + age>60 с (T3.3: наклон
+             не измерен, Δ-тест обвинил бы не GPS, а незнание наклона).
+           Счётчик FIELD_FIT-only, поэтому для него age-гейт не нужен вовсе. */
+        val goToBlocked = deltaFailStreak >= DELTA_FAIL_MAX && (
+            calibration.calibrationSource == RssiCalibration.Source.FIELD_FIT ||
+                (beacon.currentFix(nowMs)?.ageS ?: 0.0) > 60.0
+            )
         mode = when {
             // SX1262 насыщается около -40 дБм: цель рядом, дистанция по сигналу meaningless
             dist != null && dist < 15.0 && sm != null && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
@@ -2015,6 +2038,24 @@ class NavigatorEngine {
         /* T3.3.4: расшатанное крепление — тоже действие пользователя, но мягче:
            пеленг может быть верен, просто уровень больше не связан с расстоянием. */
         val mountNoteUi = mountNote?.let { " [$it]" } ?: ""
+        /* G8: σ > GO_TO_SIGMA_M — причина, почему стрелка НЕ ведёт на GPS-точку
+           маяка. Считается ОДИН РАЗ и ДО всех ранних return, а не внутри ветки
+           GO_TO (там строка была недостижима: GO_TO требует sigmaM ≤ порога).
+
+           Матрица достижимости (режим выбирается в recompute()):
+             fix.sigmaM ∈ (GO_TO_SIGMA_M, 400]  → NavMode.GRADIENT → advice ниже, в when(mode)
+             fix.sigmaM >  400                  → blindActive()    → advice в blindAdviceText()
+             blindMode = true (любая σ)         → blindActive()    → advice в blindAdviceText()
+           Ранние return (FOUND / GO_TO / CLOSE / blind) обрывают функцию ДО when(mode),
+           поэтому единственное место, где объяснение достижимо во всех ветках, — здесь.
+
+           Ветка GO_TO сюда не попадает: при σ ≤ GO_TO_SIGMA_M условие false. Это не
+           регрессия, а устранение мёртвого кода — σ > 400 уходит в blind-ветку ниже. */
+        val sigmaNote = fix?.takeIf { it.sigmaM > GO_TO_SIGMA_M }?.let {
+            " [GPS-точка маяка недостоверна: σ≈${"%.0f".format(it.sigmaM)} м > " +
+                "${"%.0f".format(GO_TO_SIGMA_M)} м — мало спутников/маскировка приватности; " +
+                "стрелка ведёт по сигналу, не по координатам]"
+        } ?: ""
         if (mode == NavMode.FOUND) {
             return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote"
         }
@@ -2038,13 +2079,10 @@ class NavigatorEngine {
                (bearing по ownCoarse), но честно предупреждаем о точности. */
             val coarseNote = ownCoarse?.takeIf { own == null }
                 ?.let { " [СВОЯ ПОЗИЦИЯ ГРУБАЯ — точность ±${"%.0f".format(it.accuracyM)} м]" } ?: ""
-            /* G8: σ > GO_TO_SIGMA_M — маскировка приватности или мало спутников:
-               GO_TO выключен, явная причина. */
-            val sigmaNote = fix?.takeIf { it.sigmaM > GO_TO_SIGMA_M }?.let {
-                " [GO_TO выключен: σ≈${"%.0f".format(it.sigmaM)} м > ${"%.0f".format(GO_TO_SIGMA_M)} м — маскировка приватности/мало спутников]"
-            } ?: ""
+            /* G8: sigmaNote вынесен НАПЕРЁД buildAdvice (до всех ранних return) —
+               при σ ≤ GO_TO_SIGMA_M, которое всегда супутствует GO_TO, он пуст. */
             return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig).$distNote$ageNote RSSI — валидатор." +
-                "$coarseNote$sigmaNote$abortNote$ownNote"
+                "$coarseNote$abortNote$ownNote"
         }
         if (mode == NavMode.CLOSE) {
             val sb = when (scan.phase) {
@@ -2056,12 +2094,14 @@ class NavigatorEngine {
                         (scanPrompt?.note ?: "Сделайте свободный оборот.")
                 else -> ""
             }
-            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$mountNoteUi$ownNote"
+            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$mountNoteUi$sigmaNote$ownNote"
         }
         // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
         // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
         if (blindActive() && mode != NavMode.FOUND) {
-            return blindAdviceText(ownNote) + abortNote + compassNote + divergenceNote + mountNoteUi
+            /* sigmaNote — до ownNote: ownNote заканчивается на ']', хвост в квадратных
+               скобках должен читаться как отдельная сноска, а не слипаться с ней. */
+            return blindAdviceText(ownNote) + sigmaNote + abortNote + compassNote + divergenceNote + mountNoteUi
         }
         /* G2: «ОЖИДАНИЕ ПАКЕТОВ…» — только когда пакетов нет И РЕЖИМА нет.
            Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
@@ -2076,13 +2116,13 @@ class NavigatorEngine {
                 else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
                 return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м. " +
                     "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс." +
-                    "$abortNote$divergenceNote$mountNoteUi$ownNote"
+                    "$sigmaNote$abortNote$divergenceNote$mountNoteUi$ownNote"
             }
             else -> {
                 // RayFix: «приблизительные координаты по одному сигналу»
-                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote$mountNoteUi$ownNote" }
-                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote$mountNoteUi$ownNote" }
-                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote$mountNoteUi$ownNote"
+                rayFix.lastRejectReason?.let { return "COLD: скан $it$divergenceNote$mountNoteUi$sigmaNote$ownNote" }
+                beacon.lastRejectReason?.let { return "COLD: $it. Пеленг по градиенту — только внутри ~250 м.$divergenceNote$mountNoteUi$sigmaNote$ownNote" }
+                return "COLD: координат маяка нет. Сделайте 2–3 скана 360° с разных точек (разнос ≥20° по азимуту) — оценка по пересечению лучей.$abortNote$divergenceNote$mountNoteUi$sigmaNote$ownNote"
             }
         }
     }
@@ -2153,7 +2193,15 @@ class NavigatorEngine {
     }
 
     fun state(): NavState {
-        val fix = beacon.currentFix()
+        /* R3 (H1-фикс, D3/D4): Δ-серия ≥ DELTA_FAIL_MAX при FIELD_FIT
+           НЕДИСтруктивно гасит цель для UI — targetLat=null (пин/красная
+           линия исчезают), при ЛЮБОМ age. Fix в трекере НЕ трогаем: серия
+           копится и читается здесь (деструктивный rejectCurrent в
+           recompute() обнулил бы dist и сбросил бы счётчик в 0 до
+           DELTA_FAIL_MAX — серия никогда бы не завершилась). */
+        val deltaSuppressed = deltaFailStreak >= DELTA_FAIL_MAX &&
+            calibration.calibrationSource == RssiCalibration.Source.FIELD_FIT
+        val fix = if (deltaSuppressed) null else beacon.currentFix()
         /* G6: distanceM для GO_TO — от ownDisplay (включая грубый own). */
         val o = if (mode == NavMode.GO_TO) ownDisplay else own
         val sm = smoothedRssi

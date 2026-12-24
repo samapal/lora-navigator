@@ -17,6 +17,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.example.loranav.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +81,9 @@ class MapDownloader(
             return@withContext Result.failure()
         }
         val key = inputData.getString(EXTRA_KEY) ?: return@withContext Result.failure()
+        // R5b (D5-фикс): ключ в снимках прогресса (publish/publishError) —
+        // UI связывает ошибку с конкретным регионом.
+        lastKey = key
         val lat0 = inputData.getDouble(EXTRA_LAT, DEFAULT_LAT)
         val lon0 = inputData.getDouble(EXTRA_LON, DEFAULT_LON)
         val sizeKm = inputData.getDouble(EXTRA_SIZE_KM, DEFAULT_SIZE_KM)
@@ -290,8 +294,15 @@ class MapDownloader(
             throw ce
         } catch (e: Exception) {
             Log.w(TAG, "докачка региона $key прервана: ${e.message}")
-            publishError(e.message ?: e.javaClass.simpleName)
-            if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
+            /* R5c (H4-фикс, D5): publishError С КЛЮЧОМ региона (UI печатает
+               «регион <key>: …» и не путает задачи разных ключей), а
+               Result.failure несёт причину в workData — наблюдатель
+               (MainActivity) прокинет её в LN.onDownloadProgress как p.error
+               вместо безликого «задача упала». */
+            val reason = e.message ?: e.javaClass.simpleName
+            publishError("регион $key: $reason")
+            if (runAttemptCount < MAX_RETRIES) Result.retry()
+            else Result.failure(workDataOf("error" to reason, "key" to key))
         }
     }
 
@@ -684,6 +695,10 @@ class MapDownloader(
                 .putInt("ok404", ok404)
                 .putInt("fail", failed)
                 .putString("error", lastError)
+                /* R5b (D5-фикс): ключ региона в каждом снимке прогресса —
+                   UI печатает «регион <key>: …» и не перекрывает статус
+                   готового региона ошибкой ДРУГОЙ задачи докачки. */
+                .putString("key", lastKey)
                 .build(),
         )
     }
@@ -699,6 +714,7 @@ class MapDownloader(
                 .putInt("ok404", lastOk404)
                 .putInt("fail", lastFail)
                 .putString("error", msg)
+                .putString("key", lastKey)
                 .build(),
         )
     }
@@ -710,6 +726,11 @@ class MapDownloader(
     @Volatile private var lastOk = 0
     @Volatile private var lastOk404 = 0
     @Volatile private var lastFail = 0
+
+    // R5b (D5-фикс): ключ региона текущей задачи — в каждом снимке прогресса,
+    // чтобы UI мог связать ошибку с конкретным регионом (а не с «последней
+    // задачей» вообще) и не перекрывать статус готового региона.
+    @Volatile private var lastKey: String? = null
 
     /**
      * setForeground с деградацией: на Android 15 (API 35) старт dataSync-FGS

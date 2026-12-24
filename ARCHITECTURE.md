@@ -23,7 +23,7 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**326 тестов зелёные** (`:app:testDebugUnitTest`, 0 падений; 22 test-класса в пакете
+**350 тестов зелёные** (`:app:testDebugUnitTest`, 0 падений; 26 test-классов в пакете
 `com.example.lora_navigator`).
 
 > [!IMPORTANT]
@@ -178,7 +178,7 @@ tick 1 Гц → tickScan (MOVE→ALIGN→HOLD / passive) + recomputeSpatial + re
 | Переход | Условие |
 |---|---|
 | `FOUND` | `dist < 15 м` **и** `smoothedRssi ≥ SATURATION_DBM − 5` |
-| `GO_TO` | `beacon.fix.sigmaM ≤ GO_TO_SIGMA_M (100 м)` **и** не заблокирован Δ-серией |
+| `GO_TO` | `beacon.fix.sigmaM ≤ GO_TO_SIGMA_M (100 м)` **и** не заблокирован Δ-серией (R3: при `FIELD_FIT` — Δ-серия **без age-гейта**, цель подавляется в `state()` при ЛЮБОМ возрасте; у `ONE_TAP`/`DEFAULT` — прежняя формула Δ-серия + `age > 60 с`) |
 | `CLOSE` | `smoothedRssi ≥ CLOSE_DBM (−55)` с гистерезисом `+CLOSE_HYSTERESIS_DB (4)` если уже были в CLOSE/FOUND |
 | `GRADIENT` | `fix.sigmaM ≤ 400 м` |
 | `COLD` | всё остальное |
@@ -293,6 +293,19 @@ MEDIUM 0.55, LOW 0.25.
 Диагностика GO_TO (G0): `beaconRejectReason`, `deltaFailStreak`, `goToBlockedReason`,
 `positionAgeS`, `positionSats`, `positionSource`, `lastPositionRxMs`, `ownCoarseUsed`.
 
+**R3 (H1-фикс, полевые дефекты D3/D4 24.12) — Δ-подавление цели при ЛЮБОМ age.**
+Маяк без GNSS-фиксации шлёт last-known координаты со свежими RTC-часами
+(`timeSec=now`) → `beacon.accept()` принимает (`age≈0`) → старый age>60 гейт
+блокировки GO_TO обходилась вечно (фантомный пин на карте). Реализация —
+**недеструктивная**: `beacon.rejectCurrent()` внутри `recompute()` ОБНУЛИЛ бы
+`lastFix` → `dist=null` → Δ-серия сбросилась в 0 и никогда не дожила бы до
+порога. Поэтому серия `deltaFailStreak` копится в `recompute()` и читается
+в точках потребления: `goToBlocked` (FIELD_FIT — без age-гейта) и `state()`
+(`deltaSuppressed` → `targetLat=null`, пин/красная линия исчезают). ONE_TAP/
+DEFAULT не подавляют (T3.3: наклон `n` не измерен, Δ-тест обвинил бы не GPS,
+а незнание наклона) — для них сохранена прежняя защита Δ-серия + age>60 с.
+Счётчик FIELD_FIT-only; регрессии: `DeltaRejectTest`, `GoToTest.deltaBlocking*`.
+
 Потеря связи (задача A): `rssiAgeMs` (давность последнего ПРЯМОГО пакета),
 `linkWarn` (молчание > `LINK_WARN_MS` = 18 с), `linkLost` (> `LINK_LOST_MS` = 36 с).
 При lost движок обнуляет RF-состояние (`smoothedRssi`/`rawWindow`/тренд/`lastSnr`),
@@ -305,6 +318,16 @@ MEDIUM 0.55, LOW 0.25.
 в паттерн «нет сигнала». UI: бейдж `#linkbadge` (жёлтый warn / красный lost),
 шкала 0 с «НЕТ СВЯЗИ», `#dbm`/`#est` — «—», трек на карте подсвечивается
 пунктиром как подсказка возврата (НЕ стрелка).
+
+**R7 — снимок картового модуля (диагностика D1–D5 24.12).** `NavigatorService.
+pushUiState()` пишет в SessionLog событие `event="map-snapshot"` с полем
+`Entry.mapSnapshot: String?` (рейт-лимит 5 с): формат
+`plotApprox=<lat,lon>;own=<lat,lon>,age=<Ns>;target=<lat,lon>|null,valid=<bool>;
+streak=<N>;region=<gps|ray|spatial|none>`. Дублируется в logcat как
+`MAP-SNAPSHOT <…>` (тег `NavigatorService`). `plotApprox` — намеренная
+аппроксимация: нативный аналог центра участка = `ownDisplay` (центр = своя
+позиция после R2-фикса); при РУЧНОМ выборе региона (#mregion) центр ≠ своя
+позиция. Полевое воспроизведение D1–D5 читается из лога без chrome://inspect.
 
 Область вероятности (задача B): `region: NavRegion?` — ОДИН регион за раз
 с подписью источника; приоритет: свежий GPS маяка (σ ≤ `GO_TO_SIGMA_M`) >
@@ -550,6 +573,7 @@ flowchart LR
 | Векторный оверлей (Фаза 7) | `docs/UNDERLAY_SPEC.md` — единственный источник правды. `OsmIndexBuilder` (чистый JVM, `OsmIndexBuilderTest`): osm.json → бакеты 250 м (grid 12/36), стилевые классы (highway/water/wood/scrub/bare_rock/landuse/leisure/building/place), координаты в ЛОКАЛЬНЫХ МЕТРАХ от центра региона (пересчёт lat/lon — в билдере, не в WebView). Строится post-step в `MapDownloader` **только при `osmOk=true`**; падение билдера → регион коммитится без индекса. `TileStore.Region.hasOsmIndex` (`optBoolean(…, false)` — backward compat). Маршрут `GET /osm_index/<key>.json`. JS: `bridge.js fetchOsmIndex()` — ОДИН фетч+парсинг на загрузку региона (не в rAF) → `A.osmIndex`. `drawVectorOsm()` в `drawMap()` после `drawTerrain()`, до crisp-оверлеев: LOD (<0.8 motorway/primary+place; 0.8–1.6 +secondary+buildings; >1.6 полный), толщины линий **в метрах** (`px = wм × sc`), фильтр way <2 px (хорда ИЛИ экранный периметр — хорда не годится для замкнутых колец: все здания отбрасывались), топо alpha 0.55. Названия улиц подписываются **вдоль** геометрии (середина экранного пути + наклон ±90°), collision-отбор: приоритет класса → длина экранного пути desc, AABB с зазором 3 px — пересекающаяся подпись не выводится. Адреса домов НЕ индексируются (карта перегружалась — решение пользователя 24.12). Нет индекса → растровый путь (fallback), бейдж «OSM: вектор» / «OSM: растр (старый регион)» |
 | P3-ретрай OSM (D1) | `MainActivity.onResume()` → `schedulePoliteOsmRetryIfNeeded()`: для ready-региона с DEM и без OSM/топо — **один** вежливый повтор (`EXTRA_OSM_RETRY`) за процесс, backoff `MIN_OSM_RETRY_BACKOFF_MS=60_000`, через штатный enqueue (`cancelAllWorkByTag(TAG_PUBLIC)`+`REPLACE`); worker копирует готовый каталог в staging и вызывает только `fetchOsm` (DEM не перекачивает) |
 | Ошибки сети (T0.3) | в прогресс уходят `ok`, `ok404`, `fail`, `error`; `publishError` сохраняет снимок `done/total/pct`. Ноль успешных DEM-тайлов → `Result.failure()` + сообщение в `#mprog` (никакого «РЕГИОН ГОТОВ ✓» при провале) |
+| Ключ ошибки (R5b/c, D5 24.12) | `lastKey` в каждом снимке прогресса (`publish`/`publishError`); необработанный `Throwable` в `doWork` → `Result.failure(workDataOf("error", "key"))` с причиной (вместо безликого «задача упала»); `MainActivity` прокидывает `key` в payload `LN.onDownloadProgress`; UI печатает «ОШИБКА ЗАГРУЗКИ: регион <key>: …» и **не перекрывает** статус готового региона ошибкой ДРУГОЙ задачи (`p.key !== lastShownKey` → только logcat) |
 | FGS (T0.3) | `setForegroundSafe` ловит `ForegroundServiceStartNotAllowed*` (Android 15) и деградирует в обычный worker; тип навигационного FGS `connectedDevice\|location` НЕ меняется |
 | Прогресс (T1.4) | `WorkManager.getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)` — работает для ЛЮБОГО региона; `activeDownloads()` парсит lat/lon/size из ключа через `Region.normalizeKey` |
 | Инициализация (T1.1) | `MapDownloader.init()` — в `NavApp.onCreate()`, не в `MainActivity` |
@@ -559,6 +583,8 @@ flowchart LR
 | Рендер (T2.3) | офлайн-DEM попадает в `A.Z`/`A.cols` штатного `build()`, поэтому цель/трек/эллипс области/линия «ИДИТЕ» рисуются всегда |
 | Блок 06 (T2.4) | Удалён (`#rg`/`#pre`/`#saved` и обработчик предзагрузки); селектор 3/9/15 км переехал в блок 05 (`#msize`) |
 | UI блока 05 (T1.6/T0.2) | «⬇ Вокруг меня» (`LN._ownPos` из `NavState.ownPosFix`), селектор `#msize`, «Отмена» (`regionCancel`), «Диагностика» (`#mdiagout`: код/ошибка по эндпоинтам `DIAG_TARGETS`, timeout 10 с) |
+| Якорь участка (R2, D1/D2 24.12) | центр участка 3D-карты — **только своя позиция** (`LN._ownPos`): `ensureAreaFromTarget()` больше НЕ берёт цель первым источником (ложная цель last-known утягивала участок на старый район); `setOwn()` перестраивает участок при уходе >1200 м от центра `A` **даже при выбранной цели** (гейт `if(!tgt)` снят); `maybeReloadForRegion()` — фолбэк центра на цель УДАЛЁН; `tryAutoLoad()` на холодном старте вызывает `forceReloadArea(центр региона)` вместо `setTarget` — карта на готовом регионе, но БЕЗ цели (фантомная красная линия исключена); при отсутствии ownPos — статус R5d «НЕТ GNSS-ФИКСА…» без автоскачивания (R6) |
+| Покрытие при скачивании (R5a, D5 24.12) | «⬇ Вокруг меня»: guard `nearestRegion(lat,lon)` — задача НЕ ставится, если bbox покрыт готовым регионом («ОБЛАСТЬ УЖЕ ПОКРЫТА ГОТОВЫМ РЕГИОНОМ»); «⬇ Скачать район» — явное действие, только предупреждение без блокировки |
 | Бейдж OSM (D1-P2) | `#info`: при `!off && !d.noDem && !hasOsm && !A.topo` — «OSM-подложка отсутствует: Overpass недоступен — регион без улиц/зданий» (честная деградация вместо «поломки») |
 | Гард GPS (D1-P1) | `onchange #mregion`: ручной выбор готового региона перестраивает участок вокруг его центра (`forceReloadArea`); если GPS вне выбранного региона — пометка «GPS вне региона», правило D1 (авто-подбор) не тронуто |
 | WebConsole (D1-P4) | `MainActivity`: `WebChromeClient.onConsoleMessage` → logcat тег `LN.WebConsole` **строго под `BuildConfig.DEBUG`** (JS-ошибки видны без chromium-консоли) |
@@ -681,7 +707,8 @@ flowchart LR
 | [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride; **B5: болтанка 45°±10° 60 с → 0 смен оси и \|Δaz\|<30°, честная смена не раньше MIN_AXIS_HOLD_MS, сильный разрыв ×1.7 немедленно, деградация магнитометра (порог 1.15, C1), `azimuthTrusted`**, знаки склонения), **MagneticHealth (полоса ±20 %, скачок, провал, шум ±5 %, std>5)**, **RotationFreezeDetector (залипание при живом акселерометре, телефон лежит — не залипание, живой вектор), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
 | [Scan360Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/Scan360Test.kt) | знак фазы (не антипод), неравномерное покрытие, `weightCap`, дедуп по `packetId` при Cadence пинга, `carryover` после abort, счётчики `noHeading`/`rejected`/`saturated`, `solve3`, gate, пассивное окно |
 | [SignalMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SignalMathTest.kt) | `trueSignalDbm` ниже пола, ≈RSSI при высоком SNR, `noiseFloorDbm`, кламп SNR |
-| [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |
+| [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет; **R3: `deltaBlockingCalibratedStale`/`deltaBlockingFieldFitStale` — подавление цели при ЛЮБОМ age, старая семантика age-гейта = дефект D3**), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |
+| [DeltaRejectTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DeltaRejectTest.kt) | **R3 (H1-фикс, D3/D4):** last-known координаты со свежими RTC-часами (`age≈0`) подавляются Δ-серией при ЛЮБОМ возрасте (`state().targetLat=null`); Δ-валидный пакет восстанавливает цель (недеструктивное подавление: серия обнуляется, фикс не стирался); регрессия GO_TO при согласованной позиции |
 | [NavigatorEngineTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/NavigatorEngineTest.kt) | градиент получает сырые S, `rawS` не сглажен, сброс пассивной модели при уходе > 20 м и выживание при короткой ходьбе, приоритеты слепого арбитража (лучи vs φ vs вырожденные лучи), wedge-гейт, immediateness RUNNING-стрелки, `SOURCE_SWITCH_STREAK`, slew-limit, **watchdog курса T8–T10 (rx-vs-change: стояние 30 с → silent=false; тишина 4 с → silent=true, stale подавлен; стояние 5 с — тихо)** |
 | [SpatialLocatorTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorTest.kt) | гейты (≥20 точек, база ≥50 м), восстановление цели ≤50 м при тихом шуме, ≤100 м при 2 дБ, вытеснение кольца |
 | [SpatialLocatorV2Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SpatialLocatorV2Test.kt) | T3.2: восстановление ≤50 м в лесу (`n = 3.8`) и поле (`n = 2.2`), `b > 0` при данных с тенью и `b ≈ 0` без неё, ridge к `b → 0` без курсового разнообразия, совет вдоль большой оси, флаг зеркальной неоднозначности, облако ≥15 / ≤300 гипотез, guard неинформативности |
@@ -697,7 +724,7 @@ flowchart LR
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 326 тестов, JVM, без устройства (0 падений)
+./gradlew :app:testDebugUnitTest     # 350 тестов, JVM, без устройства (0 падений)
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```

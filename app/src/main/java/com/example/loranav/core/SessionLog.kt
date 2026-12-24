@@ -36,6 +36,14 @@ class SessionLog {
         val gate: String? = null,
         /** Событие != "packet": "scan-start"/"scan-finish"/"abort"/"reset" и т.п. */
         val event: String? = null,
+        /**
+         * R7: снимок картового модуля для event="map-snapshot" — строка
+         * «plotApprox=…;own=…,age=…;target=…,valid=…;streak=N;region=…».
+         * Нативный аналог plotCenter = ownDisplay (центр участка = своя
+         * позиция после R2-фикса); при РУЧНОМ выборе региона (#mregion)
+         * центр ≠ своя позиция — поле намеренно названо plotApprox.
+         */
+        val mapSnapshot: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -82,6 +90,7 @@ class SessionLog {
         num("binsFilled", e.binsFilled)
         str("gate", e.gate)
         str("event", e.event)
+        str("mapSnapshot", e.mapSnapshot)
         return sb.toString()
     }
 
