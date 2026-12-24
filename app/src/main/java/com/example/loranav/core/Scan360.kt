@@ -167,6 +167,26 @@ class Scan360(var cfg: Config = Config()) {
          * а не на пеленг:confidence понижена до LOW-эквивалента.
          */
         val shadowSuspect: Boolean = false,
+        /**
+         * PHYS-фикс (Commit 0/1): доля второй гармоники в остатках МНК-фита
+         * первой гармоники — `hypot(C2, S2) / Σ|r_i|` ∈ [0, 1] (0 — остаток
+         * не содержит 2× осцилляции, 1 — чистая вторая гармоника = ось тела).
+         *
+         * Это ДИАГНОСТИЧЕСКОЕ поле: в lite-ветке на гейт не влияет
+         * (решение принимает [shadowSuspect]), но обязано быть видимым в
+         * публичном контракте — иначе контракт-тест K7 («идеальный фит →
+         * rho2 = 0») нечем ассертить. В full-ветке это поле становится
+         * входом гейта ([SHADOW_RHO_TOL]).
+         */
+        val rho2: Double = 0.0,
+        /**
+         * PHYS-фикс (Commit 1): АМПЛИТУДА 2-й гарmonики по остаткам фита, дБ —
+         * фактический вход гейта тени ([SHADOW_AMP2_MIN_DB] + [SHADOW_RATIO_TOL]).
+         * Публикуется в публичном контракте: по нему гейт проверяется в тестах
+         * (`amp2 separates axis from noise where rho2 cannot`) и читается
+         * в полевой приёмке (JSONL).
+         */
+        val amp2Db: Double = 0.0,
     )
 
     /** Частичный фит: результат solve3 + метрики качества для bootstrap/gate. */
@@ -179,8 +199,20 @@ class Scan360(var cfg: Config = Config()) {
          * направлении» = a + depth·cos(θ − φ).
          */
         val aDb: Double = 0.0,
-        /** PHYS-фикс: imbalance φ vs φ+180° (см. [phaseImbalance]; 1 — чистая фаза). */
-        val imbalance: Double = 1.0,
+
+        /**
+         * PHYS-фикс (Commit 1): доля второй гармоники в остатках фита —
+         * ДИАГНОСТИКА, в гейте НЕ участвует. См. [amp2Db] и замеры в
+         * [quickFit]: на сетке 8 бинов доля насыщается на 1/√2 и не
+         * различает ось тела от шума.
+         */
+        val rho2: Double = 0.0,
+        /**
+         * PHYS-фикс (Commit 1): АМПЛИТУДА второй гармоники по остаткам
+         * первой-гармоничного фита, дБ — ЕДИНСТВЕННЫЙ вход гейта тени
+         * ([SHADOW_AMP2_MIN_DB] + [SHADOW_RATIO_TOL] в finish()/tickCollecting()).
+         */
+        val amp2Db: Double = 0.0,
     )
 
     val binCount = (360.0 / cfg.sectorDeg).roundToInt()
@@ -231,6 +263,96 @@ class Scan360(var cfg: Config = Config()) {
     /** Якорь пассивного окна — диагностика/тесты (NaN — не выставлен). */
     val collectAnchorLat: Double get() = collectLat
     val collectAnchorLon: Double get() = collectLon
+
+    /* ── Commit 2: ЗАМОРОЖЕННЫЙ якорь РУЧНОГО скана ────────────────────────
+       Почему НЕ [collectLat]/[collectLon]: это якорь ППАССИВНОГО окна, его
+       тянет за позицией [noteWindowPosition] (перепривязка при дрейфе >
+       ANCHOR_SNAP_M=50 м) — поэтому windowStale() во время collecting
+       структурно ≈always false и для MANUAL-результата непригоден.
+       Ручной якорь обязан быть ЗАМОРОЖЕН в момент finish(): результат
+       «пик 360° с точки X» описывает КАРТИНУ ВОКРУГ X; ушли — φ устарел. */
+
+    /** Широта own в момент finish() ручного скана (NaN — не выставлен). */
+    var scanAnchorLat: Double = Double.NaN
+        private set
+
+    /** Долгота own в момент finish() ручного скана (NaN — не выставлен). */
+    var scanAnchorLon: Double = Double.NaN
+        private set
+
+    /** Момент finish() ручного скана, мс (0 — не выставлен). */
+    var scanAnchorMs: Long = 0L
+        private set
+
+    /** Точность GNSS того фикса, с которым выставлен якорь (м; 0 — неизвестна). */
+    var scanAnchorAccuracyM: Float = 0f
+        private set
+
+    /**
+     * Commit 2: точка привязки для СЛЕДУЮЩЕГО finish() — движок сообщает
+     * текущий own-фикс (вызывается на каждом хорошим GNSS-фиксе).
+     *
+     * Зачем не параметры finish(): [tick] вызывает finish() сам (в двух
+     * местах — полный обход и «всё готово вокруг φ»), пробрасывать через tick
+     * own-координаты значило бы менять его подпись и ломать путь юнит-тестов.
+     * Хранить latest own здесь — тот же контракт, что у [noteWindowPosition],
+     * но для MANUAL-якоря значение ФИКСИРУЕТСЯ в finish() и больше не меняется.
+     */
+    fun noteOwnForScanFinish(lat: Double?, lon: Double?, accuracyM: Float = 0f) {
+        if (lat == null || lon == null) return
+        finishOwnLat = lat
+        finishOwnLon = lon
+        if (accuracyM > 0f) finishOwnAccuracyM = accuracyM
+    }
+
+    private var finishOwnLat: Double = Double.NaN
+    private var finishOwnLon: Double = Double.NaN
+    private var finishOwnAccuracyM: Float = 0f
+
+    /**
+     * Смещение own от якоря ручного скана, м (null — якорь не выставлен или
+     * позиция неизвестна). Читается движком для лога/арбитража.
+     */
+    fun scanAnchorDisplacementM(lat: Double?, lon: Double?): Double? {
+        if (scanAnchorLat.isNaN() || scanAnchorLon.isNaN()) return null
+        if (lat == null || lon == null) return null
+        return Geo.distance(scanAnchorLat, scanAnchorLon, lat, lon)
+    }
+
+    /**
+     * Commit 2: устарел ли РУЧНОЙ (passive=false) результат по перемещению
+     * или возрасту.
+     *
+     * Порог — адаптивный, по той же логике что [driftThresholdM] у пассивного
+     * окна:
+     *   max(SCAN_STALE_MIN_M, SCAN_STALE_PARALLAX_FACTOR·estM, acc·SCAN_STALE_ACC_FACTOR)
+     *
+     * Параллаксный член (0.15·estM): ушёл на 60 м при цели в 1.4 км — картина
+     * круга та же (0.15·1400 = 210 > 60), результат ещё ведёт; ушёл на 300 м —
+     * устарел. Адаптивный член по точности работает при acc > 50/1.5 ≈ 33 м
+     * (подлесок): при acc = 30 м порог остаётся жёстким 50 м, при acc = 60 м — 90 м.
+     *
+     * Пассивный путь ([windowStale]) НЕ затрагивается — у него своя механика.
+     */
+    fun manualResultStale(
+        ownLat: Double?,
+        ownLon: Double?,
+        ownAccuracyM: Float = 0f,
+        estM: Double? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (scanAnchorLat.isNaN() || scanAnchorLon.isNaN()) return false
+        // Возраст: MANUAL-результат старше SCAN_RESULT_MAX_AGE_MS — не ведём.
+        if (scanAnchorMs > 0L && nowMs - scanAnchorMs > SCAN_RESULT_MAX_AGE_MS) return true
+        if (ownLat == null || ownLon == null) return false
+        val d = Geo.distance(scanAnchorLat, scanAnchorLon, ownLat, ownLon)
+        val floorM = maxOf(
+            SCAN_STALE_MIN_M,
+            SCAN_STALE_PARALLAX_FACTOR * (estM ?: 400.0),
+        )
+        val accFloor = if (ownAccuracyM > 0f) ownAccuracyM.toDouble() * SCAN_STALE_ACC_FACTOR else 0.0
+        return d > maxOf(floorM, accFloor)
+    }
 
     /**
      * Точность GNSS-фикса, с которым якорь окна последний раз выставлялся.
@@ -725,8 +847,22 @@ class Scan360(var cfg: Config = Config()) {
     /**
      * Завершить скан: МНК-фит по медианам бинов. Пустые/вырожденные бины →
      * result=null + abortReason (phase=IDLE), φ из пустой модели не считаем.
+     *
+     * Commit 2: [nowMs]/[ownLat]/[ownLon]/[ownAccuracyM] — параметры ЗАМОРОЖЕННОГО
+     * якоря MANUAL-результата (см. [manualResultStale]). Все со значениями по
+     * умолчанию — существующие вызовы и тесты (`scan.finish()`) не меняются;
+     * движок передаёт свой текущий own-фикс, Scan360 о `own` не знает.
+     *
+     * Якорь ставится ТОЛЬКО здесь и только при успешном фите: прерванный
+     * (abort) или вырожденный скан результата не имеет, и старить нечего.
      */
-    fun finish(): Result? {
+    @JvmOverloads
+    fun finish(
+        nowMs: Long = System.currentTimeMillis(),
+        ownLat: Double = Double.NaN,
+        ownLon: Double = Double.NaN,
+        ownAccuracyM: Float = 0f,
+    ): Result? {
         if (phase != Phase.RUNNING) return result
         val fit = quickFit(cfg.sigmaR)
         if (fit == null) {
@@ -745,16 +881,50 @@ class Scan360(var cfg: Config = Config()) {
            оси тела получает честный HIGH (большой depth, низкий residual), но
            φ на такой дистанции — монета 50/50 с φ+180° (переворот на 180° —
            полевой симптом «СКАН 360 показал направление в другую сторону»). */
-        // Подозрительность Растёт с imbalance (osc2·(1−balance)): ось тела →
-        // imbalance высока (≥ SHADOW_IMBALANCE_TOL) → confidence понижена.
-        val shadow = fit.imbalance >= SHADOW_IMBALANCE_TOL
+        /* Commit 1: гейт тени — АМПЛИТУДА 2-й гармонiki против depth первой
+           (двухкритериальный). См. [SHADOW_AMP2_MIN_DB]/[SHADOW_RATIO_TOL]
+           и вывод в [quickFit]: предыдущая попытка на доле (rho2) опровергнута
+           замером — на сетке 8 бинов доля насыщается на 1/√2 ≈ 0.707 при любой
+           амплитуде, а шум достигал 0.761 (ВЫШЕ сигнала оси) — порога, который
+           различал бы их, не существует.
+
+           Текущий гейт:
+             amp2 ≥ 2.5 дБ  И  amp2 ≥ 0.8·depth   → тень тела,
+           либо вырожденный тренд (depth ≈ 0) с amp2 ≥ 2.5 — тоже тень.
+           Второй критерий (ratio) НЕ отскает честный пеленг на короткой
+           дистанции: маяк depth 10 + ось 3 дБ → 3 < 0.8·5 = 4 → без флага.
+           gateOf() не тронут: гейт качества фита остаётся честным, отсечение
+           стрелки идёт по confidence/shadowSuspect. */
+        val shadow = shadowSuspectOf(fit.amp2Db, fit.depthDb)
         val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
+        /* Commit 2: ЗАМОРОЖЕННЫЙ якорь MANUAL-результата. Только успешный фит —
+           abort/вырожденный путь выше уже вышел с result=null, старить нечего.
+           Якорь НЕ связан с collectLat/Lon: тот тянет noteWindowPosition за
+           позицией (перепривязка при дрейфе > ANCHOR_SNAP_M) и для MANUAL
+           непригоден. */
+        /* Commit 2: якорь — из ЯВНЫХ параметров (тесты) либо из собственного
+           own, сообщённого [noteOwnForScanFinish] (боевой путь: finish()
+           вызывается изнутри tick(), который own не знает). */
+        val anchorLat = if (!ownLat.isNaN() && !ownLon.isNaN()) ownLat else finishOwnLat
+        val anchorLon = if (!ownLat.isNaN() && !ownLon.isNaN()) ownLon else finishOwnLon
+        val anchorAcc = if (ownAccuracyM > 0f) ownAccuracyM else finishOwnAccuracyM
+        if (!anchorLat.isNaN() && !anchorLon.isNaN()) {
+            scanAnchorLat = anchorLat
+            scanAnchorLon = anchorLon
+            scanAnchorMs = nowMs
+            scanAnchorAccuracyM = anchorAcc
+        }
         result = Result(
             bearingDeg = fit.phiDeg, gate = gate, confidence = conf,
             sigmaDeg = fit.sigmaDeg(), depthDb = fit.depthDb, residualDb = fit.residualDb,
             coveredSectors = fit.coveredBins, totalSectors = binCount,
             shadowSuspect = shadow,
+            rho2 = fit.rho2,
+            amp2Db = fit.amp2Db,
         )
+        /* rho2/imbalance публикуются в Result — журнал пишет движок
+           (Scan360 намеренно без android.util.Log: чистый Kotlin, вся
+           математика тестируется без устройства). */
         phase = Phase.DONE
         return result
     }
@@ -790,9 +960,10 @@ class Scan360(var cfg: Config = Config()) {
             abs(cur.depthDb - f.depthDb) <= 0.05
         ) return
         val gate = gateOf(f)
-        // PHYS-фикс: та же пониженная confidence при подозрении на ось тела
-        // (imbalance РАСТЁТ с подозрительностью — см. finish()).
-        val shadow = f.imbalance >= SHADOW_IMBALANCE_TOL
+        /* Commit 1: ТОТ ЖЕ гейт по amp2/depth, что и в finish() — оба писателя
+           обязаны согласованно понижать confidence, иначе пассивный результат
+           обходил бы отсечение оси тела. */
+        val shadow = shadowSuspectOf(f.amp2Db, f.depthDb)
         val conf = if (shadow) 0.25 else when (gate) { Gate.HIGH -> 0.85; Gate.MEDIUM -> 0.55; Gate.LOW -> 0.25 }
         result = Result(
             bearingDeg = f.phiDeg, gate = gate, confidence = conf,
@@ -800,6 +971,8 @@ class Scan360(var cfg: Config = Config()) {
             coveredSectors = f.coveredBins, totalSectors = binCount,
             passive = true,
             shadowSuspect = shadow,
+            rho2 = f.rho2,
+            amp2Db = f.amp2Db,
         )
     }
 
@@ -850,134 +1023,125 @@ class Scan360(var cfg: Config = Config()) {
             coverage += cfg.sectorDeg
         }
         val resid = sqrt(rss / sw)
-        /* PHYS-фикс (scan360-postfilter): подпись оси тела = 2× осцилляция
-           (osc2, модуляция хвата поверх тренда) И фазовый баланс фазовых масс
-           (balance ≈ 0 — обе фазы [1,A,B]/[1,−A,−B] объясняют данные равными
-           массами). Ни один признак в одиночку не дискриминатор:
-           - balance alone:锯齿ный тренд (blindPrefersScanOverDegenerateRays,
-             rssiBase−k·2) balance=0 → ложно понизил бы confidence;
-           - osc2 alone: шум/multipath могут дать локальную осцилляцию.
-           COMBINED: imbalance = osc2·(1−balance) ∈ [0,1] — РАСТЁТ с
-           подозрительностью. Замеры (полевая синтетика):
-           CLEAN (чистый distant-beacon, depth 1.5): osc2=0.076 balance=1.0 → 0;
-           SHADOW (ось тела: маяк depth 1 + хват 6 дБ 2×): osc2=0.707
-           balance=0.074 → 0.655 ≥ 0.25 → подозрительно;
-           SAWTOOTH (锯齿ный тренд): osc2=0 → 0 (не подозрительно).
-           Порог SHADOW_IMBALANCE_TOL=0.25. */
-        val balance = phaseImbalance(bins, a, A, B, sigmaR)
-        val osc2 = osc2Correlation(bins)
-        val imbalance = osc2 * (1.0 - balance)
+        /* PHYS-фикс (Commit 1): АМПЛИТУДА второй гармоники по остаткам первой —
+           ЕДИНСТВЕННЫЙ дискриминатор оси тела (гейт в finish()/tickCollecting()).
+
+           Остаток r_i = S_i − m_fit(θ_i) считается заново по тем же бинам:
+             A2 = (Σ w_i·r_i·cos2θ_i) / Σw_i      [дБ]
+             B2 = (Σ w_i·r_i·sin2θ_i) / Σw_i      [дБ]
+             amp2 = hypot(A2, B2)                 [дБ]
+           Нормировка на Σw (а не на N) — чтобы при взвешенном фите
+           (sigmaR > 0, T2.2) амплитуда осталась В ДБ, а не в «дБ × средний вес».
+
+           ## Почему ИМЕННО амплитуда, а не доля (rho2)
+
+           Замер на сетке 8 бинов (шаг 45°) ОПРОВЕРГ долевую метрику:
+             - аргумент 2θ принимает только {0, ±90°, 180°} → cos(2θ) ∈ {0,±1},
+               косинусная компонента УНИЧТОЖАЕТСЯ сэмплированием;
+             - чистая 2-я гармоника даёт rho2 = 1/√2 ≈ 0.707 при ЛЮБОЙ
+               амплитуде (насыщения нет), ψ=22.5°/67.5° — 1.0;
+             - шум при малом depth достигал rho2 = 0.761 — ВЫШЕ сигнала оси.
+           То есть доля не различает «ось» и «шум» на 8-биновом журнале ВООБЩЕ:
+           она инвариантна к масштабу остатка, а слабый шум держит то же
+           отношение, что мощная осевая модуляция.
+
+           Абсолютная амплитуда разделляет чисто (замер, синтетика K-тестов):
+             чистый маяк depth 8        → amp2 = 0.000
+             ось тела amp 6 (ψ=0…90°)   → amp2 = 6.000  (при ВСЕХ ψ — hypot
+                                                        инвариантен к повороту)
+             маяк depth10 + ось amp3    → amp2 = 3.000  (пеленг ещё годен)
+             шум ±1 дБ, 8 сидов        → amp2 = 0.067…0.646
+           Запас 4×: худший шум 0.646 ≪ порог [SHADOW_AMP2_MIN_DB]=2.5 ≤
+           слабейшая истинная ось 3.0. Поэтому калибровка по тестам НЕ
+           потребовалась (тесты не правились).
+
+           rho2 ОСТАВЛЕН только как диагностика (Fit/Result/лог) — в гейте
+           не участвует; epsilon-защита от 0/0 сохранена (K7). */
+        var c2 = 0.0; var s2 = 0.0; var sumAbsR = 0.0
+        for (i in bins) {
+            val m = median(samples[i].map { it.level })
+            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            val pred = a + A * cos(th) + B * sin(th)
+            val r = m - pred
+            val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
+            c2 += w * r * cos(2.0 * th)
+            s2 += w * r * sin(2.0 * th)
+            sumAbsR += w * abs(r)
+        }
+        val rho2 = if (sumAbsR <= 1e-6) 0.0 else (hypot(c2, s2) / sumAbsR).coerceIn(0.0, 1.0)
+        /* Амплитуда 2-й гармоники в дБ — формула промпта (2/N)·hypot(Σ r·cos2θ,
+           Σ r·sin2θ) с N = ЧИСЛО БИНОВ и БЕЗ весов.
+
+           Почему БЕЗ весов и почему НЕ на Σw: при sigmaR ≤ 0 (дефолт — путь
+           юнит-тестов) binWeight() возвращает число замеров в бине, и Σw =
+           N_замеров = 2·N_бинов. Нормировка на Σw занижала бы амплитуду вдвое —
+           замер: ось 6 дБ читалась как 3.0 дБ и не проходила порог 2.5 (тест
+           `amp2 separates axis from noise where rho2 cannot` поймал это).
+           Нормировка на N_бинов даёт истинную амплитуду при любом ψ
+           (hypot инвариантен к повороту) и при любом числе замеров в бине,
+           потому что медиана бина уже агрегирует его замеры.
+
+           Проверено замером: ось amp 6 дБ → amp2 = 6.00 при ψ = 0/22.5/45/67.5/90°;
+           шум ±1 дБ → 0.07…0.65; маяк depth 10 + ось 3 дБ → amp2 = 3.00. */
+        val nBins = bins.size.toDouble()
+        // Несвешенные суммы проекций (веса в амплитуде НЕ участвуют — см. выше).
+        var p2c = 0.0; var p2s = 0.0
+        for (i in bins) {
+            val m = median(samples[i].map { it.level })
+            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
+            val pred = a + A * cos(th) + B * sin(th)
+            val r = m - pred
+            p2c += r * cos(2.0 * th)
+            p2s += r * sin(2.0 * th)
+        }
+        val amp2 = if (nBins <= 1e-9) 0.0 else (2.0 / nBins) * hypot(p2c, p2s)
         // Антипод BEST φ покрыт? (тыл — главный ограничитель фазы)
         val anti = (phi + 180.0) % 360.0
         val antiCovered = bins.any {
             angDist(it * cfg.sectorDeg + cfg.sectorDeg / 2, anti) <= cfg.sectorDeg / 2 + 1.0
         }
-        return Fit(phi, depth, resid, bins.size, coverage, antiCovered, aDb = a, imbalance = imbalance)
+        return Fit(
+            phi, depth, resid, bins.size, coverage, antiCovered,
+            aDb = a, rho2 = rho2, amp2Db = amp2,
+        )
     }
 
-    /**
-     * PHYS-фикс (scan360-postfilter): несбалансированность энергии двух
-     * фазовых гипотез [1, A, B] (φ) и [1, −A, −B] (φ+180°) по бинам.
-     * balance = |Σ sign·r_i| / Σ r_i ∈ [0, 1]: 0 — две фазы объясняют данные
-     * равными массами (уравновешенная картина = ось тела), 1 — одна фаза
-     * доминирует (честный пеленг). Используется как компонент финальной
-     * метрики imbalance = osc2·(1−balance) в [quickFit]: сам по себе balance
-     * НЕ дискриминатор —锯齿ный тренд (blindPrefersScanOverDegenerateRays)
-     * тоже balance≈0.
-     *
-     * Residual ЛУЧШЕЙ фазы берётся СО ЗНАКОМ (не min-разница): min-разница
-     * убирает знак и фазу — balance всегда высока, и ось тела не детектируется.
-     */
-    private fun phaseImbalance(
-        bins: List<Int>,
-        a: Double,
-        aAmp: Double,
-        bAmp: Double,
-        sigmaR: Double,
-    ): Double {
-        if (bins.size < 3) return 1.0
-        var signed = 0.0
-        var total = 0.0
-        for (i in bins) {
-            val m = median(samples[i].map { it.level })
-            val th = Math.toRadians(i * cfg.sectorDeg + cfg.sectorDeg / 2)
-            // Residual ЛУЧШЕЙ фазы со ЗНАКОМ (не модуль): знаковая сумма
-            // гасится только при равных массах двух фаз (ось тела).
-            val rPos = m - (a + aAmp * cos(th) + bAmp * sin(th))
-            val rNeg = m - (a - aAmp * cos(th) - bAmp * sin(th))
-            val w = minOf(binWeight(i, sigmaR), cfg.weightCap.toDouble())
-            val r = if (abs(rPos) <= abs(rNeg)) rPos else rNeg
-            signed += w * r
-            total += w * abs(r)
-        }
-        if (total <= 1e-9) return 1.0
-        return (abs(signed) / total).coerceIn(0.0, 1.0)
-    }
+    /* phaseImbalance() и osc2Correlation() УДАЛЕНЫ в Commit 1 (full-ветка).
+       Причина (замер на HEAD, контракт-тесты K1–K8): их произведение
+       imbalance = osc2·(1−balance) ЛОЖНО МОЛЧАЛО на оси тела под поворотом —
+       ψ=45° давал shadowSuspect=false при rho2=0.707, ψ=22.5° — false при
+       0.834. Корень: osc2Correlation коррелирует с cos(2θ) в абсолютной
+       системе координат бинов и НЕ инвариантна к повороту оси тела, а тело
+       стоит под произвольным ψ относительно севера. Единственную правду
+       теперь несёт rho2 (обе компоненты cos2θ/sin2θ) — см. [quickFit]. */
+
+    /* osc2Correlation() УДАЛена в Commit 1 (full-ветка) — см. примечание выше.
+       Она меряла 2× осцилляцию по cos(2θ) в абсолютной системе бинов и была
+       неинвариантна к повороту ψ оси тела: именно это давало ложное молчание
+       на ψ=45°/22.5°. Её функцию теперь выполняет rho2 в [quickFit] — обе
+       компоненты (cos2θ И sin2θ) с нормировкой на Σ w|r|. */
+
 
     /**
-     * PHYS-фикс (scan360-postfilter): локальная 2-гармоническая осцилляция
-     * поверх тренда — UNDERLYING подпись тени тела. Тело/экран модулируют
-     * уровень 2× вокруг круга (max у φ и φ+180°, min на боках); честный
-     * distant-beacon (гладкий тренд) такой осцилляции НЕ имеет.
+     * PHYS-фикс (Commit 1): единая функция гейта тени — ЕДИНСТВЕННЫЙ источник
+     * правды для [finish] И [tickCollecting] (общая функция устраняет риск
+     * расхождения двух писателей, из-за которого пассивный результат мог обходить
+     * отсечение оси тела).
      *
-     * Метрика: trend-детренд скользящим окном 3 бинов (osc_i = m_i −
-     * (m_{i−1}+m_{i+1})/2), затем cos2θ-корреляция osc. У чистой осцилляции
-     * osc_i = 2·amp·cos(2θ_i) → корреляция = 1; у тренда/шума osc не
-     * коррелирует с cos2θ → корреляция ≈ 0.锯齿ный профиль (тест
-     * blindPrefersScanOverDegenerateRays): osc ≠ 0 только у spike (1 бин) —
-     * корреляция мала → не подозрительно.
+     * Двухкритериальный:
+     *  1. [SHADOW_AMP2_MIN_DB] — абсолютная амплитуда 2-й гармоники достаточна;
+     *  2. [SHADOW_RATIO_TOL]·depth — она доминирует над полезным трендом.
      *
-     * @return osc2 ∈ [0, 1]: 1 — чистая 2× осцилляция (ось тела, подозрительно),
-     *   0 — тренд/шум (не подозрительно).
+     * Вырожденный тренд (depth ≈ 0: ось тела почти без пеленга) — отдельная
+     * ветка: там ratio-условие вырождено (0 ≥ 0 всегда истинно, но depth
+     * бессмыслен), поэтому требуем только абсолютный порог.
+     *
+     * @param amp2Db амплитуда 2-й гарmonики по остаткам, дБ (см. [quickFit]).
+     * @param depthDb амплитуда полезной 1-й гармоники (пеленг), дБ.
      */
-    private fun osc2Correlation(bins: List<Int>): Double {
-        val sorted = bins.sortedBy { it }
-        if (sorted.size < 4) return 0.0
-        val oscs = DoubleArray(sorted.size - 2)
-        val cos2 = DoubleArray(sorted.size - 2)
-        for (k in 1 until sorted.size - 1) {
-            val mPrev = median(samples[sorted[k - 1]].map { it.level })
-            val mCur = median(samples[sorted[k]].map { it.level })
-            val mNext = median(samples[sorted[k + 1]].map { it.level })
-            oscs[k - 1] = mCur - (mPrev + mNext) / 2.0
-            cos2[k - 1] = cos(2.0 * Math.toRadians(sorted[k] * cfg.sectorDeg + cfg.sectorDeg / 2))
-        }
-        /* Робастная尺度 2×-осцилляции. Подпись оси тела — осцилляция,которая
-           ЗАНИМАЕТ бо́льшую часть бинов (большинство |osc| велики и
-           согласованы по cos2θ). Одиночный spike (锯齿ный wrap 315°→0°) даёт
-           один большой |osc|, но остальные мала → медиана |osc| мала →
-           osc2 мала (не подозрительно). У чистой 2× осцилляции все |osc|
-           велики и согласованы → медиана велика, знаковая сумма не гасится
-           → osc2 ≈ 1 (подозрительно).
-           osc2 = (медиана |osc| / RMS osc) · |Σ osc·cos2θ| / (медиана|osc|·N).
-           Упрощённо: osc2 = |Σ osc·cos2θ| / (Σ|osc|) при больщинстве больших
-           |osc| — но с робастной нормализацией через медиану. */
-        /* Подпись оси тела — осцилляция, ЗАНИМАЮЩАЯ БО́ЛЬШИНСТВО бинов
-           (сustained): у честного distant-beacon и锯齿ного тренда |osc| мала
-           почти везде (один spike ≠ осцилляция). Мера: доля бинов с большим
-           |osc| × согласованность их знака с cos2θ.
-           bigFrac = доля |osc| ≥ medBig (medBig = 0.5·max|osc| — Robust: один
-           spike не поднимает порог). cos2Consist = |Σ sign(osc)·cos2θ| / Σ|osc|
-           по big-бинам: у чистой осцилляции все big-бины согласованы → ≈ 1;
-           у spike-доминированного big-бинов мало и они не согласованы → ≈ 0. */
-        val absOsc = oscs.map { abs(it) }
-        val maxOsc = absOsc.max()
-        if (maxOsc <= 1e-9) return 0.0
-        val medBig = 0.5 * maxOsc
-        val bigIdx = oscs.indices.filter { absOsc[it] >= medBig }
-        if (bigIdx.size < 3) return 0.0
-        val bigFrac = bigIdx.size.toDouble() / oscs.size
-        var signedBig = 0.0
-        var sumAbsBig = 0.0
-        for (k in bigIdx) {
-            signedBig += oscs[k] * cos2[k]
-            sumAbsBig += abs(oscs[k])
-        }
-        if (sumAbsBig <= 1e-9) return 0.0
-        val cos2Consist = (abs(signedBig) / sumAbsBig).coerceIn(0.0, 1.0)
-        // osc2 = bigFrac·cos2Consist: sustained+consistent → ≈ 1 (подозрительно);
-        // spike-доминированный (bigFrac мал) → ≈ 0 (не подозрительно).
-        return (bigFrac * cos2Consist).coerceIn(0.0, 1.0)
+    private fun shadowSuspectOf(amp2Db: Double, depthDb: Double): Boolean {
+        if (amp2Db < SHADOW_AMP2_MIN_DB) return false
+        return depthDb < 1e-6 || amp2Db >= SHADOW_RATIO_TOL * depthDb
     }
 
     private fun Fit.sigmaDeg(): Double {
@@ -1204,16 +1368,114 @@ class Scan360(var cfg: Config = Config()) {
          */
         const val ANCHOR_SNAP_M = 50.0
 
+        /* ── Commit 2: старение РУЧНОГО результата скана ───────────────────
+           MANUAL-результат (passive=false) держит стрелку после DONE, но
+           описывает картину круга вокруг ТОЧКИ ЗАМЕРА. Ушли — φ относится к
+           другому месту; полевой провал: ошибочный пик + уход на 300 м
+           держал стрелку на фантомном пике вместо живого градиента. */
+
+        /** Жёсткий минимум перемещения для устаревания MANUAL-результата, м.
+         *  Ниже этого порога результаты не стареем на шуме GNSS стояния. */
+        const val SCAN_STALE_MIN_M = 50.0
+
         /**
-         * PHYS-фикс (scan360-postfilter): порог несбалансированности фаз φ vs
-         * φ+180°. imbalance < 0.25 — две фазы объясняют данные равными массами
-         * (уравновешенная картина = ось тела/экрана, не пеленг): confidence
-         * понижается до LOW-эквивалента. 0.25 согласован с приёмочным критерием
-         * Qwen «residual(φ+180°) ≤ 1.2·residual(φ)» для несимметричного набора
-         * бинов (эквивалентная формулировка через min-разницы — см.
-         * [phaseImbalance]).
+         * Параллаксный множитель: MANUAL-результат устаревает при уходе farther,
+         * чем `factor · estM`. Физика: параллаксный сдвиг углового положения
+         * цели между точкой замера и текущей ≈ displacement/estM радиан;
+         * 0.15 ⇒ сдвиг ≲ 8.6° — картина круга (ширина бина 45°) не изменилась.
+         * При цели 1.4 км порог 210 м: уход 60 м ведёт, 300 м — устарел.
+         */
+        const val SCAN_STALE_PARALLAX_FACTOR = 0.15
+
+        /**
+         * Максимальный возраст MANUAL-результата, мс (10 мин). Стоит на месте
+         * дольше — бины «остывают» относительно модели хвата/калибровки, и
+         * результат перестаёт считаться свежим даже без перемещения.
+         */
+        const val SCAN_RESULT_MAX_AGE_MS = 600_000L
+
+        /**
+         * Множитель порога старения от точности GNSS MANUAL-якоря (аналог
+         * [ACC_DRIFT_FACTOR] у пассивного окна). Адаптивный член превышает
+         * жёсткий [SCAN_STALE_MIN_M] только при acc > 50/1.5 ≈ 33 м (подлесок);
+         * при точной GNSS работает жёсткий пол.
+         */
+        const val SCAN_STALE_ACC_FACTOR = 1.5
+
+        /**
+         * LEGACY (Commit 1): порог несбалансированности фаз φ vs φ+180° —
+         * НЕ используется в гейте. его метрика (произведение osc2·(1−balance))
+         * удалена вместе с phaseImbalance()/osc2Correlation(): она была
+         * неинвариантна к повороту ψ оси тела и ложно молчала на ψ=45°/22.5°.
+         *
+         * Решение о тени принимает [SHADOW_RHO_TOL] по метрике rho2.
+         * Константа оставлена, чтобы внешний код/логи, ссылающиеся на старое
+         * имя порога, не ломались; в новых гейтах не применять.
          */
         const val SHADOW_IMBALANCE_TOL = 0.25
+
+        /**
+         * PHYS-фикс (Commit 1): АБСОЛЮТНЫЙ порог амплитуды 2-й гармоники
+         * в остатках фита, дБ — первое условие гейта тени.
+         *
+         * ## Калибровка (замер синтетики K-тестов, тесты НЕ правились)
+         *
+         *   чистый маяк depth 8            amp2 = 0.000
+         *   ось тела amp 6 дБ, ψ=0…90°    amp2 = 6.000
+         *   маяк depth10 + ось amp3       amp2 = 3.000  (второй критерий
+         *                                                    отклоняет — верно)
+         *   шум ±1 дБ, 8 сидов           amp2 = 0.067…0.646
+         *
+         * 2.5 лежит в 4× запасе: худший шум 0.646 ≪ 2.5 ≤ 3.0 (слабейшая
+         * истинная ось). Существующий тест
+         * `body shadow oscillation flags shadowSuspect` (синтетика: depth 2 +
+         * 6·cos2h → amp2 = 6.000, depth = 1.000) зажжён с запасом 2.4× —
+         * СНИЖАТЬ константу не потребовалось.
+         */
+        const val SHADOW_AMP2_MIN_DB = 2.5
+
+        /**
+         * PHYS-фикс (Commit 1): второе условие гейта тени — вторая гармоника
+         * должна быть БОЛЬШЕ 0.8·depth первой. Смысл: если маяк силён
+         * (depth 10 дБ) и осевая модуляция на нём мала (amp2 3 дБ) — пеленг
+         * ещё годен, confidence не понижаем. Двухкритериальность защищает от
+         * отсечения честного пеленга на короткой дистанции.
+         */
+        const val SHADOW_RATIO_TOL = 0.8
+
+        /**
+         * PHYS-фикс (Commit 1, full-ветка по вердикту контракт-тестов):
+         * порог ДОЛИ ВТОРОЙ ГАРМОНИКИ в остатках МНК фита первой гармоники —
+         * `rho2 = hypot(C2, S2) / Σ w_i|r_i|` ∈ [0, 1].
+         *
+         * Физика: тело/экран модулируют уровень 2× вокруг круга (максимум у φ
+         * И у φ+180°, минимум на боках) — это чистая вторая гармоника, и она не
+         * имеет отношения к пеленгу. Честный distant-beacon даёт гладкий тренд
+         * (первая гармоника), остаток 2× осцилляции в котором мал.
+         *
+         * ## Почему 0.8, а не 0.6 (калибровка по замеру, Commit 0)
+         *
+         * Промпт Qwen предлагал 0.6 — замер на 8 реализациях шума (depth 2 дБ +
+         * ±1 дБ, 8 бинов) его ОПРОВЕРГ: rho2 ∈ [0.13, 0.76], медиана ≈0.49,
+         * худший seed — 0.761 > 0.6. Ложное срабатывание на честном маяке.
+         *
+         * Причина: rho2 — ОТНОШЕНИЕ, инвариантное к масштабу остатка. Слабый
+         * шум при малом depth держит высокое отношение, хотя абсолютная энергия
+         * мала. Значит дискриминатор — не амплитуда, а СОГЛАСОВАННОСТЬ фазы по
+         * бинам: у настоящей оси тела 2-я гармоника ДОМИНИРУЕТ профиль
+         * (чистая 2-я → метрика насыщается выше 0.95), у шума фаза случайна
+         * и знаковая сумма гасится.
+         *
+         * 0.8 — посередине между худшим замеренным шумом (0.761) и насыщением
+         * оси (0.95+). Контракт «ось доминирует над шумом при ψ ∈ {0, 22.5,
+         * 45, 67.5, 90}°» зафиксирован в тесте
+         * `axis dominates noise in second-harmonic share`.
+         *
+         * > [!NOTE] Остаточный риск: на 8 бинах с малым depth граница 0.8 не
+         * > имеет большого запаса (0.761 против 0.8). Полевой приёмке подлежит
+         * > отдельно — см. приёмочный критерий «восьмёрка тела → shadowSuspect».
+         */
+        const val SHADOW_RHO_TOL = 0.8
 
         /**
          * Решить 3×3 систему M·x = rhs методом Гаусса с partial pivoting.

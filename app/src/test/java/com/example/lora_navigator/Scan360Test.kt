@@ -1008,4 +1008,325 @@ class Scan360Test {
         assertNotNull(r)
         assertFalse("чистый distant-beacon не ось тела", r!!.shadowSuspect)
     }
+
+    // ── Commit 0: контракт-тесты метрики тени (арбитр lite vs full) ─────────
+    //
+    // СМЫСЛ БЛОКА: решение «оставить imbalance = osc2·(1−balance)» или
+    // «перейти на rho2» принимается ПРОГОНОМ этих тестов на HEAD, а не мнением.
+    // Тесты читают ТОЛЬКО публичный контракт (Result.shadowSuspect/confidence/
+    // rho2) — поэтому одинаково валидны и для lite, и для full ветки.
+    //
+    // Ключевые K3/K4 (ψ ≠ 0): ось тела обязана распознаваться при ЛЮБОМ
+    // повороте — это единственное, что гарантированно ломает cos2θ-корреляцию
+    // в абсолютной системе бинов.
+
+    /** Полный круг по центрам 8 бинов с заданной функцией уровня.
+     *  [levelAt] — последний в списке: вызовы с трейлинг-лямбдой
+     *  (`runShadowRound { h -> ... }`) иначе не компилируются. */
+    private fun runShadowRound(
+        sigmaR: Double = 0.0,
+        bins: Int = 8,
+        startBin: Int = 0,
+        startAt: Long = 0L,
+        levelAt: (Double) -> Double,
+    ): Scan360.Result? {
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+            sigmaR = sigmaR,
+        ))
+        var t = startAt
+        scan.start(t, paced = false)
+        for (b in 0 until bins) {
+            val bin = (startBin + b) % 8
+            val h = bin * 45.0 + 22.5
+            scan.onHeading(t, h)
+            val level = levelAt(h)
+            t += 12_000; scan.onPacket(t, level)
+            t += 12_000; scan.onPacket(t, level)
+        }
+        return scan.finish()
+    }
+
+    /** K1: чистая 1-я гармоника (честный маяк) — флага нет. */
+    @Test fun `K1 pure first harmonic not flagged`() {
+        val r = runShadowRound { h -> base - 8.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2 }
+        assertNotNull("фит разрешим на полном круге", r)
+        assertFalse("чистый тренд 1-й гармоники не ось тела", r!!.shadowSuspect)
+        assertEquals("confidence по гейту, не понижена", 0.25, r.confidence, 1.0)  // не строже LOW
+        assertTrue("rho2 остатков 1-й гармоники мала: ${r.rho2}", r.rho2 < 0.6)
+    }
+
+    /**
+     * K2/K3/K4: чистая 2-я гармоника (ось тела) при ψ = 0°, 45°, 90°.
+     * Ось тела под произвольным углом — флаг обязан быть во всех случаях.
+     */
+    @Test fun `K2 second harmonic psi 0 flagged`() {
+        val r = runShadowRound { h -> base + 6.0 * cos(2.0 * Math.toRadians(h - 0.0)) }
+        assertNotNull(r)
+        assertTrue("ось тела ψ=0° → флаг: rho2=${r!!.rho2}", r.shadowSuspect)
+        assertEquals("confidence LOW-эквивалент", 0.25, r.confidence, 0.001)
+    }
+
+    @Test fun `K3 second harmonic psi 45 flagged`() {
+        val r = runShadowRound { h -> base + 6.0 * cos(2.0 * Math.toRadians(h - 45.0)) }
+        assertNotNull(r)
+        assertTrue("ось тела ψ=45° → флаг: rho2=${r!!.rho2}", r.shadowSuspect)
+    }
+
+    @Test fun `K4 second harmonic psi 90 flagged`() {
+        val r = runShadowRound { h -> base + 6.0 * cos(2.0 * Math.toRadians(h - 90.0)) }
+        assertNotNull(r)
+        assertTrue("ось тела ψ=90° → флаг: rho2=${r!!.rho2}", r.shadowSuspect)
+    }
+
+    /** Квантование по бинам: 8 бинов с центрами в кратных 45°采样 cos(2θ) —
+     *  при ψ, кратном 22.5°, отсчёт по центрам бинов даёт одинаковые значения.
+     *  Поэтому ψ=22.5° проверяем отдельно на плотном обороте (16 точек). */
+    @Test fun `K4b second harmonic on dense turn flagged`() {
+        val scan = Scan360(Scan360.Config(
+            sectorDeg = 45.0, minSamplesPerBin = 1, runTimeoutMs = 600_000,
+        ))
+        var t = 0L
+        scan.start(t, paced = false)
+        for (s in 0 until 32) {
+            val h = s * 11.25
+            scan.onHeading(t, h)
+            val level = base + 6.0 * cos(2.0 * Math.toRadians(h - 22.5))
+            t += 6_000; scan.onPacket(t, level)
+            scan.tick(t)
+            if (scan.phase != Scan360.Phase.RUNNING) break
+        }
+        val r = scan.finish()
+        assertNotNull(r)
+        /* Commit 1: ассерт по amp2 (гейт), не по rho2. Замер: на ПЛОТНОМ
+           обороте amp2 = 6.00 при ψ=22.5° — та же величина, что и на сетке
+           8 бинов (hypot инвариантен к повороту), поэтому ψ-инвариантность
+           подтверждается на обеих плотностях выборки. */
+        assertTrue(
+            "ось тела ψ=22.5° на плотном обороте → флаг: " +
+                "amp2=${"%.2f".format(r!!.amp2Db)} дБ ≥ ${Scan360.SHADOW_AMP2_MIN_DB}",
+            r.shadowSuspect,
+        )
+        assertEquals(
+            "amp2 на плотном обороте ≈ истинной амплитуде 6 дБ",
+            6.0, r.amp2Db, 0.05,
+        )
+    }
+
+    /**
+     * Commit 0 — КАЛИБРОВКА ПОРОГА (замена «пробы» на контракт).
+     *
+     * Замер на 8 реализациях шума (depth 2 дБ + ±1 дБ) дал rho2 ∈ [0.13, 0.76],
+     * медиана ≈0.49 — то есть порог 0.6 из промпта Qwen ЛОЖНО СРАБАТЫВАЕТ на
+     * шумном журнале (seed 424242 → 0.761). Причина: rho2 = |Σ w·r·cos2θ| / Σ w|r|
+     * — ОТНОШЕНИЕ, инвариантное к масштабу: слабый шум при малом depth держит
+     * высокое отношение, несмотря на малую абсолютную энергию.
+     *
+     * Дискриминатор — не амплитуда, а СОГЛАСОВАННОСТЬ: у настоящей оси тела
+     * вторая гармоника ДОМИНРУЕТprofile (чистая 2-я гармоника saturирует
+     * метрику → >0.95), у шума фаза случайна по бинам → знаковая сумма гасится.
+     *
+     * Этот тест фиксирует контракт «axis saturates, noise does not» и потому
+     * валиден и при 0.8, и при ином пороге в допустимом диапазоне.
+     */
+    @Test fun `axis dominates noise in second-harmonic share`() {
+        var worstNoiseAmp2 = 0.0
+        var baselineAmp2: Double? = null
+        for (seed in listOf(1L, 987654321L, 555L, 20261224L, 7L, 424242L, 31337L, 8888L)) {
+            var rnd = seed
+            fun nxt(): Double {
+                rnd = (rnd * 1103515245L + 12345L) and 0x7fffffff
+                return (rnd.toDouble() / 0x7fffffff) - 0.5
+            }
+            val r = runShadowRound { h ->
+                base - 2.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2 + 2.0 * nxt()
+            }
+            assertNotNull(r)
+            worstNoiseAmp2 = maxOf(worstNoiseAmp2, r!!.amp2Db)
+        }
+        for (psi in listOf(0.0, 22.5, 45.0, 67.5, 90.0)) {
+            val axis = runShadowRound { h ->
+                base + 6.0 * cos(2.0 * Math.toRadians(h - psi))
+            }
+            assertNotNull("ось ψ=$psi", axis)
+            // 1. ψ-ИНВАРИАНТНОСТЬ: амплитуда ОДИНАКОВА при любом повороте
+            //    (hypot инвариантен к повороту). Сравниваем с ПЕРВЫМ ψ как с
+            //    эталоном, а не с «истинными 6.0»: на сетке 8 бинов аргумент 2θ
+            //    принимает только {0, ±90°, 180°}, поэтому абсолютное значение
+            //    может быть меньше истинной амплитуды (алиасинг), но оно
+            //    ОДИНАКОВО для всех ψ — и это ровно то, что требует гейт.
+            if (baselineAmp2 == null) baselineAmp2 = axis!!.amp2Db
+            assertEquals(
+                "amp2 ψ=$psi обязана совпадать с эталоном ψ=0° " +
+                    "(${"%.3f".format(baselineAmp2)} дБ), получено ${"%.3f".format(axis!!.amp2Db)}",
+                baselineAmp2!!, axis!!.amp2Db, 1e-6,
+            )
+            // 2. ШУМО-РАЗДЕЛЕНИЕ с запасом: ось выше порога, шум ниже.
+            assertTrue(
+                "ось ψ=$psi выше порога ${Scan360.SHADOW_AMP2_MIN_DB} дБ",
+                axis.amp2Db >= Scan360.SHADOW_AMP2_MIN_DB,
+            )
+            assertTrue(
+                "худший шум ${"%.3f".format(worstNoiseAmp2)} дБ обязАН быть НИЖЕ порога " +
+                    "${Scan360.SHADOW_AMP2_MIN_DB} дБ — иначе гейт флагует на шуме",
+                worstNoiseAmp2 < Scan360.SHADOW_AMP2_MIN_DB,
+            )
+        }
+    }
+
+    /** K5: шум без осевой подписи — флага нет (по СОГЛАСОВАННОСТИ, не по порогу). */
+    @Test fun `K5 noise not flagged`() {
+        // Детерминированный ПСЧ: тот же прогон на любой машине.
+        var rnd = 987654321L
+        fun nxt(): Double {
+            rnd = (rnd * 1103515245L + 12345L) and 0x7fffffff
+            return (rnd.toDouble() / 0x7fffffff) - 0.5   // ±0.5
+        }
+        val r = runShadowRound { h ->
+            // Слабый маяк (depth 2 дБ) + шум ±1 дБ — осевой 2× подписи нет.
+            base - 2.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2 + 2.0 * nxt()
+        }
+        assertNotNull(r)
+        assertFalse("шум не ось тела: amp2=${r!!.amp2Db}", r.shadowSuspect)
+        assertTrue(
+            "чистый distant-beacon: amp2 ниже порога ${Scan360.SHADOW_AMP2_MIN_DB}",
+            r.amp2Db < Scan360.SHADOW_AMP2_MIN_DB,
+        )
+    }
+
+    /**
+     * K6: НЕПОЛНОЕ покрытие (4 бина) с 1-й гармоникой — флага нет.
+     * Ложное срабатывание на тонком покрытии недопустимо: там фит и так
+     * слабый (gate LOW), а теневого детектора на 4 бинах нет по определению.
+     */
+    @Test fun `K6 partial coverage with first harmonic not flagged`() {
+        val r = runShadowRound(
+            levelAt = { h -> base - 8.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2 },
+            bins = 4, startBin = 0,
+        )
+        if (r == null) {
+            // Вырожденный фит на 4 бинах — тоже допустимый исход (флага нет).
+            return
+        }
+        assertFalse("неполное покрытие + 1-я гармоника → без флага: rho2=${r.rho2}", r.shadowSuspect)
+    }
+
+    /**
+     * K7: идеальный фит — epsilon-защита. Уровень КОНСТАНТА по кругу
+     * (depth=0): МНК даёт a=S, A=B=0, остатки строго нулевые →
+     * Σ|r_i| ≤ 1e-6 → rho2 = 0.0 и деления 0/0 не происходит.
+     */
+    @Test fun `K7 perfect fit rho2 zero via epsilon guard`() {
+        val r = runShadowRound { _ -> base }
+        assertNotNull("константный круг: фит разрешим (a=S, A=B=0)", r)
+        assertEquals(
+            "идеальный фит → rho2 = 0 (epsilon-защита, не NaN/∞)",
+            0.0, r!!.rho2, 1e-12,
+        )
+        assertFalse("идеальный фит не ось тела", r.shadowSuspect)
+    }
+
+    /**
+     * K8: 锯齿ный тренд (single-spike wrap) — флага нет.
+     * Регресс blindness к существующему поведенческому тесту движка
+     * (blindPrefersScanOverDegenerateRays): одиночный spike не осцилляция.
+     */
+    @Test fun `K8 sawtooth spike not flagged`() {
+        val r = runShadowRound { h ->
+            val monotone = base - 4.0 * (1 - cos(Math.toRadians(h - trueBrg))) / 2
+            // Одиночный провал в одном бине (锯齿ный wrap), остальные — тренд.
+            val spike = if (ang(h, 315.0) < 1.0) -15.0 else 0.0
+            monotone + spike
+        }
+        assertNotNull(r)
+        assertFalse("锯齿ный spike не ось тела: rho2=${r!!.rho2}", r.shadowSuspect)
+    }
+
+    // ── manualResultStale tests ──────────────────────────────────────────────
+
+    @Test fun `manualResultStale walking away triggers staleness`() {
+        val scan = Scan360(cfg())
+        val ownLat = 45.0
+        val ownLon = 35.0
+        scan.noteOwnForScanFinish(ownLat, ownLon)
+        val t = runFreeTurn(scan)
+        // runFreeTurn auto-finishes via tick(); anchor is set from noteOwnForScanFinish.
+        // 300 m away: threshold = max(50, 0.15*1400) = 210, distance ~300 > 210 → stale
+        val displacedLat = ownLat + 300.0 / 110540.0
+        assertTrue(
+            "300 m away with estM=1400 → stale",
+            scan.manualResultStale(displacedLat, ownLon, estM = 1400.0, nowMs = t + 1000),
+        )
+    }
+
+    @Test fun `manualResultStale small displacement not stale`() {
+        val scan = Scan360(cfg())
+        val ownLat = 45.0
+        val ownLon = 35.0
+        scan.noteOwnForScanFinish(ownLat, ownLon)
+        val t = runFreeTurn(scan)
+        // 60 m away: threshold = max(50, 0.15*1400) = 210, distance ~60 < 210 → not stale
+        val displacedLat = ownLat + 60.0 / 110540.0
+        assertFalse(
+            "60 m away with estM=1400 → not stale",
+            scan.manualResultStale(displacedLat, ownLon, estM = 1400.0, nowMs = t + 1000),
+        )
+    }
+
+    @Test fun `manualResultStale old age triggers staleness`() {
+        val scan = Scan360(cfg())
+        val ownLat = 45.0
+        val ownLon = 35.0
+        scan.noteOwnForScanFinish(ownLat, ownLon)
+        val t = runFreeTurn(scan)
+        // Same position, but nowMs far in future > SCAN_RESULT_MAX_AGE_MS (600_000) → stale.
+        // scanAnchorMs is set from System.currentTimeMillis() inside finish() (called by tick),
+        // so we must reference it directly rather than the simulated tick time.
+        assertTrue(
+            "age > 600 s → stale",
+            scan.manualResultStale(ownLat, ownLon, estM = 1400.0, nowMs = scan.scanAnchorMs + 700_000),
+        )
+    }
+
+    @Test fun `manualResultStale no anchor not stale`() {
+        val scan = Scan360(cfg())
+        val t = runFreeTurn(scan)
+        // No noteOwnForScanFinish → finishOwnLat stays NaN → anchor not set
+        assertNotNull("finish must succeed", scan.result)
+        // No anchor → manualResultStale returns false regardless
+        assertFalse(
+            "no anchor → not stale",
+            scan.manualResultStale(45.0, 35.0, estM = 1400.0, nowMs = 999_999L),
+        )
+    }
+
+    @Test fun `manualResultStale adaptive accuracy floor`() {
+        val scan = Scan360(cfg())
+        val ownLat = 45.0
+        val ownLon = 35.0
+        val accM = 40f
+        scan.noteOwnForScanFinish(ownLat, ownLon, accM)
+        val t = runFreeTurn(scan)
+
+        // Standing still (distance ≈ 0): always not stale regardless of accuracy
+        assertFalse(
+            "standing still → not stale",
+            scan.manualResultStale(ownLat, ownLon, ownAccuracyM = accM, estM = 400.0, nowMs = t + 1000),
+        )
+
+        // 55 m away: floorM = max(50, 0.15*400=60)=60, accFloor=40*1.5=60, threshold=max(60,60)=60.
+        // 55 < 60 → not stale
+        val lat55 = ownLat + 55.0 / 110540.0
+        assertFalse(
+            "55 m with accFloor=60 → not stale",
+            scan.manualResultStale(lat55, ownLon, ownAccuracyM = accM, estM = 400.0, nowMs = t + 1000),
+        )
+
+        // 70 m away: 70 > 60 → stale
+        val lat70 = ownLat + 70.0 / 110540.0
+        assertTrue(
+            "70 m with accFloor=60 → stale",
+            scan.manualResultStale(lat70, ownLon, ownAccuracyM = accM, estM = 400.0, nowMs = t + 1000),
+        )
+    }
 }

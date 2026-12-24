@@ -768,6 +768,13 @@ class NavigatorEngine {
             scan.noteWindowPosition(f.lat, f.lon, f.accuracyM)
         }
         own = f
+        /* Commit 2: собственный фикс — кандидат в якорь СЛЕДУЮЩЕГО finish()
+           ручного скана. В отличие от [noteWindowPosition] (пассивный якорь
+           тянется за позицией), это значение будет ЗАМОРОЖЕНО в finish() и
+           больше не изменится до следующего скана. */
+        if (scan.phase == Scan360.Phase.RUNNING) {
+            scan.noteOwnForScanFinish(f.lat, f.lon, f.accuracyM)
+        }
         if (originLat == null) {
             originLat = f.lat
             originLon = f.lon
@@ -1220,6 +1227,10 @@ class NavigatorEngine {
         val prefill = scan.collecting && o != null && !scan.windowStale(o.lat, o.lon)
         scanAbortReason = null
         scan.start(nowMs, keepBins = prefill)
+        /* Commit 2: стартовый own — кандидат в якорь finish() на случай, если
+           за время обхода ни одного нового GNSS-фикса не придёт (иначе
+           якорь остался бы от предыдущего скана). */
+        o?.let { scan.noteOwnForScanFinish(it.lat, it.lon, it.accuracyM) }
         // Синхронизация blindPhase: во время RUNNING advice НЕ печатает
         // «направление ещё не определено» (чинит мерцание ПОИСК ПО СИГНАЛУ).
         if (blindMode || blindActive()) blindPhase = BlindLocator.Phase.NEEDS_SCAN
@@ -1362,10 +1373,30 @@ class NavigatorEngine {
                     "облако=${f.cloudSize} " +
                     // PHYS-фикс: диагностика ложной уверенности видна в логе.
                     "R=${"%.0f".format(radius)} м " +
+                    // Commit 3: d_best — собственная дистанция фита (вход гейта
+                    // локализации, НЕ estM): по нему в приёмке сверяют, что
+                    // параллаксный гейт читает параметры фита, а не калибровку.
+                    "d_best=${"%.0f".format(f.dBestM)} м " +
                     "σ_физ=${if (f.sigmaPhysM.isNaN()) "—" else "${"%.0f".format(f.sigmaPhysM)} м"} " +
                     if (!f.informative) " НЕИНФОРМАТИВНО" else "" +
-                    if (f.bimodal) " ЗЕРКАЛО" else "" +
-                    ")",
+                    if (f.bimodal) " ЗЕРКАЛО" else "",
+            )
+        }
+        /* Commit 2: снимок MANUAL-якоря и staleness — по этой строке в полевой
+           приёмке сверяют, что устаревший ручной скан не держит стрелку. */
+        scan.result?.let { r ->
+            val disp = own?.let { scan.scanAnchorDisplacementM(it.lat, it.lon) }
+            Log.i(
+                TAG,
+                "scan-snapshot: φ=${"%.0f".format(r.bearingDeg)}° gate=${r.gate} " +
+                    "conf=${"%.2f".format(r.confidence)} " +
+                    "rho2=${"%.3f".format(r.rho2)} amp2=${"%.2f".format(r.amp2Db)} дБ " +
+                    "depth=${"%.2f".format(r.depthDb)} дБ shadow=${r.shadowSuspect} " +
+                    "passive=${r.passive} " +
+                    "scanAnchor=${if (scan.scanAnchorLat.isNaN()) "—" else "${scan.scanAnchorLat},${scan.scanAnchorLon}"} " +
+                    "displacement=${if (disp == null) "—" else "${"%.0f".format(disp)} м"} " +
+                    "ageMs=${if (scan.scanAnchorMs == 0L) "—" else "${nowMs - scan.scanAnchorMs}"} " +
+                    "stale=${scanManualResultStale(smoothedRssi?.let { calibration.distanceFrom(it) })}",
             )
         }
     }
@@ -1767,14 +1798,21 @@ class NavigatorEngine {
         }
 
         val scanR = scan.result
+        /* Commit 2: рекомендация получает ОБА условия отсечения скана —
+           ось тела (явное вето, не только через confidence) и свежесть
+           MANUAL-результата. recommend() ниже лучей/градиента по приоритету,
+           но его note/фаза видны в UI — несогласованность «стрелка по
+           градиенту, а подсказка веди по скану» была бы регрессией. */
+        val scanStaleForRec = scanR != null && !scanR.passive && scanManualResultStale(estM)
         val rec = blindLocator.recommend(
-            scanBearing = scanR?.bearingDeg,
+            scanBearing = scanR?.takeIf { !it.shadowSuspect && !scanStaleForRec }?.bearingDeg,
             scanConfidence = scanR?.confidence ?: 0.0,
             gradientBearing = grad?.bearingDeg,
             gradientReliable = grad?.reliable == true && !compassUntrusted,
             smoothedRssi = smoothedRssi,
             rssiEstM = estM,
             headingDeg = headingDeg,
+            scanShadowSuspect = scanR?.shadowSuspect == true,
         )
         blindPhase = rec.phase
         blindEstDistanceM = rec.estDistanceM
@@ -1814,10 +1852,30 @@ class NavigatorEngine {
                Устойчивый (streak ≥ SCAN_ANTI_FLIP_STREAK тиков) разнос φ vs
                градиента > 135° → скан-результат отклоняется, стрелка по
                градиенту; честная нота просит повторить скан с другой точки. */
+            /* Commit 2: скан участвует в арбитраже ТОЛЬКО если
+               а) не ось тела (!shadowSuspect) И уверенность > порога — раньше
+                  проверялся только confidence, что косвенно отсекало shadow
+                  (conf=0.25 < 0.3), но связь была неявной: при снижении
+                  SCAN_MIN_CONFIDENCE отсечение исчезло бы unnoticed;
+               б) MANUAL-результат не устарел (уход от заморженного якоря
+                  finish() дальше порога ИЛИ возраст > 10 мин) — полевой
+                  провал: ошибочный пик + уход 300 м держали стрелку на
+                  фантоме вместо живого градиента. */
             val rawScanBrg = scanR?.takeIf {
-                it.confidence > 0.3 &&
-                    !(it.passive && o != null && scan.windowStale(o.lat, o.lon))
+                !it.shadowSuspect &&
+                    it.confidence > BlindLocator.SCAN_MIN_CONFIDENCE &&
+                    !(it.passive && o != null && scan.windowStale(o.lat, o.lon)) &&
+                    !scanManualResultStale(estM)
             }?.bearingDeg
+            /* Commit 2: диагностика staleness в журнал — по ней в полевой
+               приёмке сверяют фактический гейт с ожидаемым ( displacment/age). */
+            if (scanR != null && !scanR.passive && scanR.shadowSuspect) {
+                Log.w(
+                    TAG,
+                    "arbitration: scan отклонён — ось тела (amp2=${"%.2f".format(scanR.amp2Db)} дБ, " +
+                        "depth=${"%.2f".format(scanR.depthDb)} дБ): φ — монета 50/50 с φ+180°",
+                )
+            }
             if (rawScanBrg != null && gradBrg != null) {
                 if (Geo.angularDistance(rawScanBrg, gradBrg) > SCAN_ANTI_FLIP_DEG) {
                     scanAntiFlipStreak++
@@ -1898,6 +1956,29 @@ class NavigatorEngine {
         return null
     }
 
+    /**
+     * Commit 2: устарел ли РУЧНОЙ результат скана (passive=false) — единая
+     * точка для ОБЕИХ писателей стрелки ([updateBlind] и [computeBearing]),
+     * чтобы условия не разъехались.
+     *
+     * Пассивный результат здесь НЕ проверяется: у него своя механика
+     * ([Scan360.windowStale] + сброс окна), и смешивать две ветки старения
+     * было бы ошибкой — у MANUAL-результата якорь заморожен в finish(),
+     * у пассивного тянется за позицией.
+     */
+    private fun scanManualResultStale(estM: Double?): Boolean {
+        val r = scan.result ?: return false
+        if (r.passive) return false
+        val o = own ?: return false
+        return scan.manualResultStale(
+            ownLat = o.lat,
+            ownLon = o.lon,
+            ownAccuracyM = o.accuracyM,
+            estM = estM,
+            nowMs = lastOwnFixMs,
+        )
+    }
+
     private fun computeBearing(
         mode: NavMode,
         fix: BeaconTracker.BeaconFix?,
@@ -1946,9 +2027,26 @@ class NavigatorEngine {
             //    (gate ≥ MEDIUM, компас достоверен). Пассивный результат
             //    устаревает: ушли от точки привязки окна на > 20 м — φ
             //    больше не отражает текущую позицию, не ведём стрелку.
+            //
+            // Commit 2: этот писатель ОБЯЗАН нести ОБА условия, что и
+            // updateBlind — иначе в не-blind режиме (updateBlind возвращает
+            // null при !blindActive) устаревший/manual-результат продолжал бы
+            // держать стрелку в одиночку:
+            //   а) ось тела (!shadowSuspect) + уверенность > 0.3 — раньше здесь
+            //      проверялся ТОЛЬКО gate != LOW, а gateOf() меряет качество
+            //      ФИТА, а не физическую правильность: фит на оси тела получает
+            //      честный HIGH (большой depth, низкий residual), и стрелка вела
+            //      на φ, перевёрнутое на 180°;
+            //   б) свежесть MANUAL-результата ([Scan360.manualResultStale]) —
+            //      ушёл от точки замера дальше порога, φ относится к другому
+            //      месту (полевой провал: ошибочный пик + уход 300 м держали
+            //      стрелку на фантоме вместо живого градиента).
             scan.result != null && !linkLost &&
                 scan.result!!.gate != Scan360.Gate.LOW && !compassUntrusted &&
-                !(scan.result!!.passive && own != null && scan.windowStale(own!!.lat, own!!.lon)) ->
+                !scan.result!!.shadowSuspect &&
+                scan.result!!.confidence > BlindLocator.SCAN_MIN_CONFIDENCE &&
+                !(scan.result!!.passive && own != null && scan.windowStale(own!!.lat, own!!.lon)) &&
+                !scanManualResultStale(estM) ->
                 return scan.result!!.bearingDeg
         }
         return null

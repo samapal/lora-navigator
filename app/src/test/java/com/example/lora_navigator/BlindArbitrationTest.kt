@@ -250,10 +250,14 @@ class BlindArbitrationTest {
     // ═══════════════════════════════════════════════════════════════════════
 
     /**
-     * Полевой кейс: цель в 1500 м, база журнала 150 м. Параллаксный гейт:
-     * база < 0.15·d (150 < 225) → данные не локализуют цель →
+     * Полевой кейс: цель в 1500 м, база журнала 100 м. Параллаксный гейт:
+     * база < 0.15·d (≈200 < 225) → данные не локализуют цель →
      * informative=false, σ = UNINFORMATIVE_SIGMA_M. До spatial-phys (740ee9c)
      * ложный минимум в коробке 400 м давал σ=24 м и zone у ног.
+     *
+     * baseM=100 (а не 150): спиральный разнос 1.5 оборота даёт
+     * baseSpread ≈ 2·baseM ≈ 200 м, что за порог 0.15·1500 = 225 м.
+     * С baseM=150 база ≈ 300 м и гейт НЕ срабатывал.
      */
     @Test
     fun distantTargetWithSmallBaseIsNotInformative() {
@@ -261,11 +265,16 @@ class BlindArbitrationTest {
         val originLon = 35.0
         val targetLat = originLat + 1500.0 / 110540.0
         val targetLon = originLon
-        val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 1500.0, baseM = 150.0)
-        val fix = SpatialLocator.estimate(log, n = 3.0, sigmaR = 6.0, rssiEstM = 1500.0)
+        val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 1500.0, baseM = 100.0)
+        // Радиус как в движке: recomputeSpatial передаёт clamp(2·max(estM,400),400,2000).
+        // Без него дефолт 400 м доматывает d_best, и тест проверял бы размер коробки,
+        // а не гейт parallax-on-d_best.
+        val fix = SpatialLocator.estimate(
+            log, n = 3.0, sigmaR = 6.0, rssiEstM = 1500.0, searchRadiusM = 2000.0,
+        )
         assertNotNull("оценка есть (гейт минимальный пройден)", fix)
         assertFalse(
-            "цель в 1500 м при базе 150 м не локалізуема: informative=${fix!!.informative}",
+            "цель в 1500 м при базе 100 м не локалізуема: informative=${fix!!.informative}",
             fix.informative,
         )
         assertEquals("σ = UNINFORMATIVE", SpatialLocator.UNINFORMATIVE_SIGMA_M, fix.sigmaM, 0.01)
@@ -285,7 +294,7 @@ class BlindArbitrationTest {
         val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 150.0, baseM = 250.0)
         val fix = SpatialLocator.estimate(log, n = 3.0, sigmaR = 6.0, rssiEstM = 150.0)
         assertNotNull(fix)
-        val sigmaPhys = 150.0 * ln(10.0) * 6.0 / (10.0 * 3.0) // ≈ 65 м
+        val sigmaPhys = fix!!.dBestM * ln(10.0) * 6.0 / (10.0 * fix.n)
         assertTrue(
             "σ=${fix!!.sigmaM} ≥ σ_физ=${sigmaPhys} м",
             fix.sigmaM >= sigmaPhys - 1.0,

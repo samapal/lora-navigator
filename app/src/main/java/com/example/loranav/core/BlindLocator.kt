@@ -53,6 +53,13 @@ class BlindLocator {
      * @param smoothedRssi сглаженный уровень, дБм (null — пакетов ещё нет).
      * @param rssiEstM оценка дистанции по RSSI (null — насыщение или нет данных).
      * @param headingDeg текущий азимут пользователя (для «змейки»/нот).
+     * @param scanShadowSuspect Commit 2: признак «ось тела» из
+     *   [Scan360.Result.shadowSuspect] — явное третье условие отсечения
+     *   скана. По существу дубль (shadow уже даёт confidence = 0.25 <
+     *   [SCAN_MIN_CONFIDENCE]), но дубль делает отсечение ЯВНЫМ: сейчас оно
+     *   держится только на согласовании двух чисел в разных файлах, и любое
+     *   снижение [SCAN_MIN_CONFIDENCE] убрало бы его незамеченным.
+     *   Default false — существующие вызовы/тесты не меняются.
      */
     fun recommend(
         scanBearing: Double?,
@@ -62,6 +69,7 @@ class BlindLocator {
         smoothedRssi: Double?,
         rssiEstM: Double?,
         headingDeg: Double?,
+        scanShadowSuspect: Boolean = false,
     ): Recommendation {
         // Насыщение приёмника (цель в tens of meters) —视觉осмотр.
         if (smoothedRssi != null && smoothedRssi >= RssiCalibration.SATURATION_DBM - 5.0) {
@@ -74,7 +82,11 @@ class BlindLocator {
 
         // 1) Пик скана 360° — самый достоверный направление-источник.
         //    Низкая уверенность (<0.3) — пик шумный, не ведём по нему стрелку.
-        if (scanBearing != null && scanConfidence > SCAN_MIN_CONFIDENCE) {
+        //    Commit 2: ось тела (shadowSuspect) — отдельное вето: confidence
+        //    там уже 0.25, но вето не должно зависеть от значения порога.
+        if (scanBearing != null && !scanShadowSuspect &&
+            scanConfidence > SCAN_MIN_CONFIDENCE
+        ) {
             val via = if (scanConfidence > 0.7) "уверенный пик скана" else "пик скана (низкая уверенность)"
             return Recommendation(
                 scanBearing, Phase.FOLLOW_BEARING, rssiEstM,

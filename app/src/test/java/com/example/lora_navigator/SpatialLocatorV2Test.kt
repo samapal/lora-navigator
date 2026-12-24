@@ -402,4 +402,174 @@ class SpatialLocatorV2Test {
         assertTrue("дистанция в коридоре [30, 100]: ${fix.adviceM}",
             fix.adviceM >= SpatialLocator.ADVICE_MIN_M && fix.adviceM <= SpatialLocator.ADVICE_MAX_M)
     }
+
+    // ── Commit 3: гейты локализации от СОБСТВЕННЫХ параметров фита ──────────
+    //
+    // СМЫСЛ БЛОКА: прежний параллаксный гейт был привязан к `rssiEstM`,
+    // который в движке РОВНО то же `estM` = calibration.distanceFrom(smoothedRssi)
+    // с некалиброванным `calibration.n` (default 3.0). При реальном n ≈ 4.2
+    // `estM` завышался в разы, порог 0.15·estM рос вместе с ним и ОБЛОМЛИВАЛ
+    // честную ближнюю оценку (self-blocking). Гейт переведён на `d_best` —
+    // собственную дистанцию фита, не зависящую от `calibration.n`.
+
+    /**
+     * Журнал ходьбы РЯДОМ с целью на дистанции [distM]: дуга обхода вокруг
+     * цели + поперечный разнос точек [baseM] (база локализации).
+     * Цель НЕ в центре журнала — иначе `d_best` вырождается в 0 (см. тело).
+     */
+    private fun logWalkAt(
+        distM: Double,
+        baseM: Double,
+        nExp: Double,
+        points: Int = 24,
+        noiseDb: Double = 0.4,
+        arcDeg: Double = 160.0,
+        seed: Long = 99,
+    ): List<SpatialLog.Entry> {
+        val rnd = Random(seed)
+        val out = mutableListOf<SpatialLog.Entry>()
+        /* Геометрия журнала (две НЕзависимые величины, которые легко спутать):
+             - [distM] — НАСКОЛЬКО ЖЕ ДАЛЕКО цель от точки ходьбы; это и есть
+               будущий `d_best` (вход параллаксного гейта);
+             - [baseM] — НАСКОЛЬКО ШИРОК РАЗНОС САМИХ ТОЧЕК журнала; это
+               `baseSpread`, знаменатель сравнения в гейте.
+           Первая редакция ставила точки дугой радиуса `distM` вокруг цели —
+               и получала baseSpread ≈ distM (разнос точек = дистанции до цели),
+           то есть гейт сравнивал 0.15·d_best с самими собой. Правильно:
+           ТОЧКИ сидят в компактном кластере радиуса [baseM] вокруг своей
+           OWN-центроидной позиции, а ЦЕЛЬ лежит от этого кластера на [distM].
+          多样性 d_i внутри кластера сохраняется (точки на разном удалении от
+           цели) — `n` остаётся идентифицируемым, предохранитель MIN_DYN_RANGE
+           не душит его дефолтом. */
+        val walkCenterLat = targetLat + distM / 110540.0     // кластер в `distM` к северу
+        val walkCenterLon = targetLon
+        for (i in 0 until points) {
+            val frac = if (points == 1) 0.5 else i.toDouble() / (points - 1)
+            // Кластер: спиральный разнос радиусом ≤ baseM вокруг walkCenter.
+            val ang = 2.0 * Math.PI * (arcDeg / 360.0) * frac
+            val r = baseM * (0.35 + 0.65 * frac)
+            val eastM = r * cos(ang)
+            val northM = r * sin(ang)
+            val lat = walkCenterLat + northM / 110540.0
+            val lon = walkCenterLon + eastM / (111320.0 * cos(Math.toRadians(walkCenterLat)))
+            val heading = (i * 37.0) % 360.0
+            val d = max(Geo.distance(lat, lon, targetLat, targetLon), 1.0)
+            val s = s1m - 10.0 * nExp * log10(d) + rnd.nextDouble(-noiseDb, noiseDb)
+            out += SpatialLog.Entry(
+                tMs = 1_000_000L + i * 12_000L,
+                lat = lat, lon = lon,
+                headingDeg = heading,
+                sDb = s,
+            )
+        }
+        return out
+    }
+
+    /**
+     * АРБИТР A (фантом на длинной дистанции): цель 1500 м, база 150 м.
+     *
+     * d_best ≈ 1500 → 0.15·1500 = 225 > 150 → параллаксный гейт
+     * → informative = false. Иначе получался бы «±N метров у ног» там, где
+     * данные физически не разрешают дистанцию (полевой провал 1466 м).
+     */
+    @Test
+    fun arbiterA_longRangeShortBaseIsUninformative() {
+        /* Реальная геометрия полевого провала: база journals 150 м при цели
+           1500 м — ОТНОШЕНИЕ 1:10, тогда как порог требует 1:6.67
+           (0.15·1500 = 225 м базы). Заменить baseM=150 на «ровно 150» —
+           значит поставить тест на грань гейта (0.15·d_best = 150.0075 против
+           baseSpread 150.0 — проходил бы с зазором 0.0075 м). Берём базу с
+           зазором, как в поле: 120 м при 1500 м (отношение 1:12.5). */
+        val baseM = 120.0
+        val l = logWalkAt(distM = 1500.0, baseM = baseM, nExp = 4.2)
+        // Адаптивный радиус движка: clamp(2·max(estM,400), 400, 2000) → 2000.
+        val fix = SpatialLocator.estimate(l, searchRadiusM = 2000.0)
+        assertNotNull("оценка как таковая есть", fix)
+        val dBest = fix?.dBestM ?: Double.NaN
+        assertTrue(
+            "данные достаточны для оценки (иначе тест ничего не проверяет): " +
+                "d_best=${"%.0f".format(dBest)} м > ${SpatialLocator.PHYS_MIN_D_M}",
+            dBest > SpatialLocator.PHYS_MIN_D_M,
+        )
+        assertTrue(
+            "гейт ВКЛЮЧЁН: 0.15·d_best=${"%.0f".format(0.15 * dBest)} > база ${"%.0f".format(baseM)}",
+            SpatialLocator.PARALLAX_MIN_RATIO * dBest > baseM,
+        )
+        val f = requireNotNull(fix)
+        assertFalse(
+            "цель 1500 м / база ${"%.0f".format(baseM)} м → НЕИНФОРМАТИВНО " +
+                "(параллакс: ${"%.0f".format(0.15 * dBest)} м базы нужно, есть ${"%.0f".format(f.baseSpreadM)})",
+            f.informative,
+        )
+        assertEquals(SpatialLocator.UNINFORMATIVE_SIGMA_M, fix.sigmaM, 1e-9)
+    }
+
+    /**
+     * АРБИТР B (честная ближняя оценка, анти-self-blocking): цель 350 м,
+     * база 60 м, n_fit ≈ 4.2.
+     *
+     * d_best ≈ 350 → 0.15·350 = 52.5 < 60 → гейт проходит →
+     * informative = true и σ ≥ σ_физ (НЕ «±24 м у ног»). прежнему гейту на
+     * estM (завышенном некалиброванным n) этот случай блокировался.
+     */
+    @Test
+    fun arbiterB_nearRangeHonestEstimateNotSelfBlocked() {
+        val l = logWalkAt(distM = 350.0, baseM = 60.0, nExp = 4.2)
+        val fix = SpatialLocator.estimate(l, searchRadiusM = 2000.0)
+        assertNotNull("оценка есть", fix)
+        assertTrue(
+            "цель 350 м / база 60 м → ИНФОРМАТИВНО (0.15·d_best=" +
+                "${0.15 * (fix?.dBestM ?: 0.0)} < 60) — self-blocking не сработал",
+            fix!!.informative,
+        )
+        // σ не может быть точнее физической неопределённости дистанции.
+        assertTrue(
+            "σ=${fix.sigmaM} ≥ σ_физ=${fix.sigmaPhysM} (пол по неопределённости)",
+            fix.sigmaM >= fix.sigmaPhysM - 1e-9,
+        )
+        // Ключевой анти-регресс: фантомные «±24 м» на дистанции 350 м.
+        assertTrue(
+            "σ=${fix.sigmaM} м обязана быть больше фантомных 24 м",
+            fix.sigmaM > 24.0,
+        )
+    }
+
+    /**
+     * Инвариант анти-self-blocking: гейт БОЛЬШЕ не зависит от `rssiEstM`.
+     * Один и тот же журнал при разных `rssiEstM` (400 против 2000) даёт
+     * ОДИНАКОВЫЙ `informative` — решение принимает геометрия и параметры
+     * фита, а не некалиброванная оценка дистанции движка.
+     */
+    @Test
+    fun informativeGateNoLongerDependsOnRssiEstM() {
+        val l = logWalkAt(distM = 350.0, baseM = 60.0, nExp = 4.2)
+        val a = SpatialLocator.estimate(l, searchRadiusM = 2000.0, rssiEstM = 400.0)
+        val b = SpatialLocator.estimate(l, searchRadiusM = 2000.0, rssiEstM = 2000.0)
+        assertNotNull(a); assertNotNull(b)
+        assertEquals(
+            "informative не зависит от rssiEstM: ${a!!.informative} vs ${b!!.informative}",
+            a.informative, b.informative,
+        )
+        assertEquals(
+            "d_best (вход гейта) не зависит от rssiEstM",
+            a.dBestM, b.dBestM, 1e-9,
+        )
+        assertEquals("σ_физ не зависит от rssiEstM", a.sigmaPhysM, b.sigmaPhysM, 1e-9)
+    }
+
+    /**
+     * σ_физ при НЕкалиброванном sigmaR = 0 не обнуляется: иначе условие
+     * «σ ≥ σ_физ» стало быvacuous (всегда истинно) и тест не проверял бы ничего.
+     */
+    @Test
+    fun sigmaPhysUsesQualityFallbackWhenSigmaRUnset() {
+        val l = logWalkAt(distM = 350.0, baseM = 60.0, nExp = 4.2)
+        val fix = SpatialLocator.estimate(l, searchRadiusM = 2000.0, sigmaR = 0.0)
+        assertNotNull(fix)
+        assertFalse("σ_физ не NaN при sigmaR=0", fix!!.sigmaPhysM.isNaN())
+        assertTrue(
+            "σ_физ > 0 (fallback QUALITY_SIGMA_R=${SpatialLog.QUALITY_SIGMA_R}), получено ${fix.sigmaPhysM}",
+            fix.sigmaPhysM > 0.0,
+        )
+    }
 }

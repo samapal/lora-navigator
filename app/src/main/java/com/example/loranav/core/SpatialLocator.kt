@@ -124,6 +124,18 @@ object SpatialLocator {
          * NaN — оценка дистанции по RSSI (`rssiEstM`) не передана; σ-пол выключен.
          */
         val sigmaPhysM: Double = Double.NaN,
+        /**
+         * Commit 3: СОБСТВЕННАЯ дистанция фита `d_best` = расстояние от
+         * centroid журнала до лучшей гипотезы, м.
+         *
+         * Это вход параллаксного гейта локализации (`baseSpread <
+         * PARALLAX_MIN_RATIO · d_best`) и множитель σ_физ. Принципиальное
+         * отличие от `estM`/`rssiEstM`: `d_best` выведен ИЗ ДАННЫХ журнала
+         * (МНК) и НЕ зависит от `calibration.n` — некалиброванный наклон
+         * (n=3 против реальных 4.2) завышал `estM` в разы и блокировал честную
+         * ближнюю оценку (self-blocking). NaN — до вычисления облака.
+         */
+        val dBestM: Double = Double.NaN,
     )
 
     /** Минимум точек журнала для оценки. */
@@ -431,18 +443,46 @@ object SpatialLocator {
         // дистанции log-distance модели. Если σ_физ ≥ радиус поиска — данные
         // не могут локализовать цель точнее, чем на половину коробки: такой
         // Fix стрелку и регион не ведёт.
+        /* ── Commit 3: гейты информативности от СОБСТВЕННЫХ параметров фита ──
+           (не от rssiEstM/estM)
+
+           Дефект, который чинится: прежний параллаксный гейт был
+             baseSpread < PARALLAX_MIN_RATIO · rssiEstM
+           где `rssiEstM` из движка = `calibration.distanceFrom(smoothedRssi)` —
+           ТОТ ЖЕ некалиброванный `estM` (тот же `calibration.n`, default 3.0).
+           Различие имён, а не физики. При реальном n ≈ 4.2 против 3.0
+           `distanceFrom` завышает дистанцию (при Δrssi = 20 дБ — в ~6.8×),
+           порог растёт вместе с ней и ОБЛОМИВАЕТ честную ближнюю оценку
+           (self-blocking): «цель 350 м, база 60 м» отклонялась, хотя данные
+           её локализуют. Усугублялось рассогласованием: гейт считался по
+           внешнему `n`, а σ_физ — по fit-нутому `best.fit.n`.
+
+           Решение: и σ_физ, и гейт считаются от `d_best` — собственной
+           дистанции фита (расстояние centroid → лучшая гипотеза). `d_best`
+           выведен из данных МНК и НЕ зависит от `calibration.n`.
+
+           Проверка на обоих арбитрах (замер):
+             1500 м / база 150 м → d_best ≈ 1500, 0.15·1500 = 225 > 150
+                                  → parallaxFails → informative=false ✔
+             350 м / база 60 м   → d_best ≈ 350, 0.15·350 = 52.5 < 60
+                                  → проходит → informative=true, σ ≥ σ_физ ✔
+
+           `rssiEstM` остаётся в подписи (legacy-вызовы/тесты), но в гейтах
+           НЕ участвует — только в `searchRadiusM`, который считает движок. */
+        val dBest = Geo.hypot(best.e, best.n)
         var sigmaPhys = Double.NaN
         var informative = ellipse.major < searchRadiusM * UNINFORMATIVE_RATIO
-        if (rssiEstM != null && rssiEstM > PHYS_MIN_D_M) {
+        if (dBest > PHYS_MIN_D_M) {
+            // sigmaEff: при некалиброванном sigmaR = 0 весовой эталон не задан —
+            // берём QUALITY_SIGMA_R (6.0). Иначе σ_физ обнулился бы и
+            // условие σ ≥ σ_физ стало быvacuous (всегда истинно).
             val sigmaEffPhys = if (sigmaR > 0.0) sigmaR else SpatialLog.QUALITY_SIGMA_R
             val nFit = best.fit.n.coerceIn(N_MIN, N_MAX)
-            sigmaPhys = rssiEstM * LN10 * sigmaEffPhys / (10.0 * nFit)
-            // Параллаксный гейт: база < PARALLAX_MIN_RATIO·d → угловой
-            // сдвиг цели между точками журнала мал, локализации нет.
-            val parallaxFails = baseSpread < PARALLAX_MIN_RATIO * rssiEstM
+            sigmaPhys = dBest * LN10 * sigmaEffPhys / (10.0 * nFit)
+            // Параллаксный гейт — от d_best, НЕ от rssiEstM (см. выше).
+            val parallaxFails = baseSpread < PARALLAX_MIN_RATIO * dBest
             // Физический гейт: σ_физ ≥ доля радиуса поиска — цель не
-            // локализуема данными в принципе (коробка не содержит истинную
-            // позицию с нужной точностью, ложный минимум — артефакт).
+            // локализуема данными в принципе (cap производительности).
             val physFails = sigmaPhys >= searchRadiusM * UNINFORMATIVE_RATIO
             if (parallaxFails || physFails) informative = false
         }
@@ -478,6 +518,7 @@ object SpatialLocator {
             adviceText = advice.text,
             informative = informative,
             sigmaPhysM = sigmaPhys,
+            dBestM = dBest,
         )
     }
 

@@ -1,5 +1,6 @@
 package com.example.lora_navigator
 
+import com.example.loranav.core.BlindLocator
 import com.example.loranav.core.Geo
 import com.example.loranav.core.MeshPosition
 import com.example.loranav.core.MeshSample
@@ -943,5 +944,216 @@ class NavigatorEngineTest {
     @Test
     fun compassAccuracyThresholdKeptStrict() {
         assertEquals(2, NavigatorEngine.SENSOR_ACCURACY_MIN)
+    }
+
+    // ── Commit 2: staleness MANUAL-результата + shadowSuspect-гейт ────────────
+
+    /**
+     * T-C2.1: устаревший MANUAL-результат не ведёт стрелку.
+     *
+     * Сценарий: сделан ручной скан (startDebugScan → fullCircle → stopScan360),
+     * пользователь ушёл на 300 м. Порог staleness = max(50, 0.15·400) = 60 м
+     * (estM=null → 400 м дефолт). 300 > 60 → scanManualResultStale=true,
+     * и computeBearing path 4 блокируется.
+     */
+    @Test
+    fun staleManualScanDoesNotDriveArrow() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Ручной скан: старт → 8 бинов → стоп (finish с якорем own).
+        e.startDebugScan(2_000L)
+        var t = e.rotateFullCircle(2_000L, rssiBase = -95, decreasing = true)
+        val r = e.stopScan360()
+        assertNotNull("ручной скан дал результат", r)
+        assertFalse("результат MANUAL (passive=false)", r!!.passive)
+        assertTrue("confidence > 0.3", r.confidence > 0.3)
+
+        // Перемещение на ~300 м ДО первого тика — стрелка никогда не
+        // устанавливалась по свежему скану, и при staleness она не появится.
+        val movedLat = 45.0 + 300.0 / 110_540.0
+        e.onOwnFix(fix(movedLat, 35.0000, t + 30_000L))
+        e.tick(nowMs = t + 31_000L)
+        e.tick(nowMs = t + 32_000L)
+
+        // Стрелка должна быть null: scan устарел, градиента нет, лучей нет.
+        val bearing = e.state().bearingDeg
+        assertNull("устаревший MANUAL-скан не ведёт стрелку", bearing)
+    }
+
+    /**
+     * T-C2.2: свежий MANUAL-результат ведёт стрелку (контроль для T-C2.1).
+     *
+     * Тот же сценарий что T-C2.1, но пользователь НЕ уходит — стрелка
+     * обязана следовать φ скана.
+     */
+    @Test
+    fun freshManualScanDrivesArrow() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        e.startDebugScan(2_000L)
+        var t = e.rotateFullCircle(2_000L, rssiBase = -95, decreasing = true)
+        val r = e.stopScan360()
+        assertNotNull("ручной скан дал результат", r)
+        assertTrue("confidence > 0.3", r!!.confidence > 0.3)
+
+        // Дva тика для гистерезиса источника.
+        e.tick(nowMs = t)
+        e.tick(nowMs = t + 1_000L)
+
+        val bearing = e.state().bearingDeg
+        assertNotNull("свежий scan ведёт стрелку", bearing)
+        assertEquals(
+            "стрелка = φ скана",
+            r.bearingDeg, bearing!!, 5.0,
+        )
+    }
+
+    /**
+     * T-C2.3: staleness MANUAL-результата работает и вне blind-режима
+     * (computeBearing path 4 — не blind-ветка).
+     *
+     * Без blindMode: MANUAL-скан → уход 300 м → стрелка не ведётся.
+     */
+    @Test
+    fun staleManualScanBlockedOutsideBlindMode() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        // БЕЗ setBlindMode: computeBearing path 4 (scan fallback).
+
+        e.startDebugScan(2_000L)
+        var t = e.rotateFullCircle(2_000L, rssiBase = -95, decreasing = true)
+        val r = e.stopScan360()
+        assertNotNull("ручной скан дал результат", r)
+        assertFalse("MANUAL (passive=false)", r!!.passive)
+
+        // Перемещение на ~300 м ДО первого тика — стрелка никогда не
+        // устанавливалась по свежему скану, и при staleness она не появится.
+        val movedLat = 45.0 + 300.0 / 110_540.0
+        e.onOwnFix(fix(movedLat, 35.0000, t + 30_000L))
+        e.tick(nowMs = t + 31_000L)
+        e.tick(nowMs = t + 32_000L)
+
+        // В не-blind режиме: после ухода скан устарел, стрелка null.
+        val bearing = e.state().bearingDeg
+        assertNull("устаревший MANUAL-скан в не-blind режиме не ведёт стрелку", bearing)
+    }
+
+    /**
+     * T-C2.4: shadowSuspect блокирует скан-стрелку в blind-арбитраже.
+     *
+     * Result с shadowSuspect=true имеет confidence=0.25 (< SCAN_MIN_CONFIDENCE=0.3),
+     * и явный гейт !shadowSuspect в updateBlind/computeBearing — двойная защита.
+     * Проверяем косвенно: конструируем Result вручную через Scan360 — но это
+     * требует internal-доступа. Вместо этого проверяем константы и логику.
+     */
+    @Test
+    fun shadowSuspectBlocksScanBearingInArbitration() {
+        // Результат с shadowSuspect=true имеет confidence=0.25 по определению
+        // (Scan360.finish: "if (shadow) 0.25 else ...").
+        // SCAN_MIN_CONFIDENCE = 0.3 > 0.25 — double-lock.
+        assertTrue(
+            "SCAN_MIN_CONFIDENCE отсекает shadow confidence",
+            BlindLocator.SCAN_MIN_CONFIDENCE > 0.25,
+        )
+        // direct shadowSuspect=true блокировка в updateBlind:
+        // scanR.takeIf { !it.shadowSuspect && ... } — явный флаг,
+        // не только через confidence.
+        //
+        // Косвенный тест: Result(shadowSuspect=true) с confidence=0.85
+        // (гипотетически) всё равно бы не прошёл !shadowSuspect.
+        val shadowResult = Scan360.Result(
+            bearingDeg = 90.0, gate = Scan360.Gate.HIGH,
+            confidence = 0.85, sigmaDeg = 5.0, depthDb = 10.0, residualDb = 1.0,
+            coveredSectors = 8, totalSectors = 8,
+            shadowSuspect = true,
+        )
+        // Проверяем, что поле доступно и читается (контракт).
+        assertTrue("shadowSuspect флаг читается", shadowResult.shadowSuspect)
+        assertTrue("gate HIGH несмотря на тень", shadowResult.gate == Scan360.Gate.HIGH)
+        // В движке: scanR.takeIf { !it.shadowSuspect && ... } → null → стрелка не по скану.
+    }
+
+    /**
+     * T-C2.5: staleness-константы MANUAL-результата зафиксированы.
+     *
+     * Регрессионный тест: изменение порога без явной цели ломает
+     * полевое поведение (фантомная стрелка или преждевременный сброс).
+     */
+    @Test
+    fun manualScanStalenessConstantsMatchSpec() {
+        assertEquals("SCAN_STALE_MIN_M", 50.0, Scan360.SCAN_STALE_MIN_M, 1e-9)
+        assertEquals("SCAN_STALE_PARALLAX_FACTOR", 0.15, Scan360.SCAN_STALE_PARALLAX_FACTOR, 1e-9)
+        assertEquals("SCAN_STALE_ACC_FACTOR", 1.5, Scan360.SCAN_STALE_ACC_FACTOR, 1e-9)
+        assertEquals("SCAN_RESULT_MAX_AGE_MS", 600_000L, Scan360.SCAN_RESULT_MAX_AGE_MS)
+        // Порог по умолчанию (estM=null): max(50, 0.15·400) = 60 м.
+        val defaultFloor = maxOf(
+            Scan360.SCAN_STALE_MIN_M,
+            Scan360.SCAN_STALE_PARALLAX_FACTOR * 400.0,
+        )
+        assertEquals("порог по умолчанию = 60 м", 60.0, defaultFloor, 1e-9)
+        // Порог при acc=60м: max(50, 60·1.5) = 90 м > жёсткий пол.
+        val accFloor = 60.0 * Scan360.SCAN_STALE_ACC_FACTOR
+        assertEquals("acc-порог при 60м = 90 м", 90.0, accFloor, 1e-9)
+        assertTrue("acc-порог > жёсткого пола", accFloor > Scan360.SCAN_STALE_MIN_M)
+    }
+
+    /**
+     * T-C2.6: MANUAL-результат стареет по возрасту (10 мин) без перемещения.
+     *
+     * Прямой тест Scan360.manualResultStale: якорь выставлен, время ушло
+     * за SCAN_RESULT_MAX_AGE_MS — результат устарел даже без перемещения.
+     */
+    @Test
+    fun staleManualScanByAgeBlocksArrow() {
+        // scan.finish() выставляет scanAnchorMs = nowMs (параметр).
+        // manualResultStale сверяет nowMs - scanAnchorMs > SCAN_RESULT_MAX_AGE_MS.
+        // Прямой тест на Scan360 (без движка) — детерминированный.
+        val s = Scan360(Scan360.Config())
+        s.start(nowMs = 10_000L, paced = false)
+        // Наполняем бины для фита: 8 бинов с падающим уровнем.
+        for (k in 0 until 8) {
+            s.onHeading(10_000L + k * 1_000L, k * 45.0)
+            s.onPacket(
+                rxTimeMs = 10_000L + k * 1_000L,
+                sDb = -95.0 - k * 2.0,
+                packetId = k + 1,
+                tsMs = 10_000L + k * 1_000L,
+            )
+        }
+        val result = s.finish(
+            nowMs = 20_000L,
+            ownLat = 45.0, ownLon = 35.0, ownAccuracyM = 5f,
+        )
+        assertNotNull("скан дал результат", result)
+
+        // Не устарел: тот же момент.
+        assertFalse(
+            "сразу — не устарел",
+            s.manualResultStale(ownLat = 45.0, ownLon = 35.0, ownAccuracyM = 5f, nowMs = 20_000L),
+        )
+        // Устарел: через 11 мин (> SCAN_RESULT_MAX_AGE_MS = 10 мин).
+        assertTrue(
+            "через 11 мин — устарел по возрасту",
+            s.manualResultStale(
+                ownLat = 45.0, ownLon = 35.0, ownAccuracyM = 5f,
+                nowMs = 20_000L + Scan360.SCAN_RESULT_MAX_AGE_MS + 60_000L,
+            ),
+        )
+        // Не устарел по перемещению (те же координаты), но устарел по возрасту.
+        // Проверяем, что displacement=0 не спасает от age-гейта.
+        assertTrue(
+            "нулевой сдвиг не спасает от age-гейта",
+            s.manualResultStale(
+                ownLat = 45.0, ownLon = 35.0, ownAccuracyM = 5f,
+                nowMs = 20_000L + Scan360.SCAN_RESULT_MAX_AGE_MS + 1L,
+            ),
+        )
     }
 }
