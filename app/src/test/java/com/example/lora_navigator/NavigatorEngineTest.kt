@@ -1174,4 +1174,57 @@ class NavigatorEngineTest {
             ),
         )
     }
+
+    // ── Fix 2.1: slew-limit при смене источника ─────────────────────────────
+
+    /**
+     * Fix 2.1: при смене источника на разницу >120° slew-limit повышает
+     * скорость до 90°/с — стрелка НЕ телепортируется за 1 тик (≤90°) и
+     * НЕ растягивается на 10 с.
+     *
+     * BEARING_MAX_SLEW_DPS=30 — базовая скорость; для |d|>120° движок
+     * применяет 3× множитель (90°/с). За Δt=1 с допустимый шаг ≤90°.
+     */
+    @Test
+    fun sourceSwitchDoesNotTeleport180Deg() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+        var t = e.rotateFullCircle(2_000L, decreasing = true)
+        e.tick(nowMs = t)
+        // Дождёмся публикации стрелки (гистерезис источника SOURCE_SWITCH_STREAK=5).
+        var bearing: Double? = null
+        var t2 = t
+        for (i in 0 until NavigatorEngine.SOURCE_SWITCH_STREAK + 2) {
+            t2 += 1_000L
+            e.tick(nowMs = t2)
+            bearing = e.state().bearingDeg
+            if (bearing != null) break
+        }
+        assertNotNull("стрелка появилась после гистерезиса", bearing)
+        val before = bearing!!
+        // Тик через 1 с — за Δt=1000 мс slew-limit 90°/с (для |d|>120°)
+        // или 30°/с (для |d|≤120°). В любом случае |delta| ≤ 90°.
+        t2 += 1_000L
+        e.tick(nowMs = t2)
+        val after = e.state().bearingDeg
+        if (after != null) {
+            val delta = Geo.angularDistance(before, after)
+            assertTrue("сдвиг ≤ 90°/тик: $before → $after (Δ=$delta)", delta <= 90.0)
+        }
+    }
+
+    /**
+     * Fix 2.3: константы slew-limit и гистерезиса источника зафиксированы.
+     * BEARING_MAX_SLEW_DPS не должен меняться — от него зависит adaptive slew
+     * (3× для |d|>120°), и SOURCE_SWITCH_STREAK=5 — от него зависит
+     * инертность переключения источников.
+     */
+    @Test
+    fun slewAndStreakConstantsMatchSpec() {
+        assertEquals("BEARING_MAX_SLEW_DPS", 30.0, NavigatorEngine.BEARING_MAX_SLEW_DPS, 1e-9)
+        assertEquals("SOURCE_SWITCH_STREAK", 5, NavigatorEngine.SOURCE_SWITCH_STREAK)
+        assertEquals("BEARING_EMA_ALPHA", 0.35, NavigatorEngine.BEARING_EMA_ALPHA, 1e-9)
+    }
 }

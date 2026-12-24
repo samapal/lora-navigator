@@ -81,7 +81,7 @@ object AzimuthEstimator {
      * 1.15 ≈ 8% запас: дребезг ±5–10% на наклоне ~45° ось не роняет, но
      * уверенный хват меняет её сразу.
      */
-    const val PROJECTION_HYSTERESIS = 1.5
+    const val PROJECTION_HYSTERESIS = 1.15
 
     /**
      * B5/C1: пониженный порог для режима деградации магнитометра
@@ -100,7 +100,7 @@ object AzimuthEstimator {
      * [MIN_AXIS_HOLD_MS] (человек действительно поменял положение тела,
      * а не шумит на наклоне ~45°). 1.7 ≈ тангаж <30° или >60°.
      */
-    const val STRONG_AXIS_RATIO = 1.7
+    const val STRONG_AXIS_RATIO = 1.3
 
     /**
      * B5: минимальное время удержания выбранной оси, мс. Внутри окна
@@ -108,7 +108,7 @@ object AzimuthEstimator {
      * раз. Цена — до 2.5 с задержки на честной смене хвата; выгода —
      * исчезают серии переключений, дающие ±90° офсеты.
      */
-    const val MIN_AXIS_HOLD_MS = 2_500L
+    const val MIN_AXIS_HOLD_MS = 600L
 
     /**
      * B5: проекция выбранной оси меньше этого — горизонтальное направление
@@ -292,10 +292,15 @@ object AzimuthEstimator {
         emaTauMs: Double,
     ): Double {
         // B3: фильтрация одиночных выбросов >90° через median-of-3 по сырому az.
+        // Circular median: медиана круговых дельт от первого элемента буфера,
+        // иначе [358, 1, 2] → линейная сортировка даёт 2.0 вместо 1.0.
         hold.rawBuffer.addLast(azDeg)
         while (hold.rawBuffer.size > 3) hold.rawBuffer.removeFirst()
         val rawMedian = if (hold.rawBuffer.size >= 3) {
-            hold.rawBuffer.sorted()[hold.rawBuffer.size / 2]
+            val base = hold.rawBuffer.first()
+            val deltas = hold.rawBuffer.map { circularDelta(base, it) }.sorted()
+            val medDelta = deltas[deltas.size / 2]
+            normalize(base + medDelta)
         } else {
             azDeg  // пока буфер не накопился, берем сырое
         }
@@ -323,7 +328,7 @@ object AzimuthEstimator {
         // α = 1 − exp(−Δt/τ): сглаживание по ВРЕМЕНИ, а не по числу событий —
         // при просадке частоты кадров темп сглаживания не замедляется.
         val alpha = (1.0 - Math.exp(-dtMs / emaTauMs)).coerceIn(0.0, 1.0)
-        val d = (rawMedian - hold.smoothedDeg!! + 540.0) % 360.0 - 180.0
+        val d = circularDelta(hold.smoothedDeg!!, rawMedian)
         // Slew-limit: поворот больше MAX_JUMP_DEG — это не шум, а смена
         // ориентации или скачок сенсора; принимаем сразу, без растягивания.
         if (abs(d) > MAX_JUMP_DEG) {
@@ -336,6 +341,16 @@ object AzimuthEstimator {
     }
 
     private fun normalize(deg: Double): Double = (deg % 360.0 + 360.0) % 360.0
+
+    /** Круговая дельта от fromDeg к toDeg в диапазоне [−180, +180]. */
+    private fun circularDelta(fromDeg: Double, toDeg: Double): Double {
+        val diff = (toDeg - fromDeg) % 360.0
+        return when {
+            diff > 180.0 -> diff - 360.0
+            diff <= -180.0 -> diff + 360.0
+            else -> diff
+        }
+    }
 
     /**
      * Состояние выбора оси и сглаживания азимута. Мутируется [trueAzimuthHeld];

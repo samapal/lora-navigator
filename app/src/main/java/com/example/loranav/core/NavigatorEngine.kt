@@ -1671,15 +1671,11 @@ class NavigatorEngine {
     private var sourceStreak = 0
 
     /**
-     * PHYS-фикс (нестабильная стрелка): сырой азимут, которым источник
-     * УДЕРЖИВАЛ стрелку в момент ухода. Нужен для синхронизации [bearingSmooth]
-     * при ВОЗВРАТЕ источника: при скачке на ~180° (φ скана vs градиент)
-     * возврат к старому источнику пересчитывал EMA от текущего (чужого)
-     * курса и растягивал переход на секунды — полевой симптом «стрелка
-     * вперёд → резко назад → вбок». Срезая сглаживание до последнего
-     * значения СОБСТВЕННОГО источника, убераем этот «переходник».
+     * Секция 0.3: текущая ось хвата из сервиса (+Y = плоский, −Z = вертикальный).
+     * Обновляется из NavigatorService при каждом кадре компаса.
+     * Используется в traceArrow для диагностики залипания оси.
      */
-    private var bearingSmoothBySource: HashMap<String, Double> = HashMap()
+    var lastAxisFlat: Boolean? = null
 
     /** Сглаженный азимут стрелки (круговой EMA по времени), градусы. */
     private var bearingSmooth: Double? = null
@@ -1747,12 +1743,6 @@ class NavigatorEngine {
         val prev = bearingSmooth
         val switching = source != bearingSource
         if (switching) {
-            /* PHYS-фикс: значение, которым УХОДЯЩИЙ источник держал стрелку,
-               запоминается — при ВОЗВРАТЕ EMA стартует от него, а не от
-               чужого курса (иначе переход между расходящимися на ~180°
-               источниками растягивался бы на секунды: полевой симптом
-               «вперёд → резко назад → вбок»). */
-            bearingSource?.let { old -> bearingSmooth?.let { v -> bearingSmoothBySource[old] = v } }
             sourceStreak++
             if (sourceStreak < SOURCE_SWITCH_STREAK) {
                 // Преимущество нового источника ещё не подтверждено —
@@ -1762,14 +1752,6 @@ class NavigatorEngine {
                 return
             }
             sourceStreak = 0
-            /* PHYS-фикс: подтверждённая смена — синхронизируем сглаживание
-               с ПОСЛЕДНИМ значением НОВОГО источника (если он уже вёл
-               стрелку раньше): стрелка встаёт на его прошлый курс вместо
-               медленного EMA-перехода через 180°. */
-            bearingSmoothBySource[source]?.let { saved ->
-                bearingSmooth = saved
-                bearingSmoothMs = nowMs
-            }
             bearingSource = source
         } else {
             sourceStreak = 0
@@ -1779,9 +1761,11 @@ class NavigatorEngine {
         } else {
             val dtMs = (nowMs - bearingSmoothMs).coerceAtLeast(0L)
             val d = ((raw - prev + 540.0) % 360.0) - 180.0
-            // Slew-limit: за Δt допустимо ≤ BEARING_MAX_SLEW_DPS·Δt градусов —
-            // быстрый поворот не растягивается EMA-хвостом (>1 с отставания).
-            val maxStep = BEARING_MAX_SLEW_DPS * dtMs / 1000.0
+            /* Фикс 2.1: при |d| > 120° — разворот через 180°: увеличенный
+               slew-limit 90°/с вместо штатного 30°/с, чтобы разворот не
+               телепортировался за 1 кадр и не растягивался на 10 с. */
+            val slewDps = if (abs(d) > 120.0) 90.0 else BEARING_MAX_SLEW_DPS
+            val maxStep = slewDps * dtMs / 1000.0
             val step = d * BEARING_EMA_ALPHA
             val applied = if (abs(step) > maxStep) Math.signum(step) * maxStep else step
             (prev + applied + 360.0) % 360.0
@@ -1789,7 +1773,6 @@ class NavigatorEngine {
         bearingSmooth = smoothed
         bearingSmoothMs = nowMs
         bearing = smoothed
-        bearingSource?.let { bearingSmoothBySource[it] = smoothed }
         traceArrow(nowMs, source, prev, switching)
     }
 
@@ -1844,6 +1827,7 @@ class NavigatorEngine {
             append(" blindActive=").append(blindArrowActive)
             append(" delta_deg=").append(delta)
             append(" switched=").append(if (switching) "YES" else "no")
+            append(" axis=").append(lastAxisFlat?.let { if (it) "+Y" else "−Z" } ?: "?")
         }
         arrowTrace.addLast(line)
         while (arrowTrace.size > 10) arrowTrace.removeFirst()
@@ -1972,7 +1956,8 @@ class NavigatorEngine {
                     scanAntiFlipStreak = 0
                 }
             } else {
-                scanAntiFlipStreak = 0
+                // Фикс 2.2: grace-period — не обнуляем мгновенно, а decremente.
+                scanAntiFlipStreak = (scanAntiFlipStreak - 1).coerceAtLeast(0)
             }
             if (scanAntiFlipStreak >= SCAN_ANTI_FLIP_STREAK && rawScanBrg != null) {
                 Log.w(
@@ -2030,11 +2015,21 @@ class NavigatorEngine {
             /* Задача A: при потере связи живые RF-источники запрещены
                (скан, градиент, blind-совет) — остаются координатные оценки:
                лучи (RayFix) и пространственная оценка (SpatialLocator). */
+            /* Фикс 2.3: приоритет живого градиента над пассивным сканом.
+               При passive=true градиент честнее пассивного φ (тот может
+               устареть или лочиться на ось тела). При ручном скане
+               (passive=false) — скан приоритетнее градиента. */
             val chosen = if (linkLost) {
                 fixBrg ?: spatialBrg
-            } else if (gradBrg != null) {
-                // Живой градиент при ходьбе — выше spatial (PHYS-фикс).
+            } else if (gradBrg != null && scanR?.passive == true) {
+                // Пассивный скан + живой градиент → градиент выше скана.
+                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
+            } else if (gradBrg != null && scanR?.passive == false) {
+                // Ручной скан + живой градиент → скан выше градиента.
                 fixBrg ?: scanBrg ?: gradBrg ?: spatialBrg ?: rec.bearingDeg
+            } else if (gradBrg != null) {
+                // Градиент есть, но скана нет (или scanR=null) — градиент выше.
+                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
             } else {
                 fixBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
             }

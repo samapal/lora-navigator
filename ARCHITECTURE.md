@@ -1,10 +1,10 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
 > Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты,
-> HEAD после фиксов 24.12: гистерезис стрелки `SOURCE_SWITCH_STREAK=5` + ARROW_TRACE,
-> P3-retry OSM с построением `osm_index.json`). Всё, что помечено «реализовано», существует
-> в коде; раздел 9 отдельно перечисляет спроектированное, но отсутствующее. Офлайн-карты
-> описаны по ревизии [DEM_SPEC.md](file:///Users/user/lora-navigator/docs/DEM_SPEC.md) 3.1
+> HEAD после фиксов пеленгации: circular median + adaptive slew-limit + мягкий гистерезис оси).
+> Всё, что помечено «реализовано», существует в коде; раздел 9 отдельно перечисляет
+> спроектированное, но отсутствующее. Офлайн-карты описаны по ревизии
+> [DEM_SPEC.md](file:///Users/user/lora-navigator/docs/DEM_SPEC.md) 3.1
 > и принятым D1/Фаза 6 (цепочка Mapterhorn → OpenTopoData, формат `dem_grid` v2, зумы
 > 10..13, D1-фиксы P1–P4) + Фаза 7 (векторный OSM-оверлей) + P3-фикс индекса 24.12.
 
@@ -25,7 +25,7 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**393 теста зелёных** (`:app:testDebugUnitTest`, 0 падений; 26 test-классов в пакете
+**404 теста зелёных** (`:app:testDebugUnitTest`, 0 падений; 27 test-классов в пакете
 `com.example.lora_navigator`).
 
 > [!IMPORTANT]
@@ -303,6 +303,10 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
              && !shadowSuspect
              && !(passive && windowStale)
              && !scanManualResultStale(estM)              → scan.result.bearingDeg
+2b. ГРАДИЕНТ (при passive=true)  gradBrg приоритетнее scanBrg —
+             живой градиент честнее пассивного φ           → gradBrg ?: scanBrg
+2c. ГРАДИЕНТ (при passive=false) scanBrg приоритетнее gradBrg —
+             ручной скан надёжнее градиента                → scanBrg ?: gradBrg
 3. SPAТИАЛ   spatialFix != null && sigmaM ≤ 150 м         → Geo.bearing(own → spatialFix)
 4. ГРАДИЕНТ  reliable && компас достоверен && estM ≤ 250 м
              && не против клина (angularDistance < 90°)   → grad.bearingDeg
@@ -319,10 +323,12 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
   на ~180° и дёргали стрелку «вперёд → назад → вбок»; 5 тиков при 1 Гц = 5 с гистерезиса),
   затем круговой EMA `BEARING_EMA_ALPHA = 0.35` c slew-limit `BEARING_MAX_SLEW_DPS = 30 °/с`.
   `bearingSource` — `"nav"` либо `"blind"`; доходит до UI полем `bearingSource`.
-- **Синхронизация `prev` при смене источника** (PHYS-фикс 24.12): `bearingSmoothBySource`
-  запоминает сглаженное значение уходящего источника; при подтверждённом ВОЗВРАТЕ EMA
-  стартует от последнего значения СОБСТВЕННОГО источника, а не от чужого курса —
-  переход между расходящимися на ~180° источниками больше не растягивается на секунды.
+- **Adaptive slew-limit**: при `|d| > 120°` (разворот через 180°) используется
+  повышенный slew-limit **90°/с** вместо штатного `BEARING_MAX_SLEW_DPS = 30 °/с` —
+  разворот не телепортируется за 1 кадр и не растягивается на 10 с.
+  Карта `bearingSmoothBySource` УДАЛЕНА (фикс регрессии «вперёд → назад → вбок»):
+  синхронизация EMA при возврате источника более не нужна — adaptive slew
+  обеспечивает плавный переход при любой величине скачка.
 
 #### ARROW_TRACE (полевая отладка 24.12)
 
@@ -331,7 +337,7 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
 final ±2° / switched):
 
 ```
-ARROW_TRACE: t=… src=blind raw_nav=… raw_blind=… final=… prev=… streak=… blindActive=… delta_deg=… switched=YES|no
+ARROW_TRACE: t=… src=blind raw_nav=… raw_blind=… final=… prev=… streak=… blindActive=… delta_deg=… switched=YES|no axis=+Y|−Z|?
 ```
 
 Ключевой полевой сигнал: `switched=YES` с `delta_deg ≈ ±180°` — скачок источника.
@@ -483,7 +489,7 @@ usedPoints, ageS)`; `mirror` = `SpatialLocator.Fix.bimodal` («ЗЕРКАЛО: 2
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
 | Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
 | Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
-| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` (B5: `chooseFlatAxisByProjection(projY, projZ, prev, nowMs, axisSwitchedAtMs, magnetOk)` — **временной гистерезис**: смена оси требует ratio ≥ `PROJECTION_HYSTERESIS = 1.5` И удержания оси ≥ `MIN_AXIS_HOLD_MS = 2500 мс`; ratio ≥ `STRONG_AXIS_RATIO = 1.7` — немедленная смена (реальная смена хвата); смена «против текущей оси» без причины запрещена — полевой лог 22.12: 44 переключения за сессию с ±90° скачками → «восток/запад вместо курсового направления». C1: при деградации магнитометра порог ПОНИЖЕН до `PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15`, а НЕ заморозка оси (заморозка консервировала бы ошибку); достоверность азимута при этом обеспечивает `magneticUnreliable` в движке. `AxisHold.azimuthTrusted` — ложь при проекции выбранной оси < `MIN_AXIS_PROJECTION = 0.3` (atan2 считает шум). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). Перед EMA — **median-of-3 по сырому азимуту** (B3): одиночные выбросы >90° отсекаются. Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2`, доверяем MEDIUM и HIGH. **B5: `acc` НЕ является достаточной проверкой** — Xiaomi/LineageOS держит SENSOR_STATUS_HIGH постоянно при деградированном магнитометре (полевой лог 22.12): достоверность проверяется по ДАННЫМ — `MagneticHealth` (норма поля вне ±20 % от `GeomagneticField.fieldStrength` ИЛИ std окна > 5 мкТл → `magneticUnreliable`, участвует в `compassUntrusted`, блокирует ведомый скан и градиент) |
+| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` (B5: `chooseFlatAxisByProjection(projY, projZ, prev, nowMs, axisSwitchedAtMs, magnetOk)` — **временной гистерезис**: смена оси требует ratio ≥ `PROJECTION_HYSTERESIS = 1.15` И удержания оси ≥ `MIN_AXIS_HOLD_MS = 600 мс`; ratio ≥ `STRONG_AXIS_RATIO = 1.3` — немедленная смена (реальная смена хвата); смена «против текущей оси» без причины запрещена — полевой лог 22.12: 44 переключения за сессию с ±90° скачками → «восток/запад вместо курсового направления». C1: при деградации магнитометра порог `PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15` (совпадает с обычным — Fix 1.1 смягчил общий порог до того же значения); достоверность азимута при этом обеспечивает `magneticUnreliable` в движке. `AxisHold.azimuthTrusted` — ложь при проекции выбранной оси < `MIN_AXIS_PROJECTION = 0.3` (atan2 считает шум). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). Перед EMA — **circular median-of-3 по сырому азимуту** (B3, Fix 1.2): медиана считается по круговым дельтам `circularDelta(base, it)` от первого элемента буфера, а не линейной сортировкой (баг: `[358, 1, 2]` давал 2.0 вместо 1.0). Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`, приём без сглаживания при скачке `> MAX_JUMP_DEG = 90°`. Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2`, доверяем MEDIUM и HIGH. **B5: `acc` НЕ является достаточной проверкой** — Xiaomi/LineageOS держит SENSOR_STATUS_HIGH постоянно при деградированном магнитометре (полевой лог 22.12): достоверность проверяется по ДАННЫМ — `MagneticHealth` (норма поля вне ±20 % от `GeomagneticField.fieldStrength` ИЛИ std окна > 5 мкТл → `magneticUnreliable`, участвует в `compassUntrusted`, блокирует ведомый скан и градиент) |
 | Магнитный health (B5/Т2) | `MagneticHealth` (чистый объект, окно 10 замеров): слушатель `TYPE_MAGNETIC_FIELD` в сервисе (SENSOR_DELAY_UI, engineHandler), норма \|B\| = hypot(x,y,z); ожидаемая норма кэшируется вместе со склонением (`fieldStrength`, пересчёт при смене позиции / 60 с). До первого ненулевого ожидания вердикт «достоверно» (мягкая деградация). Бейдж «МАГНИТОМЕТР НЕДОСТОВЕРЕН» + advice с запретом скана/градиента |
 | Залипание fusion (B5/Т3) | `RotationFreezeDetector` (чистый объект): rotation-вектор неподвижен > 8 с (tolerance 1e-4), а акселерометр за то же окно шевелится → `matrixFrozen` (телефон в руках, fusion отдаёт кэш; оба неподвижны — телефон лежит — НЕ залипание). Слушатели `TYPE_MAGNETIC_FIELD` и `TYPE_ACCELEROMETER` в сервисе. Recovery r1 (перерегистрация 9-axis листенера) → r2 (cancel + повторная регистрация через 3 с), rate-limit `FROZEN_RECOVERY_COOLDOWN_MS = 30 с`; **БЕЗ авто-фолбэка на GAME_ROTATION_VECTOR** (C2: game-вектор не привязан к северу — врал бы постоянно; game-режим только вручную). Бейдж «КУРС ЗАЛИП (сенсор отдаёт кэш) — помахайте телефоном» |
 | Склонение | `GeomagneticField.declination` + кэш последнего значения **в NavigatorService** (engine-thread; пересчёт при смене позиции или раз в 60 с); `fieldStrength` кэшируется там же для `MagneticHealth`. Склонение применяется ко ВСЕМ осям одинаково без коэффициентов (корректно для любой горизонтальной проекции) |

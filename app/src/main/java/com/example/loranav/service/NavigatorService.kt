@@ -606,6 +606,8 @@ class NavigatorService : Service() {
             magneticUnreliable = !magneticOk,
             matrixFrozen = freezeDetector.frozen(nowMs),
         )
+        // Секция 0.3: хук для трейса — текущая ось в движок.
+        engine.lastAxisFlat = axisHold.flatAxis
     }
 
     /** B4: |R[8]| последнего кадра компаса (диагностика хвата для UI). */
