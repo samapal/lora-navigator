@@ -578,14 +578,20 @@ function drawVectorOsm(w,h){
   var idx=A.osmIndex;if(!idx)return;
   var buckets=idx.buckets,grid=idx.grid|0,bm=idx.bucketM||250;
   if(!grid||!buckets||!buckets.length)return;
+  /* Координаты osmIndex хранятся в метрах от центра скачанного региона
+     (idx.lat0/lon0), а участок A строится вокруг текущей точки (A.lat0/lon0).
+     Чтобы улица/дом из индекса лёг на правильные локальные метры участка A,
+     прибавляем разницу центров. Для старых индексов без lat0/lon0 сдвиг=0. */
+  var offX=(idx.lat0!=null&&idx.lon0!=null)?(idx.lon0-A.lon0)*kx():0;
+  var offY=(idx.lat0!=null&&idx.lon0!=null)?(idx.lat0-A.lat0)*110540:0;
   /* Толщина линий В МЕТРАХ (SPEC B): px = meters * sc (sc — px/м текущего
      зума). Минимум 0.8 px — иначе на дальнем зуме линии исчезают совсем. */
   /* Видимые бакеты: обзорный радиус в метрах (гипотенуза канвы / (2*sc))
      + запас на один бакет (way у границы дублируется в соседний). */
   var viewR=Math.hypot(w,h)/(2*Math.max(.05,sc))+bm;
   var sm=(idx.sizeM||3000)/2;
-  var bx0=Math.max(0,Math.floor((cx0-viewR+sm)/bm)),bx1=Math.min(grid-1,Math.floor((cx0+viewR+sm)/bm));
-  var by0=Math.max(0,Math.floor((cy0-viewR+sm)/bm)),by1=Math.min(grid-1,Math.floor((cy0+viewR+sm)/bm));
+  var bx0=Math.max(0,Math.floor((cx0-offX-viewR+sm)/bm)),bx1=Math.min(grid-1,Math.floor((cx0-offX+viewR+sm)/bm));
+  var by0=Math.max(0,Math.floor((cy0-offY-viewR+sm)/bm)),by1=Math.min(grid-1,Math.floor((cy0-offY+viewR+sm)/bm));
   if(bx1<bx0||by1<by0)return;
   /* Lookup бакетов по ключу by*grid+bx: парсим один раз за кадр (дешевле,
      чем линейный поиск по каждому из ≤144 видимых ячеек). */
@@ -611,7 +617,7 @@ function drawVectorOsm(w,h){
     var st=OV_FILL[cls];if(zoom<st[2])continue;
     var arr=fills[cls];if(!arr)continue;
     mx.fillStyle=st[0];
-    for(var ai=0;ai<arr.length;ai++)strokeOrFillRing(arr[ai],st);
+    for(var ai=0;ai<arr.length;ai++)strokeOrFillRing(arr[ai],st,offX,offY);
   }
   /* 2) Линии: waterway (river → stream), затем дороги от мелких к крупным
      (крупные сверху). Толщина = w(м) * sc. */
@@ -621,7 +627,7 @@ function drawVectorOsm(w,h){
     mx.strokeStyle=lst[0];
     for(var lj2=0;lj2<lines.length;lj2++){
       var o=lines[lj2];if(o.cls!==lcls)continue;
-      drawOsmLine(o.pts,Math.max(.8,(o.w||5)*sc));
+      drawOsmLine(o.pts,Math.max(.8,(o.w||5)*sc),offX,offY);
     }
   }
   /* 2b) ЗДАНИЯ — после дорог (SPEC B: «дороги выше зданий» в理解 обратном
@@ -630,7 +636,7 @@ function drawVectorOsm(w,h){
   var bldgSt=OV_FILL['building'];
   if(bldgSt&&zoom>=bldgSt[2]){
     var bArr=fills['building'];
-    if(bArr){mx.fillStyle=bldgSt[0];for(var bi2=0;bi2<bArr.length;bi2++)strokeOrFillRing(bArr[bi2],bldgSt)}
+    if(bArr){mx.fillStyle=bldgSt[0];for(var bi2=0;bi2<bArr.length;bi2++)strokeOrFillRing(bArr[bi2],bldgSt,offX,offY)}
   }
   mx.globalAlpha=ga;
   /* 2c) НАЗВАНИЯ УЛИЦ (highway+name): точка-якорь в середине геометрии.
@@ -658,7 +664,7 @@ function drawVectorOsm(w,h){
              пути + направление сегмента → угол наклона. */
           var scr=[],tot=0,si;
           for(si=0;si<pts2.length;si++){
-            var sxx=pts2[si][0],syy=pts2[si][1];
+            var sxx=pts2[si][0]+offX,syy=pts2[si][1]+offY;
             var sp2=P(sxx,syy,hAt(sxx,syy)+1.5);
             scr.push(sp2);
             if(si>0)tot+=Math.hypot(sp2[0]-scr[si-1][0],sp2[1]-scr[si-1][1]);
@@ -723,7 +729,8 @@ function drawVectorOsm(w,h){
       var lb=labs[mj];
       var minZ=(lb.place==='hamlet'||lb.place==='suburb')?1.6:.6;
       if(zoom<minZ)continue;
-      var pp=P(lb.x,lb.y,hAt(lb.x,lb.y));
+      var lx=lb.x+offX,ly=lb.y+offY;
+      var pp=P(lx,ly,hAt(lx,ly));
       if(pp[0]<-40||pp[0]>w+40||pp[1]<-20||pp[1]>h+20)continue;
       var sz=lb.place==='city'?13:lb.place==='town'?12:lb.place==='village'?11:10;
       mx.font='bold '+(sz*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';
@@ -735,39 +742,42 @@ function drawVectorOsm(w,h){
   ВАЖНО (Фаза 7 отладка): фильтр «короче 2 px» считал по ХОРДЕ первой-последней
   вершин — для замкнутых колец (здания) это почти всегда ~0 px, поэтому ВСЕ
   здания отбрасывались. Теперь: хорда ИЛИ экранный периметр полилинии. */
-function strokeOrFillRing(f,st){
+function strokeOrFillRing(f,st,offX,offY){
   var rings=f.rings;if(!rings)return;
   for(var ri=0;ri<rings.length;ri++){
     var pts=rings[ri];if(!pts||pts.length<2)continue;
     /* Пропуск мелких (SPEC B): хорда ИЛИ экранный периметр < 2 px.
        Хорда первой-последней вершин НЕ годится для замкнутых полигонов. */
     var a=pts[0],b2=pts[pts.length-1];
-    var p0=P(a[0],a[1],hAt(a[0],a[1])+.5),p1=P(b2[0],b2[1],hAt(b2[0],b2[1])+.5);
+    var awx=a[0]+offX,awy=a[1]+offY,b2wx=b2[0]+offX,b2wy=b2[1]+offY;
+    var p0=P(awx,awy,hAt(awx,awy)+.5),p1=P(b2wx,b2wy,hAt(b2wx,b2wy)+.5);
     var chord=Math.hypot(p1[0]-p0[0],p1[1]-p0[1]);
     if(chord<2){
       /* Экранный периметр: сумма длин всех сегментов (≤ N проектиций). */
       var per=0,ppx=p0[0],ppy=p0[1];
       for(var q=1;q<pts.length;q++){
-        var pq=P(pts[q][0],pts[q][1],hAt(pts[q][0],pts[q][1])+.5);
+        var qw=pts[q][0]+offX,qwy=pts[q][1]+offY;
+        var pq=P(qw,qwy,hAt(qw,qwy)+.5);
         per+=Math.hypot(pq[0]-ppx,pq[1]-ppy);ppx=pq[0];ppy=pq[1];
         if(per>=2)break; // уже наверняка видим — не считаем до конца
       }
       if(per<2)continue;
     }
     mx.beginPath();
-    for(var i=0;i<pts.length;i++){var x=pts[i][0],y=pts[i][1],pp=P(x,y,hAt(x,y)+.5);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
+    for(var i=0;i<pts.length;i++){var x=pts[i][0]+offX,y=pts[i][1]+offY,pp=P(x,y,hAt(x,y)+.5);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
     mx.closePath();mx.fill();
     if(st[1]){mx.lineWidth=Math.max(.5,1*dpr);mx.strokeStyle=st[1];mx.stroke()}
   }
 }
 /*Линия: толщина УЖЕ в px (w_м*sc на вызывающей стороне); фильтр <2 px. */
-function drawOsmLine(pts,pxW){
+function drawOsmLine(pts,pxW,offX,offY){
   if(!pts||pts.length<2)return;
   var a=pts[0],b2=pts[pts.length-1];
-  var p0=P(a[0],a[1],hAt(a[0],a[1])+1),p1=P(b2[0],b2[1],hAt(b2[0],b2[1])+1);
+  var awx=a[0]+offX,awy=a[1]+offY,b2wx=b2[0]+offX,b2wy=b2[1]+offY;
+  var p0=P(awx,awy,hAt(awx,awy)+1),p1=P(b2wx,b2wy,hAt(b2wx,b2wy)+1);
   if(Math.hypot(p1[0]-p0[0],p1[1]-p0[1])<2)return; // way короче ~2 px (SPEC B)
   mx.lineWidth=pxW;mx.beginPath();
-  for(var i=0;i<pts.length;i++){var x=pts[i][0],y=pts[i][1],pp=P(x,y,hAt(x,y)+1);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
+  for(var i=0;i<pts.length;i++){var x=pts[i][0]+offX,y=pts[i][1]+offY,pp=P(x,y,hAt(x,y)+1);i?mx.lineTo(pp[0],pp[1]):mx.moveTo(pp[0],pp[1])}
   mx.stroke();
 }
 function drawMap(){
