@@ -1809,8 +1809,38 @@ class NavigatorEngine {
                ходьбы (МНК log-distance). Кандидат НИЖЕ лучей и скана: оценка
                строится по той же физике, что и градиент, но на длинной базе —
                надёжна при обходе парка по диагоналям, где RayFix вырожден.
-               Гейт качества: σ ≤ 150 м (как у лучей). */
-            val spatialOk = spatialFix != null && spatialFix!!.sigmaM <= 150.0
+               Гейт качества: σ ≤ 150 м (как у лучей).
+
+               PHYS-фикс (арбитраж): фейковая σ проходила единственный гейт
+               (полевой провал: spatial в 30 м при маяке в 1466 м — стрелка
+               залипала на фантоме, живое направление градиента перебивалось).
+               Три защиты:
+               а) кросс-проверка 2×: расстояние own→spatial против estM по RSSI;
+                  расхождение > 2× или < ½ → spatial врёт (физика RSSI даёт
+                  σ ~20–30 % дистанции; > 2× — один из источников лжёт);
+               б) вето bimodal: зеркальная неоднозначность → моно-гипотеза
+                  «best» — монета 50/50, лучше градиент/скан;
+               в) живой градиент ВЫШЕ spatial: при ходьбе градиент честен и
+                  reacts на шаги; spatial — ниже градиента, но выше, когда
+                  градиент недостоверен (стоит на месте, малая база). */
+            var spatialOk = spatialFix != null && spatialFix!!.sigmaM <= 150.0
+            if (spatialOk && o != null && estM != null && estM > 0.0) {
+                val dSpatial = Geo.distance(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
+                if (dSpatial > SPATIAL_CROSS_CHECK_FACTOR * estM ||
+                    dSpatial < estM / SPATIAL_CROSS_CHECK_FACTOR
+                ) {
+                    spatialOk = false
+                    Log.w(
+                        TAG,
+                        "arbitration: spatial ОТКЛОНЁН кросс-проверкой: d=${"%.0f".format(dSpatial)} м " +
+                            "vs estM=${"%.0f".format(estM)} м (ratio=${"%.1f".format(dSpatial / estM)}×, порог ${"%.1f".format(SPATIAL_CROSS_CHECK_FACTOR)}×)",
+                    )
+                }
+            }
+            if (spatialOk && spatialFix!!.bimodal) {
+                spatialOk = false
+                Log.w(TAG, "arbitration: spatial ОТКЛОНЁН — ЗЕРКАЛО (2 гипотезы), моно-гипотеза — монета 50/50")
+            }
             val spatialBrg = if (spatialOk && o != null) {
                 Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
             } else null
@@ -1819,8 +1849,11 @@ class NavigatorEngine {
                лучи (RayFix) и пространственная оценка (SpatialLocator). */
             val chosen = if (linkLost) {
                 fixBrg ?: spatialBrg
+            } else if (gradBrg != null) {
+                // Живой градиент при ходьбе — выше spatial (PHYS-фикс).
+                fixBrg ?: scanBrg ?: gradBrg ?: spatialBrg ?: rec.bearingDeg
             } else {
-                fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg ?: rec.bearingDeg
+                fixBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
             }
             blindArrowActive = chosen != null
             return chosen
@@ -2415,6 +2448,16 @@ class NavigatorEngine {
 
         /** Рейт-лимит пересчёта пространственной оценки (T8), мс. */
         const val SPATIAL_FIX_INTERVAL_MS = 30_000L
+
+        /**
+         * PHYS-фикс (арбитраж): жёсткий порог кросс-проверки spatial против
+         * оценки дистанции RSSI. Физика RSSI-локации даёт σ ~20–30 % от
+         * дистанции при хорошей калибровке — расхождение > 2× (или < ½)
+         * означает, что один из источников врёт. Порог согласован с Qwen
+         * (вместо мягкого 4×, который пропускал бы estM=120/spatial=30 и
+         * наоборот отсёк бы согласованные случаи).
+         */
+        const val SPATIAL_CROSS_CHECK_FACTOR = 2.0
 
         /** Азимут считается «изменившимся» при сдвиге больше этого порога, градусы. */
         const val HEADING_CHANGE_DEG = 2.0
