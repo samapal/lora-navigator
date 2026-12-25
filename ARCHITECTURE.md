@@ -338,6 +338,12 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
   Карта `bearingSmoothBySource` УДАЛЕНА (фикс регрессии «вперёд → назад → вбок»):
   синхронизация EMA при возврате источника более не нужна — adaptive slew
   обеспечивает плавный переход при любой величине скачка.
+- **Transient null не рвёт память источника (фикс гистерезис-стопа):** при `raw == null`
+  (пропадание источника на 1 тик — градиент/скан моргнуло) сброс `bearingSource = null` и
+  `sourceStreak = 0` выполняется **только внутри `if (linkLost)`**. Раньше сброс был
+  безусловным: после «моргнувшего» тика `source != bearingSource` триггерило ложную смену
+  источника и стрелка замерла на `SOURCE_SWITCH_STREAK` (5 с). Теперь временный `null`
+  просто делает ранний `return`, сохраняя активный источник и сглаженное значение.
 
 **Фильтр PORT_ROUTING (ФИКС 3.4):** в `onSample` — ПОСЛЕ `acceptBeaconPosition` и ДО обновления `smoothedRssi`/`scan.onPacket`/`gradient.add`: безусловный `portNum == 5` (ACK/маршрутизация) → `recompute + return`. Служебные пакеты больше не загрязняют RF-тракт. Порядок «accept position → filter routing» сохраняется: координаты без `rx_rssi` продолжают включать GO_TO.
 
@@ -551,9 +557,11 @@ outlier-гейт пассивного окна **по предсказанию �
 - **Компас в сервисе:** сенсор `ROTATION_VECTOR` (`SENSOR_DELAY_UI`) регистрируется с
   `engineHandler` — события приходят на nav-engine, курс живёт пока жив сервис (экран выключен /
   Activity на паузе — `engine.headingDeg` продолжает обновляться, scan-бины копятся,
-  сонификация слышна). `startCompass()` сразу выставляет `rotationFusionIsGame` по реальному
-  `Sensor.type`, а `setRotationFusionIsGame()` из MainActivity может подтвердить тип до bind;
-  поле `@Volatile`, потому что пишется из Activity-потока и читается из nav-engine.
+  сонификация слышна). `startCompass()` выставляет `rotationFusionIsGame` ЕДИНСТВЕННЫМ источником
+  истины — по реальному `Sensor.type` зарегистрированного сенсора. Legacy-API
+  `setRotationFusionIsGame()` / `fusionIsGameHint` в сервисе и `fusionSensorIsGame` в
+  `MainActivity` УДАЛЕНЫ как избыточные (могли теоретически перезатереть корректное значение):
+  сервис с C2 стартует в `onCreate()` и определяет тип сам до любого bind.
   B5: дополнительно зарегистрированы `TYPE_MAGNETIC_FIELD` (кормит
   `MagneticHealth`) и `TYPE_ACCELEROMETER` (кормит `RotationFreezeDetector`) — оба тоже на
   `engineHandler`; снятие всех трёх — в `onDestroy()`. Кадр: матрица → склонение (`GeomagneticField` по `engine.own`, кэш с
@@ -838,6 +846,11 @@ flowchart LR
 | Было | Стало |
 |---|---|
 | Стрелка в слепом поиске/Скан-360 скакала «вперёд → назад → вбок»: конкурирующие RF-источники (пассивная модель, градиент, spatial) на мультипате расходятся на ~180°, а гистерезис `SOURCE_SWITCH_STREAK=2` (2 с) не успевал гасить дребезг | `SOURCE_SWITCH_STREAK=5` (5 с) + синхронизация `bearingSmoothBySource` при ВОЗВРАТЕ источника (EMA стартует от собственного прошлого значения, а не от чужого курса) |
+| Транзиентный `raw == null` в `publishBearing` безусловно гасил `bearingSource`/`sourceStreak`: пропадание источника на 1 тик (мультипат градиента) вызывало ложную «смену источника» и заморозку стрелки на 5 с (`SOURCE_SWITCH_STREAK`) | Сброс источника выполняется только при `linkLost` (или `resetForNode()`): транзитный `null` — ранний `return` без wiping активной памяти источника |
+| `TRAIL_GAP_M=300` м рисовал ложные шипы трека: прыжок own-позиции 150–250 м (переход `own` → `ownCoarse`, cell/Wi-Fi fallback в лесу) проходил ниже гейта и соединялся прямой | `TRAIL_GAP_M=100` м: пешеход не проходит 100 м между смежными фиксами, любой ≥100 м шаг — телепорт/GPS-сбой → честный разрыв сегмента (`brk`) |
+| Эллипс `NavRegion` на карте проектировался через `G()` — координаты клампились к ±R (±1500 м) и выступающая часть эллипса сплющивалась вдоль границы квадрата (ложная ориентация большой оси на дальних дистанциях, σ 300–800 м у края участка) | Точки периметра 48-угольника проектируются напрямую через `P(ex, ey, hAt(ex, ey) + 3)` (`hAt` безопасно клампит индексы сетки высот, `P` не обрезает координаты) — истинная форма и ориентация эллипса сохраняются |
+| `loadOfflineArea()` в `bridge.js` логировала `nearestRegion=` ДО объявления `var region = nearestRegion(...)` (JS hoisting) — в debug-логе всегда «null», даже когда регион найден | Объявление и присваивание `region` перенесены в начало функции, до debug-блока |
+| Тип fusion-сенсора дублировался в трёх местах (`fusionIsGameHint`/`setRotationFusionIsGame()` в сервисе, `fusionSensorIsGame` в Activity) и мог перезатереть корректное значение из `startCompass()` | Единый источник — `sensor.type` в `startCompass()`; весь legacy-API и поле удалены |
 | Причина скачка не была видна без adb: `publishBearing` писал только слитый bearing | `ARROW_TRACE` в logcat (raw_nav/raw_blind раздельно, delta_deg, switched, дедуп ±2°/source/switched) + те же ≤10 строк в UI по долгому тапу на компас |
 | Регион с `osm.json`, но без `osm_index.json` («карты в плохом качестве»: рельеф без улиц/домов): P3-ветка не строила индекс, а гейты P3 внутри Worker и в MainActivity расходились | P3-ветка строит `osm_index.json` сразу после `fetchOsm`; гейты зеркальны (`needsOsmWork = !hasOsm \|\| !hasOsmIndex` в обоих местах); `shouldRetryMissingOsm(+hasOsmIndex)` |
 | Тесты гистерезиса жёстко кодировали «2 тика = стрелка» | циклы `until SOURCE_SWITCH_STREAK + 2` — тесты не зависят от значения константы (393/393 зелёных) |

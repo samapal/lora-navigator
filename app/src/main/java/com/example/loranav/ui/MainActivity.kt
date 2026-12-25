@@ -65,14 +65,6 @@ class MainActivity : AppCompatActivity() {
     private var service: NavigatorService? = null
     private var bound = false
 
-    /**
-     * Аппаратно ли fusion (TYPE_ROTATION_VECTOR: аксель+гироскоп+магнитометр).
-     * У GAME_ROTATION_VECTOR магнитометра нет — азимут дрейфует и НЕ привязан
-     * к северу: пеленг по нему недостоверен, помечаем advice в UI.
-     * C2: сервис определяет сам; флаг передаётся в сервис заранее (T1.5).
-     */
-    private var fusionSensorIsGame = false
-
     /* ── Офлайн-карты (Block 05): изолированный модуль maps ──
        Логика блоков 01–04 не зависит от этих полей. */
     private var tileServer: TileFileServer? = null
@@ -117,7 +109,6 @@ class MainActivity : AppCompatActivity() {
             service?.onUsbPorts = { ports ->
                 postToWeb("window.LN&&LN.onUsbPorts(${JSONArray(ports).toString()})")
             }
-            service?.setRotationFusionIsGame(fusionSensorIsGame)
             observeService()
             // Азимут лёгким потоком (10–20 Гц) — стрелка компаса не дёргается;
             // полный onState с JSON узлов продолжает идти раз в секунду.
@@ -189,14 +180,6 @@ class MainActivity : AppCompatActivity() {
         }
         web.loadUrl("file:///android_asset/lora-navigator.html")
         setContentView(web)
-
-        // C2: компас слушается В СЕРВИСЕ (нав-engine, живёт пока жив сервис).
-        // Здесь только узнаём тип fusion-сенсора и передаём его сервису заранее.
-        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val rv = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        fusionSensorIsGame = rv == null
-        // T1.5: тип сенсораизвестен до bind — сервис принимает его заранее.
-        service?.setRotationFusionIsGame(fusionSensorIsGame)
 
         handleUsbAttachIntent(intent)
     }

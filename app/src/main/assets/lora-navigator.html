@@ -92,7 +92,7 @@ var A=null,tgt=null,me={x:0,y:0,lat:null,lon:null},heading=0,arrow=0,rssi=-120,r
    клампил их к границе кадра → фантомный диагональный луч к углу.
    brk=true — маркер РАЗРЫВА сегмента (телепорт-гейт): рисующий делает moveTo,
    а не lineTo, чтобы не соединять distant-точки прямой. */
-var TRAIL_GAP_M=300;    /* D1/T3: разрыв сегмента при телепорте нового фикса */
+var TRAIL_GAP_M=100;    /* D1/T3: разрыв сегмента при телепорте нового фикса */
 var TRAIL_MAX_PTS=250;  /* D1/T4: лимит точек */
 var TRAIL_MAX_MS=30*60*1000; /* D1/T4: лимит возраста по времени */
 /* D1: добавить мировую точку трека. ВЫЗЫВАТЬ только при A!=null (нужен toXY
@@ -847,7 +847,8 @@ function drawMap(){
   var rg=window.LN&&LN._region;
   if(rg&&rg.lat!=null&&rg.lon!=null){var rq=toXY(rg.lat,rg.lon),raz=(rg.azimuth!=null&&isFinite(rg.azimuth))?rg.azimuth*Math.PI/180:0,rsa=Math.sin(raz),rca=Math.cos(raz),RK=48,rp=[];
     for(var ri=0;ri<=RK;ri++){var rt=ri/RK*TAU,rct=Math.cos(rt),rst=Math.sin(rt);
-      rp.push(G(rq[0]+rg.semiMajor*rsa*rct+rg.semiMinor*rca*rst,rq[1]+rg.semiMajor*rca*rct-rg.semiMinor*rsa*rst,3))}
+      var ex = rq[0]+rg.semiMajor*rsa*rct+rg.semiMinor*rca*rst, ey = rq[1]+rg.semiMajor*rca*rct-rg.semiMinor*rsa*rst;
+      rp.push(P(ex,ey,hAt(ex,ey)+3))}
     mx.beginPath();rp.forEach(function(p,k2){k2?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1])});mx.closePath();
     mx.fillStyle='rgba(45,224,95,.14)';mx.fill();mx.strokeStyle='#2de05f';mx.lineWidth=2*dpr;mx.stroke();
     var rlp=G(rq[0],rq[1],30);mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';

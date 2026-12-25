@@ -88,7 +88,7 @@ class NavigatorEngine {
         private set
 
     /**
-     * B5/Т2: магнитометр деградировал ПО ДАННЫМ (норма поля вне ±20 % от
+     * B5/Т2: магнитометр деградировал ПО ДАННЫМ (норма поля вне ±40 % от
      * модели либо «шумит»std окна) — MagneticHealth в сервисе.
      * SENSOR_STATUS на Xiaomi/LineageOS застревает в 3 и не ловит это.
      */
@@ -939,7 +939,7 @@ class NavigatorEngine {
         /* ФИКС 3.4: Отфильтровать служебные пакеты PORT_ROUTING (portNum == 5) от RF-тракта. */
         if (s.portNum == 5) {
             if (com.example.loranav.BuildConfig.DEBUG) {
-                Log.w(TAG, "scan: пакет PORT_ROUTING от node=\${s.nodeNum} — отфильтрован из RF-тракта")
+                Log.w(TAG, "scan: пакет PORT_ROUTING от node=${s.nodeNum} — отфильтрован из RF-тракта")
             }
             recompute(nowMs)
             return
@@ -1724,9 +1724,8 @@ class NavigatorEngine {
                 bearing = null
                 bearingSmooth = null
                 bearingSource = null
+                sourceStreak = 0
             }
-            bearingSource = null
-            sourceStreak = 0
             return
         }
         // Источник: слепой арбитраж переопределяет computeBearing — если

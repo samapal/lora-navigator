@@ -665,14 +665,6 @@ class NavigatorService : Service() {
         rotationAccuracy = accuracy
     }
 
-    /** Тип fusion-сенсора: true — GAME_ROTATION_VECTOR (нет магнитометра).
-     * C2: если сервис уже стартовал — применяем сразу; иначе дождётся
-     * startCompass() (fusionIsGameHint). */
-    fun setRotationFusionIsGame(isGame: Boolean) {
-        rotationFusionIsGame = isGame
-        fusionIsGameHint = isGame
-    }
-
     fun setHeading(deg: Double, fusionIsGame: Boolean = false, accuracy: Int? = null) {
         setHeading(deg, fusionIsGame, accuracy,
             magneticUnreliable = !magneticOk,
@@ -747,10 +739,6 @@ class NavigatorService : Service() {
      *  «МАГНИТОМЕТР НЕДОСТОВЕРЕН», но saturation/failure всё ещё ловится. */
     @Volatile
     private var magneticOk: Boolean = true
-
-    /** Тип сенсораизвестен до bind: MainActivity передаёт заранее (legacy-API). */
-    @Volatile
-    private var fusionIsGameHint: Boolean? = null
 
     private val compassListener = object : android.hardware.SensorEventListener {
         private val matrix = FloatArray(9)
@@ -834,7 +822,6 @@ class NavigatorService : Service() {
         /* T1.5: тип fusion-датчика известен здесь до bind MainActivity —
            startCompass() в onCreate() больше не стартует с ложным false. */
         rotationFusionIsGame = sensor.type == android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR
-        fusionIsGameHint?.let { rotationFusionIsGame = it }
         // C2: доставляем события НА engineHandler — без перехвата на main.
         sm.registerListener(compassListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
         /* B5/Т2: магнитометр — норма поля для MagneticHealth (деградация

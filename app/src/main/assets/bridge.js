@@ -1510,10 +1510,10 @@
       ' регионов=' + regionList.length + ' готовых=' +
       regionList.filter(function (r) { return r.ready; }).length);
     if (PORT <= 0) { dlog('нет PORT'); return null; }
+    var region = nearestRegion(lat, lon);
     if (window.LN_DEBUG) console.warn('[D0] loadOfflineArea: вызван lat=' + lat + ' lon=' + lon +
       ' регионов=' + regionList.length + ' готовых=' + regionList.filter(function(r){return r.ready;}).length +
       ' nearestRegion=' + (region ? region.key : 'null'));
-    var region = nearestRegion(lat, lon);
     if (!region) {
       dlog('регион, покрывающий точку (bbox + 1 км), не найден');
       return null;
