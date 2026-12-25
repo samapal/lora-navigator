@@ -572,4 +572,73 @@ class SpatialLocatorV2Test {
             fix.sigmaPhysM > 0.0,
         )
     }
+
+    // ── New tests: B_MAX_DB=6, inverted-candidate rejection ─────────────────
+
+    /**
+     * B_MAX_DB is now 6.0: shadow term should never exceed 6 dB.
+     */
+    @Test
+    fun bMaxDbIsCappedAtSix() {
+        val l = spiralLog(40, noiseDb = 0.3, nExp = 3.0, shadowDb = 20.0, seed = 42)
+        val fix = SpatialLocator.estimate(l)
+        assertNotNull(fix)
+        assertTrue(
+            "shadowDb ≤ B_MAX_DB (${SpatialLocator.B_MAX_DB}): ${fix!!.shadowDb}",
+            fix.shadowDb <= SpatialLocator.B_MAX_DB + 1e-6,
+        )
+        assertEquals("B_MAX_DB == 6.0", 6.0, SpatialLocator.B_MAX_DB, 1e-9)
+    }
+
+    /**
+     * Physical consistency check: if d_strong >= d_weak (inverted signal),
+     * informative should be false.
+     * We construct a synthetic log where stronger signals come from farther
+     * points — physically impossible, so the fix should flag it.
+     */
+    @Test
+    fun invertedCandidateRejectedByPhysicalConsistency() {
+        // Build a log where signal is STRONGER at FARTHER points (inverted).
+        val rnd = Random(55)
+        val out = mutableListOf<SpatialLog.Entry>()
+        for (i in 0 until 30) {
+            val frac = i.toDouble() / 29.0
+            val ang = 2.0 * Math.PI * 1.5 * frac
+            val r = 40.0 + 220.0 * frac
+            val e = r * cos(ang)
+            val north = r * sin(ang)
+            val (lat, lon) = toLatLon(e, north)
+            val d = max(Geo.distance(lat, lon, targetLat, targetLon), 1.0)
+            // Inverted: S INCREASES with distance (wrong physics)
+            val s = s1m + 10.0 * 3.0 * log10(d) + rnd.nextDouble(-0.3, 0.3)
+            out += SpatialLog.Entry(
+                tMs = 1_000_000L + i * 12_000L,
+                lat = lat, lon = lon,
+                headingDeg = (i * 37.0) % 360.0,
+                sDb = s,
+            )
+        }
+        val fix = SpatialLocator.estimate(out)
+        assertNotNull("estimate exists even for inverted data", fix)
+        assertFalse(
+            "inverted signal (d_strong >= d_weak) → informative=false",
+            fix!!.informative,
+        )
+    }
+
+    /**
+     * Heading spread is computed per-hypothesis: when heading diversity
+     * is low (< 60°), ridge to b=0 is stronger (B_RIDGE_NODIVERSITY_K).
+     */
+    @Test
+    fun strongerRidgeWithLowHeadingDiversity() {
+        // All headings identical → zero spread → very strong ridge
+        val l = spiralLog(40, noiseDb = 0.3, nExp = 3.0, shadowDb = 10.0, headingTurnDeg = 0.0, seed = 7)
+        val fix = SpatialLocator.estimate(l)
+        assertNotNull(fix)
+        assertTrue(
+            "b→0 with zero heading diversity (stronger ridge K=${SpatialLocator.B_RIDGE_NODIVERSITY_K}): ${fix!!.shadowDb}",
+            abs(fix.shadowDb) < 0.5,
+        )
+    }
 }

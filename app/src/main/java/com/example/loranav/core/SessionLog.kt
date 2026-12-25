@@ -44,6 +44,7 @@ class SessionLog {
          * центр ≠ своя позиция — поле намеренно названо plotApprox.
          */
         val mapSnapshot: String? = null,
+        val reject: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -91,6 +92,7 @@ class SessionLog {
         str("gate", e.gate)
         str("event", e.event)
         str("mapSnapshot", e.mapSnapshot)
+        str("reject", e.reject)
         return sb.toString()
     }
 
@@ -120,6 +122,8 @@ class SessionLog {
         hops: Int?,
         nowMs: Long,
         snap: Snapshot,
+        /** Причина отбраковки сэмпла (null — принят): burst_rssi_snr / omega_glitch. */
+        reject: String? = null,
     ): Entry = Entry(
         tMs = nowMs,
         nodeNum = nodeNum,
@@ -140,6 +144,7 @@ class SessionLog {
         scanPhase = snap.scanPhase,
         binsFilled = snap.binsFilled,
         gate = snap.gate,
+        reject = reject,
     )
 
     companion object {

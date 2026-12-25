@@ -26,10 +26,14 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**426 тестов зелёных** (`:app:testDebugUnitTest`, 0 падений; test-классы в пакете
+**434 теста зелёных** (`:app:testDebugUnitTest`, 0 падений; test-классы в пакете
 `com.example.lora_navigator`). После P0/P1-фиксов threading/FGS-проверка включает
 session logger на single-thread IO dispatcher, lifecycle-safe frozen-compass recovery
-и async WorkManager/disk I/O в `MainActivity`.
+и async WorkManager/disk I/O в `MainActivity`. После полевого прогона 25.12
+(Новочеркасск, ул. Кастановой) добавлены: отбраковка burst-pair corrupt RSSI и
+omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DONE (откат стрелки
+при LOW gate + сводка бинов в лог), якорь эллипса SpatialLocator на истинный пик
+(`B_MAX_DB = 6`, физпроверка `d_strong` vs `d_weak`).
 
 > [!IMPORTANT]
 > **Единый хват (сквозное требование ТЗ v2).** Пеленгатор всегда прижат к груди /
@@ -159,6 +163,12 @@ radio → SDK → LinkManager.samples → Engine.onSample
    │    «accept position → filter routing» сохраняется: координаты без rx_rssi
    │    продолжат включать GO_TO
    ├─ S = RSSI − 10·log10(1+10^(−SNR/10)) → lastRawS / rawS (без сглаживания)
+   ├─ отбраковка мусора (фикс 25.12): |ω| > 500 °/с → reject "omega_glitch";
+   │    прямой пакет (hops=0) в пределах 1500 мс после предыдущего с
+   │    |Δrssi − Δsnr| > 6 дБ → reject "burst_rssi_snr" (SX1262 burst-артефакт:
+   │    rx_rssi падает до 16 дБ при Δsnr < 2 дБ). Отклонённый сэмпл НЕ идёт в
+   │    smoothedRssi/SpatialLog/Scan360/GradientTracker (позиция payload
+   │    принимается), причина пишется в SessionLog.Entry.reject
    ├─ SpatialLog.add(t, lat, lon, heading, S)         [только при own != null]
    ├─ median-3 → RssiSmoother.step(α = 1 − exp(−Δt/τ)) → smoothedRssi
    ├─ Scan360.onPacket(S, packetId)                    [RUNNING или collecting]
@@ -317,11 +327,25 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
 2c. ГРАДИЕНТ (при passive=false) scanBrg приоритетнее gradBrg —
              ручной скан надёжнее градиента                → scanBrg ?: gradBrg
 3. SPAТИАЛ   spatialFix != null && sigmaM ≤ 150 м         → Geo.bearing(own → spatialFix)
+             фикс 25.12: spatialBrg подавляется при расхождении с достоверным
+             gradBrg > 90° (живой градиент при движении честнее spatial)
 4. ГРАДИЕНТ  reliable && компас достоверен && estM ≤ 250 м
              && не против клина (angularDistance < 90°)   → grad.bearingDeg
 5. fallback  BlindLocator.recommend(scanShadowSuspect).
              scanShadowSuspect=true → «повторите скан», а не φ тени
 ```
+
+**Гигиена Scan360 DONE (фикс 25.12):** при старте скана сохраняются pre-scan
+`bearing`/`bearingSource` (`preScanBearing`/`preScanBearingSource`); при переходе
+`scanPhase == DONE` с `gate < MEDIUM` (LOW) стрелка и источник НЕМЕДЛЕННО
+откатываются к pre-scan значениям — UI никогда не показывает центр последнего
+посещённого бина (например `337.5°`) как «результат скана». При DONE любого
+гейта движок строит сводку `lastScanDoneSummary` (gate, φ, контраст
+`2·depth` макс-vs-антипод, таблица бинов «центр → медиана S → число замеров»
+через `Scan360.sampleCountOf`/`binMedianS`); сервис-тикер 1 Гц забирает её
+`consumeScanDoneSummary()` (однократно, с обнулением) и пишет событием в
+SessionLog. Правило «результат скана становится активным bearing только при
+`gate ≥ MEDIUM`» сохранено.
 
 `publishBearing()` — **единый писатель** стрелки (раньше bearing писался в трёх местах):
 
@@ -496,11 +520,11 @@ usedPoints, ageS)`; `mirror` = `SpatialLocator.Fix.bimodal` («ЗЕРКАЛО: 2
 | Модель пути | `RSSI(d) = rssi1m − 10·n·log10(d)`; по умолчанию `rssi1m = −30 дБм`, `n = 3.0`, `σ_r = 6 дБ`. `calibrationSource` (T3.3.1): `DEFAULT` / `ONE_TAP` / `FIELD_FIT` — **Δ-тест блокирует GO_TO только при `FIELD_FIT`** (однотап сдвигает кривую по вертикали, наклон `n` не измеряет) |
 | Однотап-калибровка (T3.3.1) | «Я в 10 м от маяка, лицом к нему»: ≥ 3 пакета, **медиана** сырого S, отсев при `S > −45 дБм`, `rssi1m = S_med + 10·n·log10(10)`. Не «у маяка»: на 1 м `S ≈ −30 дБм` — насыщение SX1262, калибровка была бы мусорной |
 | Градиент | МНК-плоскость `S = a + b·e + c·n` по **метрам одометрии**; окно `maxAgeSamples = 40` и **пространственное** окно `maxBaseM = 120 м`; `reliable` при `|∇|·база ≥ 2σ_r`; `minBaseM = 25` |
-| Теневой клин | `detectShadowDrop(dropDb = 3, dropBaseM = 15)`: падение ≥3 дБ за 15–45 м пути → `wedgeBearing` = направление движения (цель не в этой полуплоскости). Падение считается **только** между сэмплами с разницей курса `< 30°` (T2.4): иначе «падение» — разворот корпуса, а не клин |
+| Теневой клин | `detectShadowDrop(dropDb = 3, dropBaseM = 15)`: падение ≥3 дБ за 15–45 м пути → `wedgeBearing` = направление движения (цель не в этой полуплоскости). Падение считается **только** между сэмплами с разницей курса `< 30°` (T2.4): иначе «падение» — разворот корпуса, а не клин. **Истечение (фикс 25.12):** `wedgeBearing` обнуляется в `recompute()`, когда `nowMs − wedgeBearingAtMs > 60 с` ИЛИ появился достоверный градиент с `deltaDb > 3 дБ` (клиент двинулся и сигнал вырос — старый клин больше не актуален); сбрасывается и в `resetForNode()` |
 | Теневой член градиента (T2.4) | единый хват: уровень модулируется курсом `+D·cos(θ−φ)`. Дизайн `[1, e, n, cosθ, sinθ]`, взвешенный МНК 5×5 (Гаусс с pivoting, контроль обусловленности); пеленг — из **пространственных** коэффициентов `atan2(b, c)`, косинусные — только компенсация. Включаем при разносе курса ≥45° и ≥6 сэмплах, иначе fallback на плоскость 3 параметра |
 | Scan360 | взвешенный МНК 3×3 косинусоиды `m = a + A·cosθ + B·sinθ`, `w = min(n_i, weightCap)`, `solve3` с partial pivoting (det≈0 → null, φ не считаем); `φ = atan2(B, A)` (знак **+**), `depth = hypot(A, B)` |
 | RayFix | взвешенное пересечение лучей: `Σ w·n·nᵀ·p = Σ w·n·(n·pᵢ)` в ENU, `w = confidence.clamp(0.05, 1)`; вырожденность при разносе базы `< MIN_BASE_DEG = 20°`; эллипс из `M⁻¹`, масштаб 150 м; `Tracker`: ≤ 6 лучей, возраст ≤ 3600 с |
-| SpatialLocator (v2, T3.2 + Commit 3) | для гипотезы `d_i = max(hypot(e_i−x, n_i−y), 5)`, `x_i = −10·log10(d_i)`, `φ_i = atan2(x−e_i, y−n_i)`, `c_i = cos(θ_i − φ_i)`; строка `[1, x_i, c_i]` → взвешенный МНК 3×3 → `[a, n, b]`, `R = Σw·(S−pred)²/Σw`. `n` свободен при `max_d/min_d ≥ 1.5` (иначе 3.0, 2 параметра), `n ∈ [1.5, 6]`, слабый ridge к 3.0; `b` включён **всегда** (хват один, гейта по хвату нет), `b ∈ [0, 15]` дБ, жёсткий ridge к 0 без курсового разнообразия ≥60°. Сетка: грубая 50 м / `searchRadiusM` → top-3 → уточнение 10 м / 60 м; облако → полуоси; **гейты** (Commit 3): `parallaxFails = baseSpread < 0.15·dBest`, `physFails = σ_физ ≥ searchRadiusM·0.75`, `sigmaPhys = dBest·ln10·σ_eff/(10·nFit)` (при `sigmaR ≤ 0` → `σ_eff = QUALITY_SIGMA_R = 6.0`); `rssiEstM` в гейтах не участвует; guard `major ≥ 0.75·радиус`; совет вдоль большой оси |
+| SpatialLocator (v2, T3.2 + Commit 3 + фикс 25.12) | для гипотезы `d_i = max(hypot(e_i−x, n_i−y), 5)`, `x_i = −10·log10(d_i)`, `φ_i = atan2(x−e_i, y−n_i)`, `c_i = cos(θ_i − φ_i)`; строка `[1, x_i, c_i]` → взвешенный МНК 3×3 → `[a, n, b]`, `R = Σw·(S−pred)²/Σw`. `n` свободен при `max_d/min_d ≥ 1.5` (иначе 3.0, 2 параметра), `n ∈ [1.5, 6]`, слабый ridge к 3.0; `b` включён **всегда** (хват один, гейта по хвату нет), `b ∈ [0, 6]` дБ (`B_MAX_DB = 6` — фикс 25.12: 15 дБ 허용овало мультипат-артефакты как «тень тела»), жёсткий ridge к 0 (`×B_RIDGE_NODIVERSITY_K = 10⁴`) без курсового разнообразия ≥60°. Сетка: грубая 50 м / `searchRadiusM` → top-3 → уточнение 10 м / 60 м; облако → полуоси; **гейты** (Commit 3): `parallaxFails = baseSpread < 0.15·dBest`, `physFails = σ_физ ≥ searchRadiusM·0.75`, `sigmaPhys = dBest·ln10·σ_eff/(10·nFit)` (при `sigmaR ≤ 0` → `σ_eff = QUALITY_SIGMA_R = 6.0`); `rssiEstM` в гейтах не участвует; guard `major ≥ 0.75·радиус`; **физпроверка пика (фикс 25.12):** у победившего кандидата средняя дистанция до top-20% сильнейших замеров `d_strong` vs до bottom-20% слабейших `d_weak`; `d_strong ≥ d_weak` — сигнал инвертирован → `informative = false`; совет вдоль большой оси |
 | Nасыщение | SX1262 ≈ `SATURATION_DBM = −40 дБм`: выше — дистанция не считается, сэмпл «прокалывается», `CLOSE_DBM = −55` |
 | Пинг | `PING_PERIOD_S = 12 с` для маяка; `PING_ALL_GAP_MS = 5 с` для массового опроса онлайн-узлов (duty cycle EU_868 — лимит **10%**, не 1%). T2.1: ускорение до 8 с только при EU_868 (869.4–869.65 МГц, `duty ≥ 10%`) и часовой бюджет TX `≤ 0.8·лимит`; откат на 12 с на всех выходах |
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
@@ -638,7 +662,15 @@ SpatialLocator v2 — двухпроходная сетка, подгонка `n
 и watchdog крепления (T3.3.4), а также **Commits 0–4** (тень тела / арбитраж / SpatialLocator):
 детектор оси тела по amp2/depth в `Scan360` с blocking `shadowSuspect` во всех писателях стрелки,
 якорь и старение ручного скана (`manualResultStale`), гейты SpatialLocator от fit-параметров
-(`dBestM`, `sigmaPhys`), адаптивный `searchRadiusM` от `estM`.
+(`dBestM`, `sigmaPhys`), адаптивный `searchRadiusM` от `estM`, а также **полевые фиксы 25.12**
+(Новочеркасск, ул. Кастановой): отбраковка burst-pair corrupt RSSI (`|Δrssi − Δsnr| > 6 дБ`
+в окне 1500 мс → `reject: "burst_rssi_snr"`) и omega-glitch (`|ω| > 500 °/с` →
+`reject: "omega_glitch"`) с записью причины в `SessionLog.Entry.reject`; гигиена
+Scan360 DONE (откат стрелки при LOW gate к pre-scan значению + сводка бинов в
+SessionLog через `consumeScanDoneSummary()`); подавление `spatialBrg` при расхождении с
+достоверным градиентом > 90°; `B_MAX_DB = 6` и физпроверка пика `d_strong < d_weak` в
+SpatialLocator (иначе `informative = false` + «НЕДОСТАТОЧНО ДАННЫХ — идите прямой ногой
+20–30 м» в `blindNote`, `navRegion = null`).
 
 **Уже закрыто — не переделывать:** единый хват во ВСЕХ подсказках (T1.1: «вытянутая рука» /
 «горизонтально» в тексте не встречаются; grep по подсказкам пуст); шаг одометрии от последней
@@ -888,7 +920,7 @@ flowchart LR
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 426 тестов, JVM, без устройства (0 падений)
+./gradlew :app:testDebugUnitTest     # 434 теста, JVM, без устройства (0 падений)
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```

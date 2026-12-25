@@ -577,6 +577,15 @@ class Scan360(var cfg: Config = Config()) {
      */
     fun sampleCountOf(bin: Int): Int = if (bin in samples.indices) samples[bin].size else 0
 
+    /**
+     * Медиана сырых уровней S (дБм) бина [bin] — для сводки DONE в SessionLog
+     * («бины: центр → медиана S → число замеров»). Пустой бин → null.
+     */
+    fun binMedianS(bin: Int): Double? {
+        if (bin !in samples.indices || samples[bin].isEmpty()) return null
+        return median(samples[bin].map { it.level })
+    }
+
     /** Насыщение продолжается непрерывно ≥ satAbortN — abort-гейт для движка. */
     val inSaturationZone: Boolean
         get() = cfg.saturationEnabled && consecutiveSat >= cfg.satAbortN

@@ -381,6 +381,21 @@ class NavigatorEngine {
     private var deltaDb: Double? = null
     private var deltaFailStreak = 0
     private var wedgeBearing: Double? = null
+    private var wedgeBearingAtMs: Long = 0L
+
+    /** Scan360 DONE hygiene: pre-scan bearing/source snapshot for revert on low gate. */
+    private var preScanBearing: Double? = null
+    private var preScanBearingSource: String? = null
+
+    /** Scan360 DONE summary for SessionLog (consumed and cleared by service). */
+    var lastScanDoneSummary: String? = null
+        private set
+
+    private var lastDirectRxMs: Long = 0L
+    private var lastDirectRssi: Double = Double.NaN
+    private var lastDirectSnr: Double = Double.NaN
+    var lastSampleRejectReason: String? = null
+        private set
 
     // Локальная система координат градиента (ENU от первого фикса)
     private var originLat: Double? = null
@@ -469,7 +484,10 @@ class NavigatorEngine {
     }
 
     /** Установить теневой клин (тест wedge-защиты). */
-    fun setDebugWedge(bearingDeg: Double) { wedgeBearing = bearingDeg }
+    fun setDebugWedge(bearingDeg: Double) {
+        wedgeBearing = bearingDeg
+        wedgeBearingAtMs = System.currentTimeMillis()
+    }
 
     /** Запустить прогон скана (тест RUNNING-немедленности T5). */
     fun startDebugScan(nowMs: Long) = startScan360(nowMs)
@@ -812,6 +830,7 @@ class NavigatorEngine {
         deltaDb = null
         deltaFailStreak = 0
         wedgeBearing = null
+        wedgeBearingAtMs = 0L
         /* T3.3: другой маяк — другая картина пеленгов, накопленное расхождение
            к нему отношения не имеет. Однотап-сбор тоже сбрасываем: калибровка
            «в 10 м от МАЯКА» после смены узла измеряла старый маяк. */
@@ -894,6 +913,31 @@ class NavigatorEngine {
         )
         originLat?.let { oLat -> originLon?.let { oLon -> raySolution = rayFix.estimate(oLat, oLon) } }
     }
+
+    /**
+     * Сводка DONE для SessionLog: gate, φ, контраст max-vs-антипод (2·depth)
+     * и таблица бина (центр → медиана S → число замеров). Читается сервисом
+     * один раз (сбрасывается в [consumeScanDoneSummary]).
+     */
+    private fun buildScanDoneSummary(r: Scan360.Result): String = buildString {
+        append("scan-done;gate=").append(r.gate)
+        append(";phi=").append("%.0f".format(r.bearingDeg))
+        append(";contrastDb=").append("%.1f".format(2.0 * r.depthDb))
+        append(";conf=").append("%.2f".format(r.confidence))
+        val bins = scan.binCount
+        val sector = 360.0 / bins
+        for (b in 0 until bins) {
+            val cnt = scan.sampleCountOf(b)
+            if (cnt <= 0) continue
+            val center = (b * sector + sector / 2.0).toInt()
+            append(";bin").append(center)
+            scan.binMedianS(b)?.let { append("=S%").append("%.1f".format(it)) }
+            append(":n").append(cnt)
+        }
+    }
+
+    /** Забрать и ОДИН РАЗ обнулить сводку DONE (сервис пишет её в SessionLog). */
+    fun consumeScanDoneSummary(): String? = lastScanDoneSummary.also { lastScanDoneSummary = null }
 
     /** Оценка координат цели по пересечению лучей (null — вырожденные лучи). */
     private var raySolution: RayFix.Solution? = null
@@ -981,10 +1025,31 @@ class NavigatorEngine {
         rawSAtMs = nowMs
         lastSampleMs = nowMs
 
-        /* T3.3.4: watchdog крепления — на КАЖДОМ прямом пакете (hops=0):
-           ретрансляция проходит по другому пути, и «скачок» там — смена
-           ретранслятора, а не расшатанный пеленгатор. */
-        if (s.hops == 0) updateMountWatchdog(sTrue, nowMs)
+        // Отбраковка мусора (burst-pair corrupt RSSI / gyro glitch)
+        val omegaNow = abs(scan.logOmegaAt(nowMs) ?: 0.0)
+        var sampleRejectReason: String? = null
+        if (omegaNow > 500.0) {
+            sampleRejectReason = "omega_glitch"
+        } else if (s.hops == 0 && s.rssiDb != null && s.snr != null) {
+            if (nowMs - lastDirectRxMs <= 1500L) {
+                val dRssi = sTrue - lastDirectRssi
+                val dSnr = s.snr - lastDirectSnr
+                if (abs(dRssi - dSnr) > 6.0) {
+                    sampleRejectReason = "burst_rssi_snr"
+                }
+            }
+            lastDirectRxMs = nowMs
+            lastDirectRssi = sTrue
+            lastDirectSnr = s.snr
+        }
+        lastSampleRejectReason = sampleRejectReason
+
+        if (sampleRejectReason == null) {
+            /* T3.3.4: watchdog крепления — на КАЖДОМ прямом пакете (hops=0):
+               ретрансляция проходит по другому пути, и «скачок» там — смена
+               ретранслятора, а не расшатанный пеленгатор. */
+            if (s.hops == 0) updateMountWatchdog(sTrue, nowMs)
+        }
 
         /* T3.3: однотап-калибровка — сырой S (не smoothedRssi: сглаженное
            отстаёт на десятки секунд и на 10 м от маяка ещё и в зоне
@@ -998,34 +1063,38 @@ class NavigatorEngine {
            T3.1: качество замера (точность GNSS, |ω| курса, SNR) — SpatialLog
            децимирует по ключу (клетка × сектор курса) и оставляет в нём
            ЛУЧШИЕ записи, а SpatialLocator строит из них веса 1/σ². */
-        own?.let { o3 ->
-            spatialLog.add(
-                SpatialLog.Entry(
-                    tMs = nowMs,
-                    lat = o3.lat,
-                    lon = o3.lon,
-                    headingDeg = headingDeg,
-                    sDb = sTrue,
-                    accuracyM = o3.accuracyM,
-                    omegaDegPerSec = abs(scan.logOmegaAt(nowMs) ?: 0.0),
-                    snrDb = s.snr,
-                ),
-            )
+        if (sampleRejectReason == null) {
+            own?.let { o3 ->
+                spatialLog.add(
+                    SpatialLog.Entry(
+                        tMs = nowMs,
+                        lat = o3.lat,
+                        lon = o3.lon,
+                        headingDeg = headingDeg,
+                        sDb = sTrue,
+                        accuracyM = o3.accuracyM,
+                        omegaDegPerSec = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                        snrDb = s.snr,
+                    ),
+                )
+            }
         }
 
         /* Медиана перед EMA: одиночный всплеск (насыщение, multipath) не должен
            дёргать шкалу и режимы. В blind-режиме — медиана-1: окно RAW_WINDOW=3
            при пакете раз в 12 с добавляло ~36 с задержки ровно там, где нужна
            живая реакция на поворот и шаг. */
-        val median = if (blindMode) {
-            sTrue
-        } else {
-            rawWindow.addLast(sTrue)
-            while (rawWindow.size > RAW_WINDOW) rawWindow.removeFirst()
-            rawWindow.sorted().let { it[it.size / 2] }
+        if (sampleRejectReason == null) {
+            val median = if (blindMode) {
+                sTrue
+            } else {
+                rawWindow.addLast(sTrue)
+                while (rawWindow.size > RAW_WINDOW) rawWindow.removeFirst()
+                rawWindow.sorted().let { it[it.size / 2] }
+            }
+            // EMA по ВРЕМЕНИ: α = 1 − exp(−Δt/τ) вместо поштучной 0.35.
+            smoothedRssi = smoother.step(median, nowMs)
         }
-        // EMA по ВРЕМЕНИ: α = 1 − exp(−Δt/τ) вместо поштучной 0.35.
-        smoothedRssi = smoother.step(median, nowMs)
         /* T1.5: окно тренда пополняется ЗДЕСЬ — один раз на пакет, а не на
            каждый вызов state()/rssiTrend() (pushUiState зовётся на каждом
            пакете/тике/обновлении списка узлов). */
@@ -1036,53 +1105,55 @@ class NavigatorEngine {
 
         // Пакет → замер в сектор скана (атрибуция по heading в момент приёма,
         // интерполяция по кольцу азимута). Завершённый прогон становится лучом.
-        if (scan.phase == Scan360.Phase.RUNNING) {
-            // T2.2: качество замера для нормированного веса (snr/acc/ω).
-            scan.onPacket(
-                nowMs, sTrue, s.packetId,
-                snrDb = s.snr,
-                accuracyM = own?.accuracyM ?: 0f,
-                omegaDps = kotlin.math.abs(scan.logOmegaAt(nowMs) ?: 0.0),
-                tsMs = nowMs,
-            )
-            // Насыщение: сэмпл «прокалывается» (не в бин) — сам по себе не
-            // abort. Непрерывно ≥ satAbortN подряд → цель в зоне насыщения,
-            // прерываем с честной причиной (молоть мусор бессмысленно).
-            if (scan.inSaturationZone) {
-                scan.abort(
-                    "насыщение приёмника (S≥${"%.0f".format(RssiCalibration.SATURATION_DBM - 5.0)} дБм) — " +
-                        "цель слишком близко, отойдите 50–100 м или шаг-и-сравнение",
+        if (sampleRejectReason == null) {
+            if (scan.phase == Scan360.Phase.RUNNING) {
+                // T2.2: качество замера для нормированного веса (snr/acc/ω).
+                scan.onPacket(
+                    nowMs, sTrue, s.packetId,
+                    snrDb = s.snr,
+                    accuracyM = own?.accuracyM ?: 0f,
+                    omegaDps = kotlin.math.abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                    tsMs = nowMs,
                 )
-                scanAbortReason = scan.abortReason
-                scanPrompt = null
-            } else {
-                Log.w(
-                    TAG,
-                    "scan360: пакет node=${s.nodeNum} port=${s.portNum} id=${s.packetId} " +
-                        "hops=${s.hops} rssi=${s.rssiDb} snr=${s.snr} S=${"%.1f".format(sTrue)} " +
-                        "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
+                // Насыщение: сэмпл «прокалывается» (не в бин) — сам по себе не
+                // abort. Непрерывно ≥ satAbortN подряд → цель в зоне насыщения,
+                // прерываем с честной причиной (молоть мусор бессмысленно).
+                if (scan.inSaturationZone) {
+                    scan.abort(
+                        "насыщение приёмника (S≥${"%.0f".format(RssiCalibration.SATURATION_DBM - 5.0)} дБм) — " +
+                            "цель слишком близко, отойдите 50–100 м или шаг-и-сравнение",
+                    )
+                    scanAbortReason = scan.abortReason
+                    scanPrompt = null
+                } else {
+                    Log.w(
+                        TAG,
+                        "scan360: пакет node=${s.nodeNum} port=${s.portNum} id=${s.packetId} " +
+                            "hops=${s.hops} rssi=${s.rssiDb} snr=${s.snr} S=${"%.1f".format(sTrue)} " +
+                            "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
+                    )
+                }
+            } else if (scan.collecting && own != null) {
+                /* Пассивный сбор «живой модели круга» (ПОИСК БЕЗ КООРДИНАТ):
+                   каждый пакет маяка — замер в бин по курсу, привязанный к
+                   текущему GNSS-фиксу телефона (own != null: без спутниковой
+                   фиксации бин без координат бесполезен — не кладём).
+                   Именно эта привязка «пакет × курс × координаты» давала
+                   раньше постоянные обращения к GPS при слепом поиске. */
+                // T2.2: качество замера для нормированного веса (snr/acc/ω).
+                scan.onPacket(
+                    nowMs, sTrue, s.packetId,
+                    snrDb = s.snr,
+                    accuracyM = own?.accuracyM ?: 0f,
+                    omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                    tsMs = nowMs,
                 )
+                /* Позиционная целостность: пассивная модель круга описывает
+                   картину ВОКРУГ ТОЧКИ ПРИВЯЗКИ. Тянуть якорь за пользователем
+                   (ранее noteWindowPosition) нельзя: бины «старой» локации
+                   усреднялись бы с «новой» — систематический сдвиг φ. Уход > 20 м
+                   обрабатывает updateBlind: окно сбрасывается с честным note. */
             }
-        } else if (scan.collecting && own != null) {
-            /* Пассивный сбор «живой модели круга» (ПОИСК БЕЗ КООРДИНАТ):
-               каждый пакет маяка — замер в бин по курсу, привязанный к
-               текущему GNSS-фиксу телефона (own != null: без спутниковой
-               фиксации бин без координат бесполезен — не кладём).
-               Именно эта привязка «пакет × курс × координаты» давала
-               раньше постоянные обращения к GPS при слепом поиске. */
-            // T2.2: качество замера для нормированного веса (snr/acc/ω).
-            scan.onPacket(
-                nowMs, sTrue, s.packetId,
-                snrDb = s.snr,
-                accuracyM = own?.accuracyM ?: 0f,
-                omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
-                tsMs = nowMs,
-            )
-            /* Позиционная целостность: пассивная модель круга описывает
-               картину ВОКРУГ ТОЧКИ ПРИВЯЗКИ. Тянуть якорь за пользователем
-               (ранее noteWindowPosition) нельзя: бины «старой» локации
-               усреднялись бы с «новой» — систематический сдвиг φ. Уход > 20 м
-               обрабатывает updateBlind: окно сбрасывается с честным note. */
         }
 
         // Сэмпл градиента — по метрам пути, не по времени
@@ -1093,28 +1164,31 @@ class NavigatorEngine {
             val pathM = odometer.totalM
             if (lastSamplePathM.isNaN() || pathM - lastSamplePathM >= 5.0) {
                 val (e, n) = Geo.toENU(oLat, oLon, o.lat, o.lon)
-                /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
-                   пространственно на 40–85 м (сглаженное «отстаёт» от текущей
-                   позиции при движении). lastRawS гарантированно non-null:
-                   оно проставляется выше в том же onSample до этого блока.
-                   T2.2: качество замера (snr/acc/ω) — для весов МНК. */
-                gradient.add(
-                    GradientTracker.Sample(
-                        pathM, lastRawS!!, e, n,
-                        snrDb = s.snr,
-                        accuracyM = o.accuracyM,
-                        omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
-                        // T2.4: курс для теневого члена и shadow-drop гейта.
-                        headingDeg = headingDeg,
-                    ),
-                )
-                lastSamplePathM = pathM
-                // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
-                // Запрещённая полуплоскость центрирована именно на этом направлении —
-                // храним БЕЗ +180 (старый код хранил «на цель» и в computeBearing
-                //否决ал градиент ровно тогда, когда тот согласовывался с клином).
-                gradient.detectShadowDrop()?.let { dropBrg ->
-                    wedgeBearing = dropBrg
+                if (sampleRejectReason == null) {
+                    /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
+                       пространственно на 40–85 м (сглаженное «отстаёт» от текущей
+                       позиции при движении). lastRawS гарантированно non-null:
+                       оно проставляется выше в том же onSample до этого блока.
+                       T2.2: качество замера (snr/acc/ω) — для весов МНК. */
+                    gradient.add(
+                        GradientTracker.Sample(
+                            pathM, lastRawS!!, e, n,
+                            snrDb = s.snr,
+                            accuracyM = o.accuracyM,
+                            omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                            // T2.4: курс для теневого члена и shadow-drop гейта.
+                            headingDeg = headingDeg,
+                        ),
+                    )
+                    lastSamplePathM = pathM
+                    // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
+                    // Запрещённая полуплоскость центрирована именно на этом направлении —
+                    // храним БЕЗ +180 (старый код хранил «на цель» и в computeBearing
+                    //否决ал градиент ровно тогда, когда тот согласовывался с клином).
+                    gradient.detectShadowDrop()?.let { dropBrg ->
+                        wedgeBearing = dropBrg
+                        wedgeBearingAtMs = nowMs
+                    }
                 }
                 // Reliable-градиент → луч в RayFix (координаты цели появляются
                 // из самой ходьбы, без ручного СКАН). Малый вес 0.3: градиент
@@ -1239,6 +1313,11 @@ class NavigatorEngine {
         val o = own
         val prefill = scan.collecting && o != null && !scan.windowStale(o.lat, o.lon)
         scanAbortReason = null
+        /* Scan360 DONE hygiene: snapshot pre-scan bearing/source so we can
+           revert if the scan finishes with a low gate (don't show last
+           visited bin center as scan result). */
+        preScanBearing = bearing
+        preScanBearingSource = bearingSource
         scan.start(nowMs, keepBins = prefill)
         /* Commit 2: стартовый own — кандидат в якорь finish() на случай, если
            за время обхода ни одного нового GNSS-фикса не придёт (иначе
@@ -1300,6 +1379,19 @@ class NavigatorEngine {
         if (scan.phase == Scan360.Phase.DONE) {
             scan.result?.let { r ->
                 Log.w(TAG, "scan360: DONE (gate=${r.gate}, φ=${"%.0f".format(r.bearingDeg)}°, σ≈${"%.0f".format(r.sigmaDeg)}°, depth=${"%.1f".format(r.depthDb)} дБ)")
+                /* Scan360 DONE hygiene: expose summary for service log. */
+                lastScanDoneSummary = buildScanDoneSummary(r)
+            }
+            /* Scan360 DONE hygiene: at LOW gate, revert bearing/source to
+               pre-scan values so UI doesn't show last visited bin center
+               as scan result. */
+            val r = scan.result
+            if (r != null && r.gate == Scan360.Gate.LOW) {
+                bearing = preScanBearing
+                bearingSmooth = preScanBearing
+                bearingSource = preScanBearingSource
+                sourceStreak = 0
+                Log.w(TAG, "scan360: DONE LOW gate — reverted bearing to pre-scan state")
             }
             // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
             onScanFinished()
@@ -1553,6 +1645,14 @@ class NavigatorEngine {
         // (computeBearing, updateBlind) без сглаживания — стрелка дрожала
         // между источниками («scan.result vs градиент» переключались каждый тик).
         val grad = gradient.estimate(calibration.sigmaR)
+        
+        // Истечение теневого клина (wedge)
+        if (wedgeBearing != null && (nowMs - wedgeBearingAtMs > 60_000L || 
+            (grad != null && grad.reliable && grad.deltaDb > 3.0))) {
+            wedgeBearing = null
+            wedgeBearingAtMs = 0L
+        }
+
         val rawBearing = computeBearing(mode, fix, dist, grad, estM)
         // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
         // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
@@ -2024,9 +2124,16 @@ class NavigatorEngine {
                 spatialOk = false
                 Log.w(TAG, "arbitration: spatial ОТКЛОНЁН — ЗЕРКАЛО (2 гипотезы), моно-гипотеза — монета 50/50")
             }
-            val spatialBrg = if (spatialOk && o != null) {
+            var spatialBrg = if (spatialOk && o != null) {
                 Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
             } else null
+            /* Suppress spatialBrg when it diverges >90° from reliable gradBrg:
+               live gradient is more trustworthy while moving. */
+            if (spatialBrg != null && gradBrg != null &&
+                Geo.angularDistance(spatialBrg, gradBrg) > 90.0
+            ) {
+                spatialBrg = null
+            }
             /* Задача A: при потере связи живые RF-источники запрещены
                (скан, градиент, blind-совет) — остаются координатные оценки:
                лучи (RayFix) и пространственная оценка (SpatialLocator). */
@@ -2237,6 +2344,14 @@ class NavigatorEngine {
                 ageS = if (lastSpatialFixMs > 0) (nowMs - lastSpatialFixMs) / 1000.0 else null,
             )
             else -> null
+        }
+        /* Spatial uninformative note: when spatialFix exists but is not
+           informative, navRegion is null (handled by when-block above).
+           Surface the reason in blindNote so the UI can explain why. */
+        if (spatialFix != null && !spatialFix!!.informative) {
+            if (blindNote.isEmpty() || !blindNote.startsWith("модель круга сброшена")) {
+                blindNote = "НЕДОСТАТОЧНО ДАННЫХ — идите прямой ногой 20–30 м"
+            }
         }
         walkBearingDeg = bearing
         walkDistM = when {

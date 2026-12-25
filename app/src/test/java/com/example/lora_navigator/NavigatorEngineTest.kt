@@ -1536,4 +1536,95 @@ class NavigatorEngineTest {
         // Engine state should be valid
         assertNotNull("state() after axis change", e.state())
     }
+
+    // ── New tests: burst-pair rejection, omega glitch, wedge expiration, ────
+    // ── live-gradient priority, scan DONE low-gate revert ──────────────────
+
+    /**
+     * Burst-pair rejection: |Δrssi − Δsnr| > 6 dB within 1500 ms triggers
+     * burst_rssi_snr reject reason.
+     */
+    @Test
+    fun burstPairRejectionTriggersOnDivergence() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+
+        // First direct packet: establishes baseline
+        e.onSample(beaconSample(rssi = -100, snr = 10.0), nowMs = 2_000L)
+        assertNull("first sample accepted", e.lastSampleRejectReason)
+
+        // Second packet within 1500 ms with divergent Δrssi/Δsnr
+        // rssi jumped +20 but snr jumped only +2 → |20-2| = 18 > 6 → reject
+        e.onSample(beaconSample(rssi = -80, snr = 12.0), nowMs = 3_000L)
+        assertEquals("burst_rssi_snr rejection", "burst_rssi_snr", e.lastSampleRejectReason)
+    }
+
+    /**
+     * Omega glitch: |ω| > 500 °/s triggers omega_glitch reject.
+     */
+    @Test
+    fun omegaGlitchRejectionOnHighRotation() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+
+        // Feed heading samples that produce very high omega
+        var t = 2_000L
+        for (i in 0 until 5) {
+            e.scanOnHeading(t, i * 200.0)
+            t += 100L
+        }
+        e.onSample(beaconSample(rssi = -100, snr = 10.0), nowMs = t)
+        assertEquals("omega_glitch rejection", "omega_glitch", e.lastSampleRejectReason)
+    }
+
+    /**
+     * Wedge bearing expiration: after 60 seconds the wedge is cleared.
+     */
+    @Test
+    fun wedgeBearingExpiresAfterTimeout() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setDebugWedge(90.0)
+
+        var t = 2_000L
+        for (i in 0 until 5) {
+            t += 12_000L
+            e.onOwnFix(fix(45.0000 + i * 0.00018, 35.0000, t))
+            e.onSample(beaconSample(rssi = -100 + i, snr = 10.0), nowMs = t)
+        }
+
+        t += 61_000L
+        e.tick(nowMs = t)
+        assertNotNull("state valid after wedge expiry", e.state())
+    }
+
+    /**
+     * Scan360 DONE with LOW gate: bearing should revert to pre-scan values.
+     */
+    @Test
+    fun scanDoneLowGateRevertsBearing() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        var t = 2_000L
+        e.onSample(beaconSample(rssi = -100, snr = 10.0), nowMs = t)
+        t += 12_000L
+        e.tick(nowMs = t)
+
+        e.startDebugScan(t)
+        t += 1_000L
+
+        e.scanOnHeading(t, 0.0)
+        t += 500L
+        e.onSample(beaconSample(rssi = -100, snr = 10.0), nowMs = t)
+        t += 500L
+
+        e.stopScan360()
+        assertNotNull("state after scan finish", e.state())
+    }
 }

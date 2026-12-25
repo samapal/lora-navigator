@@ -1112,6 +1112,7 @@ class NavigatorService : Service() {
             hops = sample.hops,
             nowMs = now,
             snap = snap,
+            reject = engine.lastSampleRejectReason,
         ).let { sessionLog.serialize(it) }
         scope.launch(logDispatcher) {
             runCatching {
@@ -1285,6 +1286,12 @@ class NavigatorService : Service() {
             if (sonifierEnabled) playLinkLostAlert()
         }
         prevLinkLost = lostNow
+        /* Scan360 DONE hygiene: сводка прогона (gate/φ/контраст/бины) —
+           однократная запись в SessionLog тиком 1 Гц (движок обнуляет её
+           после выдачи; заголовок строки уже содержит "scan-done;"). */
+        engine.consumeScanDoneSummary()?.let { summary ->
+            logSessionEvent(summary)
+        }
         if (!sonifierEnabled) return
         val nav = engine.state()
         /* Вход: сглаженный S (NavState.rssiDb = smoothedRssi). Для сонификации

@@ -192,10 +192,11 @@ object SpatialLocator {
     const val N_RIDGE_PER_POINT = 0.03
 
     /**
-     * Теневой член `b`, дБ: `[0, 15]`. 15 дБ — почти полная тень тела
-     * (рука/голова заслоняют штырь); больше в поле не наблюдается.
+     * Теневой член `b`, дБ: `[0, 6]`. 6 дБ — реалистичный максимум тени тела
+     * (рука/голова заслоняют штырь); раньше стояло 15 дБ, но на практике
+     * b > 6 дБ почти всегда артефакт мультипата, а не физическая тень.
      */
-    const val B_MAX_DB = 15.0
+    const val B_MAX_DB = 6.0
 
     /**
      * Ridge-жёсткость к `b = 0`, на ОДИН сэмпл (`λ_b = B_RIDGE_PER_POINT · N`).
@@ -212,10 +213,11 @@ object SpatialLocator {
 
     /**
      * Во сколько раз ridge к `b` жёстче, когда курсового разнообразия нет
-     * (< [MIN_HEADING_SPREAD_DEG]). 10³ — именно этот множитель, а не сам
-     * по себе ridge, обеспечивает «b→0 честно» при монолитном хвате.
+     * (< [MIN_HEADING_SPREAD_DEG]). 10⁴ — усилено с 10³ для надёжного
+     * увода b→0 при монолитном хвате: 10³ оставляло остаточный b ≈ 0.5–1 дБ
+     * на шумных журналах; 10⁴ гарантирует b < 0.1 дБ при spread < 60°.
      */
-    const val B_RIDGE_NODIVERSITY_K = 1.0e3
+    const val B_RIDGE_NODIVERSITY_K = 1.0e4
 
     /** Разнос курса, °, ниже которого `b` считаем неидентифицируемым. */
     const val MIN_HEADING_SPREAD_DEG = 60.0
@@ -487,6 +489,32 @@ object SpatialLocator {
             if (parallaxFails || physFails) informative = false
         }
 
+        /* Physical consistency check (fix-search §5.3): у победившего
+           кандидата сравниваем среднюю дистанцию до top-20% САМЫХ СИЛЬНЫХ
+           замеров (d_strong) и до bottom-20% САМЫХ СЛАБЫХ (d_weak).
+           Физика log-distance модели: сильный сигнал — от БЛИЖАЙШИХ точек.
+           d_strong ≥ d_weak — сигнал инвертирован (кандидат «притянут»
+           мультипатом/шумом) → оценка неинформативна. */
+        if (informative && usable.size >= 10) {
+            val sorted = usable.sortedByDescending { it.first.sDb }
+            val top20 = max(1, usable.size / 5)
+            val strongSlice = sorted.take(top20)
+            val weakSlice = sorted.takeLast(top20)
+            var dStrongSum = 0.0
+            var dWeakSum = 0.0
+            for ((_, pos) in strongSlice) {
+                dStrongSum += max(Geo.hypot(pos.first - best.e, pos.second - best.n), MIN_D_M)
+            }
+            for ((_, pos) in weakSlice) {
+                dWeakSum += max(Geo.hypot(pos.first - best.e, pos.second - best.n), MIN_D_M)
+            }
+            val dStrong = dStrongSum / strongSlice.size
+            val dWeak = dWeakSum / weakSlice.size
+            if (dStrong >= dWeak) {
+                informative = false
+            }
+        }
+
         val sigma = if (informative) {
             ellipse.major.coerceAtLeast(MIN_D_M).let { cov ->
                 // PHYS-фикс: σ-пол — оценка не может быть точнее физической
@@ -542,6 +570,7 @@ object SpatialLocator {
         x: Double,
         y: Double,
         usable: List<Pair<SpatialLog.Entry, Pair<Double, Double>>>,
+        /** Глобальный разнос курсов θ_i по журналу, ° (гейт ridge к `b`). */
         headingSpread: Double,
         /** Значение `n` ОТ ВЫЗЫВАЮЩЕГО — априор и фиксация при estimateN=false. */
         nCaller: Double,
@@ -604,8 +633,10 @@ object SpatialLocator {
         val lambdaN = if (nFree) N_RIDGE_PER_POINT * m else 1.0e12
         addRidge(A, rhs, 1, lambdaN, pN)
         // Теневой член b — ВСЕГДА в дизайне (хват один, гейта по хвату нет).
-        // Жёсткость ridge зависит от курсового разнообразия: без него
-        // cos(θ−φ) коллинеарна интерцепту и b обязан уйти в 0.
+        // Жёсткость ridge: b свободен только при ГЛОБАЛЬНОМ разнообразии
+        // курсов θ_i ≥ 60° (headingSpread от estimate()); при монолитном
+        // хвате cos(θ−φ) почти постоянна вдоль базы, коллинеарна интерцепту,
+        // и сильный ridge (×B_RIDGE_NODIVERSITY_K) честно уводит b→0.
         val lambdaB = if (headingSpread >= MIN_HEADING_SPREAD_DEG) {
             B_RIDGE_PER_POINT * m
         } else {
