@@ -155,8 +155,8 @@ class AdviceContractTest {
             st.advice.contains("недостоверна"),
         )
         assertTrue(
-            "GRADIENT обязан сохранить инструкцию по хвату пеленгатора: ${st.advice}",
-            st.advice.contains("Пеленгатор прижат к груди"),
+            "GRADIENT обязан сохранить инструкцию по хвату телефона: ${st.advice}",
+            st.advice.contains("горизонтально"),
         )
         assertTrue(
             "в объяснении обязано быть конкретное σ: ${st.advice}",

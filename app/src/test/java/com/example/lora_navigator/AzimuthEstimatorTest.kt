@@ -69,6 +69,7 @@ class AzimuthEstimatorTest {
      * B5 immediate switch: ratio=1.4 ≥ STRONG_AXIS_RATIO(1.3) → немедленная
      * смена оси, даже внутри MIN_AXIS_HOLD_MS. prev=true (flat) → false (vertical).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisSwitchesImmediatelyWhenStrongRatio() {
         // projZ=1.4, projY=1.0: ratio = 1.4/1.0 = 1.4 ≥ 1.3
@@ -89,6 +90,7 @@ class AzimuthEstimatorTest {
      * После MIN_AXIS_HOLD_MS(600) элапса → смена разрешена.
      * axisSwitchedAtMs=0, nowMs=700 → 700-0=700 ≥ 600 → switch.
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisSwitchesAfterHoldTimeWithModerateRatio() {
         // projY=1.2, projZ=1.0: ratio = 1.2/1.0 = 1.2
@@ -112,6 +114,7 @@ class AzimuthEstimatorTest {
      * B5 hold blocks switch: ratio=1.2 ≥ PROJECTION_HYSTERESIS(1.15) но < STRONG(1.3),
      * и hold time hasn't elapsed (nowMs - axisSwitchedAtMs < MIN_AXIS_HOLD_MS).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisHoldBlocksSwitchBeforeMinimumTime() {
         val result = AzimuthEstimator.chooseFlatAxisByProjection(
@@ -129,6 +132,7 @@ class AzimuthEstimatorTest {
     /**
      * B5: ratio < PROJECTION_HYSTERESIS → ось не меняется (дребезг ±5–10%).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisHoldBlocksSwitchBelowHysteresis() {
         // projY=1.1, projZ=1.0: ratio = 1.1 < 1.15
@@ -147,6 +151,7 @@ class AzimuthEstimatorTest {
      * B5: магнитометр в деградации (!magnetOk) — порог тот же (1.15),
      * но freeze оси не применяется (C1).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisSwitchesWithDegradedMagnetometer() {
         // Strong ratio works the same with magnetOk=false.
@@ -252,6 +257,7 @@ class AzimuthEstimatorTest {
      * AH3: гистерезис 1.15 — дребезг ±14% (ratio=1.14) ось НЕ меняет,
      * даже после истечения MIN_AXIS_HOLD_MS.
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisHoldBlocksSwitchJustBelowHysteresisAfterHoldTime() {
         val result = AzimuthEstimator.chooseFlatAxisByProjection(
@@ -269,6 +275,7 @@ class AzimuthEstimatorTest {
      * AH4: STRONG_AXIS_RATIO = 1.3 — ratio=1.29 НЕ даёт немедленной смены,
      * но разрешает её после MIN_AXIS_HOLD_MS.
      */
+    @Suppress("DEPRECATION")
     @Test
     fun strongAxisRatioBoundary() {
         // ratio = 1.29/1.0 = 1.29 < STRONG_AXIS_RATIO(1.3)

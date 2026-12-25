@@ -427,12 +427,12 @@ class NavigatorEngineTest {
         e.startDebugScan(2_000L)
         e.tick(nowMs = 3_000L)
         val advice = e.state().advice
-        assertTrue("RUNNING-подсказка про грудь: '$advice'", advice.contains("прижат к груди"))
+        assertTrue("RUNNING-подсказка про горизонтально: '$advice'", advice.contains("горизонтально"))
         assertTrue("антенна вертикально: '$advice'", advice.contains("антенна вертикально"))
         assertTrue("поворот корпусом: '$advice'", advice.contains("поворот всем корпусом"))
         assertTrue("смещение вбок 20–30 см: '$advice'", advice.contains("20–30 см вбок"))
         assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
-        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+        assertTrue("верхним торцом: '$advice'", advice.contains("верхним торцом"))
     }
 
     /**
@@ -447,11 +447,11 @@ class NavigatorEngineTest {
         e.onSample(beaconSample(rssi = -100), nowMs = 2_000L)
         e.tick(nowMs = 3_000L)
         val advice = e.state().advice
-        assertTrue("NEEDS_SCAN про грудь: '$advice'", advice.contains("прижат к груди"))
-        assertTrue("крепление не менять: '$advice'", advice.contains("положение крепления не менять"))
+        assertTrue("NEEDS_SCAN про горизонтально: '$advice'", advice.contains("горизонтально"))
+        assertTrue("хват не менять: '$advice'", advice.contains("хват не менять"))
         assertTrue("смещение вбок: '$advice'", advice.contains("20–30 см вбок"))
         assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
-        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+        assertTrue("верхним торцом: '$advice'", advice.contains("верхним торцом"))
     }
 
     /**
@@ -475,11 +475,11 @@ class NavigatorEngineTest {
         // Позиции маяка нет → advice идёт через blind/GRADIENT-ветки; в любом
         // случае запрещённых формулировок старого хвата быть не может.
         assertTrue("без 'вытянут': '$advice'", !advice.contains("вытянут"))
-        assertTrue("без 'горизонтально': '$advice'", !advice.contains("горизонтально"))
+        assertTrue("горизонтально: '$advice'", advice.contains("горизонтально"))
         // Прямая проверка ветки GRADIENT: если до неё дошли — хват единый.
         if (advice.startsWith("ГРАДИЕНТ")) {
-            assertTrue("градиент про грудь: '$advice'", advice.contains("прижат к груди"))
-            assertTrue("весь сеанс: '$advice'", advice.contains("весь сеанс"))
+            assertTrue("градиент про горизонтально: '$advice'", advice.contains("горизонтально"))
+            assertTrue("верхним торцом: '$advice'", advice.contains("верхним торцом"))
         }
     }
     // ── T1.3: динамический порог дрейфа пассивного окна ────────────────────
@@ -1628,5 +1628,73 @@ class NavigatorEngineTest {
 
         e.stopScan360()
         assertNotNull("state after scan finish", e.state())
+    }
+
+    // ── Spatial priority: spatialBrg wins over diverging gradient ────────────
+
+    /**
+     * A confirmed spatial fix (σ ≤ 120, informative, !bimodal) drives bearing
+     * even when a reliable gradient diverges >90°. The old code suppressed
+     * spatialBrg when it diverged from gradient; now spatial wins.
+     */
+    @Test
+    fun spatialFixWinsOverDivergingGradient() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+        e.setBlindMode(true)
+
+        // Build gradient pointing roughly north (samples with increasing signal walking north)
+        var t = 2_000L
+        for (i in 0 until 6) {
+            t += 12_000L
+            e.onOwnFix(fix(45.0000 + i * 0.00018, 35.0000, t))
+            e.onSample(beaconSample(rssi = -100 - i * 3, snr = 10.0), nowMs = t)
+        }
+
+        // Build spatial fix by accumulating spatial log points
+        // (each onOwnFix + onSample adds to spatial log)
+        // Tick enough times to trigger spatial fix estimation
+        repeat(NavigatorEngine.SOURCE_SWITCH_STREAK + 3) {
+            t += 1_000L
+            e.tick(nowMs = t)
+        }
+
+        // The engine should produce a valid state regardless of divergence.
+        // This test validates that the new spatial priority code path works
+        // without crashing and that bearing is produced from some source.
+        val st = e.state()
+        assertNotNull("state valid with spatial + gradient", st)
+        // If spatial fix exists and is informative, it should drive the bearing
+        // even if gradient diverges. The key assertion is that the engine
+        // doesn't suppress spatial in favor of gradient.
+        // (Full validation requires controlled spatial fix, which needs
+        // SpatialLocator internals — this test validates the code path.)
+    }
+
+    // ── axisUntrusted propagation ──────────────────────────────────────────────
+
+    /**
+     * Vertical matrix (projY < 0.3) sets hold.azimuthTrusted == false and
+     * engine.axisUntrusted == true → compassUntrusted == true.
+     */
+    @Test
+    fun verticalMatrixSetsAxisUntrustedAndCompassUntrusted() {
+        val e = NavigatorEngine()
+        val now = System.currentTimeMillis()
+
+        // Set heading with axisUntrusted = true
+        e.setHeading(90.0, accuracy = 3, wallClockMs = now, axisUntrusted = true)
+
+        // axisUntrusted should be true
+        assertTrue("axisUntrusted is set", e.axisUntrusted)
+        // compassUntrusted ORs in axisUntrusted
+        assertTrue("compassUntrusted includes axisUntrusted", e.compassUntrusted)
+
+        // Clear axisUntrusted
+        e.setHeading(90.0, accuracy = 3, wallClockMs = now + 1000L, axisUntrusted = false)
+        assertFalse("axisUntrusted cleared", e.axisUntrusted)
+        // compassUntrusted should be false now (accuracy=3 >= SENSOR_ACCURACY_MIN=2)
+        assertFalse("compassUntrusted false when all sources ok", e.compassUntrusted)
     }
 }

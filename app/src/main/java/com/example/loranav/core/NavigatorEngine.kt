@@ -102,6 +102,10 @@ class NavigatorEngine {
     var matrixFrozen: Boolean = false
         private set
 
+    /** true — axis projection too small for reliable azimuth (phone not horizontal). */
+    var axisUntrusted: Boolean = false
+        private set
+
     /**
      * G: момент последнего ИЗМЕНЕНИЯ [headingAccuracy], мс; 0 — система точность
      * не сообщала ни разу. Нужен, чтобы отличать «калибровка помогла, бейдж
@@ -156,7 +160,8 @@ class NavigatorEngine {
         get() = headingFusionUnreliable ||
             (headingAccuracy != null && headingAccuracy!! < SENSOR_ACCURACY_MIN) ||
             magneticUnreliable ||
-            matrixFrozen
+            matrixFrozen ||
+            axisUntrusted
 
     /** Трекер лучей сканов: оценка координат пересечением (RayFix). */
     val rayFix = RayFix.Tracker()
@@ -223,6 +228,9 @@ class NavigatorEngine {
 
     private val smoother = RssiSmoother()
     private val gradient = GradientTracker()
+
+    /** Heading at last gradient sample addition; for U-turn detection. */
+    private var lastGradientHeading: Double? = null
 
     /** Окно медианы перед EMA: одиночные всплески RSSI (насыщение, multipath) режутся. */
     private val rawWindow = ArrayDeque<Double>()
@@ -344,6 +352,7 @@ class NavigatorEngine {
         matrixFrozen -> "КУРС ЗАЛИП (сенсор отдаёт кэш) — помахайте телефоном"
         magneticUnreliable -> "МАГНИТОМЕТР НЕДОСТОВЕРЕН — отойдите от металла/авто, " +
             "восьмёрка 30 с"
+        axisUntrusted -> "ТЕЛЕФОН НЕ ГОРИЗОНТАЛЬНО — держите экран вверх, верхним торцом вперёд"
         compassUntrusted -> "КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}) — " +
             "восьмёрка 30 с, отойдите от металла/авто/радио"
         headingSilent -> "ПОТОК КОМПАСА ОСТАНОВИЛСЯ"
@@ -720,6 +729,7 @@ class NavigatorEngine {
         wallClockMs: Long = System.currentTimeMillis(),
         magneticUnreliable: Boolean = false,
         matrixFrozen: Boolean = false,
+        axisUntrusted: Boolean = false,
     ) {
         val now = wallClockMs
         val prev = headingDeg
@@ -727,6 +737,7 @@ class NavigatorEngine {
         headingFusionUnreliable = fusionIsGame
         this.magneticUnreliable = magneticUnreliable
         this.matrixFrozen = matrixFrozen
+        this.axisUntrusted = axisUntrusted
         accuracy?.let {
         // G: фиксируем момент смены точности — для «не залипает ли LOW после
         // калибровки». Кадры setHeading идут 15 Гц; logcat шуметь не должен,
@@ -826,6 +837,7 @@ class NavigatorEngine {
     fun resetForNode() {
         smoother.reset()
         gradient.reset()
+        lastGradientHeading = null
         beacon.reset()
         scan.cancel()
         scanPrompt = null
@@ -1256,6 +1268,20 @@ class NavigatorEngine {
             if (lastSamplePathM.isNaN() || pathM - lastSamplePathM >= 3.0) {
                 val (e, n) = Geo.toENU(oLat, oLon, o.lat, o.lon)
                 if (sampleRejectReason == null && !accGateBlocked) {
+                    /* U-turn detection: if heading changed >120° since last
+                       gradient sample, the gradient profile is invalid — reset.
+                       Guard: skip when compass is untrusted (heading may jump). */
+                    val currentHeading = headingDeg
+                    if (lastGradientHeading != null && currentHeading != null && !compassUntrusted) {
+                        val headingDelta = Geo.angularDistance(currentHeading, lastGradientHeading!!)
+                        if (headingDelta > 120.0) {
+                            gradient.reset()
+                            wedgeBearing = null
+                            wedgeBearingAtMs = 0L
+                            lastSamplePathM = Double.NaN
+                            Log.w(TAG, "gradient: U-turn detected (Δ=${"%.0f".format(headingDelta)}°), reset tracker")
+                        }
+                    }
                     /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
                        пространственно на 40–85 м (сглаженное «отстаёт» от текущей
                        позиции при движении). lastRawS гарантированно non-null:
@@ -1271,6 +1297,7 @@ class NavigatorEngine {
                             tMs = nowMs,
                         ),
                     )
+                    lastGradientHeading = headingDeg
                     lastSamplePathM = pathM
                     // Теневой клин: направление движения, после которого RSSI упал ≥3 дБ.
                     // Запрещённая полуплоскость центрирована именно на этом направлении —
@@ -2217,7 +2244,7 @@ class NavigatorEngine {
                biases estM — field log shows estM=144–565 m vs true ~150 m). */
             val spatialCrossCheck = if (calibration.calibrationSource == RssiCalibration.Source.FIELD_FIT)
                 SPATIAL_CROSS_CHECK_FACTOR else SPATIAL_CROSS_CHECK_FACTOR_UNCAL
-            var spatialOk = spatialFix != null && spatialFix!!.sigmaM <= SPATIAL_REGION_SIGMA_M
+            var spatialOk = spatialFix != null && spatialFix!!.sigmaM <= SPATIAL_ARROW_SIGMA_M
             if (spatialOk && o != null && estM != null && estM > 0.0) {
                 val dSpatial = Geo.distance(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
                 if (dSpatial > spatialCrossCheck * estM ||
@@ -2235,36 +2262,23 @@ class NavigatorEngine {
                 spatialOk = false
                 Log.w(TAG, "arbitration: spatial ОТКЛОНЁН — ЗЕРКАЛО (2 гипотезы), моно-гипотеза — монета 50/50")
             }
-            var spatialBrg = if (spatialOk && o != null) {
+            val spatialBrg = if (spatialOk && o != null) {
                 Geo.bearing(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
             } else null
-            /* Suppress spatialBrg when it diverges >90° from reliable gradBrg:
-               live gradient is more trustworthy while moving. */
-            if (spatialBrg != null && gradBrg != null &&
-                Geo.angularDistance(spatialBrg, gradBrg) > 90.0
-            ) {
-                spatialBrg = null
-            }
-            /* Задача A: при потере связи живые RF-источники запрещены
-               (скан, градиент, blind-совет) — остаются координатные оценки:
-               лучи (RayFix) и пространственная оценка (SpatialLocator). */
-            /* Фикс 2.3: приоритет живого градиента над пассивным сканом.
-               При passive=true градиент честнее пассивного φ (тот может
-               устареть или лочиться на ось тела). При ручном скане
-               (passive=false) — скан приоритетнее градиента. */
-            /* Fix 1: chosen may ONLY be fixBrg, gradBrg, scanBrg, or spatialBrg.
-               Synthetic zig-zag rec.bearingDeg is NO LONGER used for the arrow —
-               it remains in blindNote/advice text only. */
+            /* Spatial priority: confirmed spatialBrg wins over live gradient.
+               Removed >90° divergence suppression — updateBearingDivergence()
+               still surfaces conflicts as a warning badge. */
+            /* Priority: confirmed spatial ellipse first, then gradient/scan. */
             val chosen = if (linkLost) {
                 fixBrg ?: spatialBrg
             } else if (gradBrg != null && scanR?.passive == true) {
-                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg
+                fixBrg ?: spatialBrg ?: gradBrg ?: scanBrg
             } else if (gradBrg != null && scanR?.passive == false) {
-                fixBrg ?: scanBrg ?: gradBrg ?: spatialBrg
+                fixBrg ?: scanBrg ?: spatialBrg ?: gradBrg
             } else if (gradBrg != null) {
-                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg
+                fixBrg ?: spatialBrg ?: gradBrg ?: scanBrg
             } else {
-                fixBrg ?: scanBrg ?: spatialBrg
+                fixBrg ?: spatialBrg ?: scanBrg
             }
             if (chosen != null) lastRealBlindMs = nowMs
             blindArrowActive = chosen != null
@@ -2538,6 +2552,8 @@ class NavigatorEngine {
                     "восьмёрка 30 секунд; пеленг по градиенту ЗАПРЕЩЁН — " +
                     "ориентируйтесь по бинам живого круга и по росту сигнала; " +
                     " точность ведомого СКАНА будет хуже]"
+            axisUntrusted ->
+                " [ТЕЛЕФОН НЕ ГОРИЗОНТАЛЬНО: держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять]"
             compassUntrusted ->
                 " [КОМПАС НЕОТКАЛИБРОВАН (точность ${headingAccuracy ?: "—"}): " +
                     "сделайте «восьмёрку» 30 секунд, отойдите от металла, авто и радио; " +
@@ -2634,7 +2650,7 @@ class NavigatorEngine {
                     "градиент достоверен (Δ${"%.1f".format(grad.deltaDb)} дБ / ${grad.baseM.toInt()} м)"
                 else "копите путь: нужно ≥25 м выборки для градиента$baseHint"
                 return "ГРАДИЕНТ: $g. Двигайтесь по прямой 50–100 м. " +
-                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять весь сеанс." +
+                    "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять." +
                     "$sigmaNote$abortNote$divergenceNote$mountNoteUi$ownNote"
             }
             else -> {
@@ -2660,14 +2676,14 @@ class NavigatorEngine {
            scan.start). Подсказка скана — единый источник команд. */
         val base = if (scan.phase == Scan360.Phase.RUNNING) {
             "СКАН 360° ИДЁТ — выполните подсказку под компасом. " +
-                "Пеленгатор прижат к груди, антенна вертикально, поворот всем корпусом; " +
-                "между замерами сместитесь на 20–30 см вбок, положение крепления не менять."
+                "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять. " +
+                "поворот всем корпусом; между замерами сместитесь на 20–30 см вбок."
         } else when (blindPhase) {
             BlindLocator.Phase.NEEDS_SCAN ->
                 "ПОИСК ПО СИГНАЛУ: направление ещё не определено. " +
                     "Нажмите СКАН 360° — ведомый обход по секторам: замирайте на команде стрелки, " +
                     "между замерами сместитесь на 20–30 см вбок. " +
-                    "Пеленгатор прижат к груди, антенна вертикально, положение крепления не менять."
+                    "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять."
             BlindLocator.Phase.FOLLOW_BEARING ->
                 "ПОИСК ПО СИГНАЛУ: " + blindNote +
                     " Идите змейкой ±2 м по стрелке, сравнивая уровень после каждого шага. " +
@@ -2891,6 +2907,9 @@ class NavigatorEngine {
 
         /** Задача B: гейт региона SpatialLocator (только informative). */
         const val SPATIAL_REGION_SIGMA_M = 300.0
+
+        /** Spatial arrow gate: arrow drives only when σ ≤ 120 m. Region on map still uses SPATIAL_REGION_SIGMA_M (300 m). */
+        const val SPATIAL_ARROW_SIGMA_M = 120.0
 
         /** Задача B: clamp дистанции «куда идти», м. */
         const val WALK_DIST_MIN_M = 50.0

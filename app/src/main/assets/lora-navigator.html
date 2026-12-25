@@ -337,7 +337,7 @@ function build(lat,lon,d,off,topo){
   var osmTypeBadge='';
   if(A.osmIndex)osmTypeBadge=' · OSM: вектор';
   else if(hasOsm)osmTypeBadge=' · OSM: растр (старый регион, перескачайте для crisp)';
-  var osmMissingBadge=(!off&&!d.noDem&&!hasOsm&&!A.topo)
+  var osmMissingBadge=(!off&&!d.noDem&&!hasOsm&&!A.osmIndex&&!A.topo)
     ?' · OSM-подложка отсутствует: Overpass недоступен — регион без улиц/зданий':'';
   /* Фаза 7 C: атрибуция — при векторном индексе «(вектор)», при растровом
      fallback — существующая строка без пометки. */

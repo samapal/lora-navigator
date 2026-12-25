@@ -371,12 +371,35 @@ object SpatialLocator {
         }
         if (baseSpread < MIN_BASE_M) return null
 
+        /* Field test Dec 25 (Novocherkassk) fix: строгий гейт 2D-геометрии трассы.
+           На одномерном прямолинейном трассе (даже > 100 м) log-distance модель
+           не может отличить "маяк впереди" от "маяка позади" из-за зеркальной
+           симметрии. Предыдущий `OR baseSpreadM >= 100.0` bypass допускал L-образные
+           трассы с большим baseSpread, но недостаточным 2D-покрытием.
+           */
+        val eRange = enu.maxOf { it.first } - enu.minOf { it.first }
+        val nRange = enu.maxOf { it.second } - enu.minOf { it.second }
+        val trackLinearRatio = minOf(eRange, nRange) / maxOf(eRange, nRange, 1.0)
+        if (trackLinearRatio < 0.2) return null
+
         val usable = ArrayList<Pair<SpatialLog.Entry, Pair<Double, Double>>>()
         for (i in entries.indices) {
             val e = entries[i]
             if (e.headingDeg != null || e.sDb > -130.0) usable += e to enu[i]
         }
         if (usable.size < MIN_POINTS) return null
+
+        /* Field test Dec 25 (Novocherkassk) fix: требование динамического диапазона сигнала.
+           На монотонном участке (оператор идёт ОТ маяка, RSSI падает от -95 до -118)
+           SpatialLocator подгонял ложный минимум внутри изгиба трассы до того, как
+           увидел rising signal. Без хотя бы 12 дБ пространственного контраста (≈2σ_r)
+           локализация по distance-attenuation статистически недоопределена.
+           */
+        val sValues = usable.map { it.first.sDb }
+        val sMax = sValues.maxOrNull() ?: Double.NEGATIVE_INFINITY
+        val sMin = sValues.minOrNull() ?: Double.POSITIVE_INFINITY
+        val dynamicRangeDb = sMax - sMin
+        if (dynamicRangeDb < 12.0) return null
 
         // Курсовое разнообразие — ГЛОБАЛЬНО: от него зависит жёсткость
         // ridge к `b` и потому не может считаться по одной гипотезе.

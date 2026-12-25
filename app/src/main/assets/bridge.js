@@ -589,33 +589,23 @@
       }
     })();
 
-    /* B4: ХВАТ компаса — активная кнопка, строка «режим · ось · |R8|» и бейдж
-       «ПЕРЕХОД ХВАТА». |R8| = cos наклона: ≈0 — телефон вертикален («уехал»
-       из хвата у груди), поэтому пользователь видит причину скачков оси. */
+    /* B4: Grip selector hidden — operator only uses horizontal grip (+Y).
+       Static label replaces dynamic grip state. */
     (function updateGrip(s) {
       var c = s.compass;
       if (!c) return;
+      // Hide grip buttons
+      ['grauto', 'grflat', 'grchest'].forEach(function (id) {
+        var b = $(id);
+        if (b) b.style.display = 'none';
+      });
       var info = $('gripinfo');
       if (info) {
-        info.textContent = 'ХВАТ: ' + (c.grip || 'auto').toUpperCase() +
-          ' · ось ' + (c.flat ? '+Y (плоский)' : '−Z (у груди)') +
-          ' · |R8|: ' + (typeof c.absR8 === 'number' ? c.absR8.toFixed(2) : '—');
+        info.textContent = 'ХВАТ: ГОРИЗОНТАЛЬНЫЙ (+Y · верх телефона вперёд)';
       }
-      var map = { grauto: 'auto', grflat: 'flat', grchest: 'chest' };
-      Object.keys(map).forEach(function (id) {
-        var b = $(id);
-        if (!b) return;
-        if (c.grip === map[id]) b.classList.add('on');
-        else b.classList.remove('on');
-      });
       var gb = $('gripbadge');
       if (gb) {
-        if (c.transition) {
-          gb.textContent = 'ПЕРЕХОД ХВАТА: сменилась ось — курс на секунду недостоверен';
-          gb.style.display = 'block';
-        } else {
-          gb.style.display = 'none';
-        }
+        gb.style.display = 'none';
       }
     })(s);
 
@@ -1155,6 +1145,10 @@
       if (el) { el.textContent = 'РЕГИОН ГОТОВ ✓ · ok: ' + ok + (failed ? ' · failed: ' + failed : ''); el.style.color = ''; }
       cmdLater('regionList');
       cacheCanvas = null; cacheKey = null; // регион свежий — перерисовать
+      /* P3-ретрай: сброшен кэш покрытия — maybeReloadForRegion() не пропустит
+         новый регион из-за «ключ уже X». Без этого скачанный в фоне osm.json
+         появлялся на карте только после перезапуска приложения. */
+      lastCoveredKey = null;
       /* R4/2.5: сразу после успеха пробуем подхватить регион сами —
          onRegionList придёт следом и тоже вызовет maybeReloadForRegion(),
          но здесь не зависим от очереди Kotlin. */
@@ -1634,15 +1628,23 @@
             }
           }
 
-          // Загружаем OSM
+          // OSM: загружаем osm.json И osm_index.json ПАРАЛЛЕЛЬНО.
+          // osm.json (~10 МБ) нужен для hasOsm=true → тёмная тактическая
+          // палитра #1b1f24 в build(). osm_index.json (~50 КБ) — для
+          // векторного оверлея (Phase 7). Promise.all: оба запроса идут
+          // одновременно, SocketTimeout=15s в TileFileServer покрывает
+          // холодное чтение. Если какой-то из файлов недоступен —
+          // graceful fallback без обрывания другого.
           var osm = { elements: [] };
-          try {
-            var osmResp = await fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json');
-            if (osmResp.ok) osm = await osmResp.json();
-          } catch (e) {}
-
-          // Фаза 7: векторный индекс — один фетч+парсинг на загрузку региона.
-          var osmIndex = await fetchOsmIndex(region.key);
+          var osmIndex = null;
+          var fetchResults = await Promise.all([
+            fetch('http://127.0.0.1:' + PORT + '/osm/' + encodeURIComponent(region.key) + '.json')
+              .then(function (r) { return r.ok ? r.json() : null; })
+              .catch(function (e) { if (window.LN_DEBUG) console.warn('[LN.maps] osm.json fetch failed:', e && e.message); return null; }),
+            fetchOsmIndex(region.key).catch(function () { return null; }),
+          ]);
+          osm = fetchResults[0] || { elements: [] };
+          osmIndex = fetchResults[1];
 
           var topo = !!region.hasTopo;
           // U4: источник DEM для атрибуции в #info (из заголовка v2 / вывода v1).

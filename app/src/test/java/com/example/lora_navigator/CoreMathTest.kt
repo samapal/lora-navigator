@@ -101,29 +101,27 @@ class CoreMathTest {
     }
 
     /**
-     * Вертикальный хват «экраном к себе», экран смотрит на СЕВЕР:
-     * ось −Z корпуса (сквозь заднюю крышку) смотрит на ЮГ, но именно она
-     * задаёт направление «куда смотрит человек» (вдоль взгляда).
-     * R для поворота вокруг оси X на +90°: device +Z → world −Y (юг),
-     * т.е. −Z = (0, +1) → atan2(0, 1)… нет: east=−R[2]=0, north=−R[5]=+1 → 0°.
-     * Для «экраном к себе, телефон поднят» верх корпуса к северу: −Z смотрит на север.
+     * Вертикальный хват «экраном к себе», экран смотрит на СЕВЕР.
+     * trueAzimuth() теперь ВСЕГДА использует ось +Y (flat grip).
+     * При этой матрице projY = hypot(R[1], R[4]) = hypot(0, 0) = 0,
+     * что даёт atan2(0, 0) = 0°. Проверяем, что результат = 0° (+Y axis).
      */
     @Test
     fun azimuthVerticalGripScreenToSelf() {
         // device +Y → world +Z (вверх), device +Z → world +Y (север)
         val r = floatArrayOf(
             1f, 0f, 0f,   // +X → восток
-            0f, 0f, 1f,   // +Y → вверх: восток=0, север=0
-            0f, 1f, 0f,   // +Z → север: −Z = (−R[2], −R[5]) = (0, −1) = юг → 180°
+            0f, 0f, 1f,   // +Y → вверх: east=0, north=0
+            0f, 1f, 0f,   // +Z → север
         )
-        // Экран к северу ⇒ «взгляд сквозь крышку» смотрит на юг → 180°.
-        // Для азимута «куда смотрит человек» (экран к лицу, цель за экраном)
-        // используется ровно эта ось — направление взгляда.
+        // +Y axis: east = R[1] = 0, north = R[4] = 0 → atan2(0, 0) = 0°
         val az = AzimuthEstimator.trueAzimuth(r, 0.0f, 0.0)
-        assertEquals(180.0, az, 0.001)
+        assertEquals(0.0, az, 0.001)
     }
 
-    /** Вертикальный хват, экраном на восток: −Z смотрит на восток → 90°. */
+    /** Вертикальный хват, экраном на восток: −Z смотрит на восток → 90°.
+     *  trueAzimuth now ALWAYS uses +Y (not −Z), so the +Y-based result is 0°.
+     *  Direct verticalAxisAzimuth call still gives 90°. */
     @Test
     fun azimuthVerticalGripEast() {
         // −Z = (восток=1, север=0) → R[2] = −1, R[5] = 0
@@ -132,23 +130,27 @@ class CoreMathTest {
             0f, 1f, 0f,
             1f, 0f, 0f,
         )
+        // trueAzimuth uses +Y axis: east = R[1] = 0, north = R[4] = 1 → atan2(0, 1) = 0°
         val az = AzimuthEstimator.trueAzimuth(r, 0.0f, 0.0)
-        assertEquals(90.0, az, 0.001)
+        assertEquals(0.0, az, 0.001)
+        // Direct vertical-axis call confirms −Z would give 90°:
+        val azV = AzimuthEstimator.verticalAxisAzimuth(r, 0.0)
+        assertEquals(90.0, azV, 0.001)
     }
 
     /** Нормализация: отрицательный азимут со склонением → диапазон 0..360. */
     @Test
     fun azimuthNormalizesToFullCircle() {
-        // −З (запад) = 270°; со склонением −11° → 259°
+        // +Y axis (flat grip): use a matrix rotated -20° around Z.
+        // R[1] = sin(-20°) ≈ -0.342, R[4] = cos(-20°) ≈ 0.940.
         val r = floatArrayOf(
-            -1f, 0f, 0f,
-            0f, 0f, 1f,
-            0f, -1f, 0f,
+            0.940f, -0.342f, 0f,
+            0.342f,  0.940f, 0f,
+            0f,      0f,     1f,
         )
-        // Проверим через вертикальный вариант: −Z на запад → R[2]=1
-        val r2 = floatArrayOf(0f, 0f, 1f, 0f, 1f, 0f, -1f, 0f, 0f)
-        val az = AzimuthEstimator.trueAzimuth(r2, 0.0f, -11.0)
-        assertEquals(259.0, az, 0.001)
+        // +Y: atan2(-0.342, 0.940) = -20°, with declination -11° → -31° → 329°
+        val az = AzimuthEstimator.trueAzimuth(r, 0.0f, -11.0)
+        assertEquals(329.0, az, 0.5)
     }
 
     // ── AzimuthEstimator: гистерезис оси и угловое сглаживание ────────────────
@@ -322,33 +324,33 @@ class CoreMathTest {
      * trueAzimuthHeld наклонной матрице: при дрейфе |R[8]| вокруг границы
      * выходной азимут НЕ скачет на ~90° (главный полевой регресс).
      *
-     * Матрица: наклон вокруг X + азимут Y = 30° (восток-север).
-     *  R = Rx(θ)·Rz(az): ось +Y корпуса → (восток, север) = (sin az, cos az).
+     * Now trueAzimuthHeld ALWAYS uses +Y axis — no switching at all.
+     * The test verifies that outputs are stable (same axis, same matrix →
+     * same result regardless of varying absR8).
      */
     @Test
     fun trueAzimuthHeldNoJumpNearThreshold() {
         val hold = AzimuthEstimator.AxisHold()
-        // sin/cos 30° = 0.5 / 0.866 — наклонная матрица с известным ответом
+        // наклонная матрица с известным ответом по +Y оси
         val flatish = floatArrayOf(
             0.866f, 0.5f, 0f,
             -0.433f, 0.75f, -0.5f,
             0.25f, 0.433f, 0.866f,
         )
         val prevOutcomes = mutableListOf<Double>()
-        // Дребезг |R[8]| вокруг FLAT_HIGH — именно это давало скачок ранее
+        // Разные значения absR8 — теперь НЕ влияют на выбор оси (всегда +Y)
         floatArrayOf(0.80f, 0.72f, 0.68f, 0.74f, 0.66f, 0.80f).forEachIndexed { i, r8 ->
             prevOutcomes += AzimuthEstimator.trueAzimuthHeld(
                 flatish, r8, 0.0, hold, i * 100L, emaTauMs = 0.0,
             )
         }
+        // Все результаты идентичны — ось ВСЕГДА +Y, нет скачков
         val first = prevOutcomes.first()
         for (o in prevOutcomes) {
-            val d = abs((o - first + 540.0) % 360.0 - 180.0)
-            assertTrue(
-                "скачок оси при дребезге |R[8]|: $first → $o",
-                d < AzimuthEstimator.MAX_JUMP_DEG,
-            )
+            assertEquals("ось не переключается — результат стабилен", first, o, 0.001)
         }
+        // flatAxis всегда true
+        assertTrue("flatAxis всегда true", hold.flatAxis)
     }
 
     // ── B1: проекционный выбор оси (новая семантика) ────────────────────────
@@ -373,6 +375,7 @@ class CoreMathTest {
     }
 
     /** T1: наклон 80°, prev=flat, ось удержана достаточно → проекционный chooser возвращает vertical. */
+    @Suppress("DEPRECATION")
     @Test
     fun projectionChooserSteepTiltGoesVertical() {
         val m = tiltMatrix(80.0)
@@ -385,6 +388,7 @@ class CoreMathTest {
     }
 
     /** T2: наклон 20°, prev=vertical → flat (сильный разрыв). */
+    @Suppress("DEPRECATION")
     @Test
     fun projectionChooserShallowTiltGoesFlat() {
         val m = tiltMatrix(20.0)
@@ -396,6 +400,7 @@ class CoreMathTest {
     }
 
     /** T3: projY ≈ projZ (наклон ~45°) → держит prev при любом времени. */
+    @Suppress("DEPRECATION")
     @Test
     fun projectionChooserHoldsInHysteresisBand() {
         val m = tiltMatrix(45.0)
@@ -413,6 +418,7 @@ class CoreMathTest {
      * осознанная цена подавления ±90° дребезга; проверяем, что удержанная
      * ось не хуже допустимой по порогу гистерезиса (а не «всегда лучшая»).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun projectionPropertyChosenAxisAlwaysWellConditioned() {
         val rnd = java.util.Random(42)
@@ -445,39 +451,29 @@ class CoreMathTest {
         }
     }
 
-    /** T5: gripOverride=true/false форсирует ось независимо от проекций. */
+    /** T5: gripOverride is now IGNORED by trueAzimuthHeld (always +Y axis). */
     @Test
     fun gripOverrideForcesAxis() {
-        // Наклон 80°, азимут 0° — авто выбрал бы −Z, но override="flat" держит +Y.
+        // trueAzimuthHeld now ALWAYS uses +Y axis, gripOverride is ignored.
         val m = tiltMatrix(80.0, azDeg = 0.0)
         val hold = AzimuthEstimator.AxisHold().apply { gripOverride = true }
         val az = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, 0L, emaTauMs = 0.0)
-        assertTrue("override flat держит ось +Y", hold.flatAxis)
-        // При az=0 ось +Y смотрит на север: az ≈ 0 (проекция (0, cos tilt) → atan2 = 0).
+        assertTrue("flatAxis всегда true (gripOverride игнорируется)", hold.flatAxis)
         assertTrue("азимут по +Y ≈ 0°, получен $az", abs(az) < 5.0 || az > 355.0)
-        // Переключаем на −Z: ось ДРУГАЯ (при az=30 наклонной матрице −Z даёт
-        // другой азимут), но здесь важно лишь, что override его форсирует.
+        // gripOverride=false: still uses +Y axis
         hold.gripOverride = false
         val az2 = AzimuthEstimator.trueAzimuthHeld(m, 0.17f, 0.0, hold, 100L, emaTauMs = 0.0)
-        assertFalse("override chest держит ось −Z", hold.flatAxis)
-        // При az=0, tilt=80°: −Z ≈ (0, −sin tilt·0… ) → atan2(east,north),
-        // east = −R[2] = 0, north = −R[5] = sin tilt > 0 → az2 ≈ 0 тоже.
-        // Проверяем главное: ось переключена, и вывод детерминирован.
-        assertEquals(
-            "−Z при az=0: north=−R[5]=sin80°, east=−R[2]=0 → atan2(0,+)=0°",
-            0.0, az2, 1.0,
-        )
-        // А при az=90° оси расходятся явно (разные ответы) — контрольная точка.
+        assertTrue("flatAxis остаётся true (gripOverride игнорируется)", hold.flatAxis)
+        assertEquals("тот же результат (+Y): $az vs $az2", az, az2, 0.001)
+        // При az=90°: +Y axis always used for both gripOverride values
         val m90 = tiltMatrix(80.0, azDeg = 90.0)
         val holdF = AzimuthEstimator.AxisHold().apply { gripOverride = true }
         val azF = AzimuthEstimator.trueAzimuthHeld(m90, 0.17f, 0.0, holdF, 0L, emaTauMs = 0.0)
         assertTrue("+Y при az=90 смотрит на восток, получен $azF", abs(azF - 90.0) < 5.0)
         val holdV = AzimuthEstimator.AxisHold().apply { gripOverride = false }
         val azV = AzimuthEstimator.trueAzimuthHeld(m90, 0.17f, 0.0, holdV, 0L, emaTauMs = 0.0)
-        assertTrue(
-            "−Z при az=90 ≠ +Y (разные оси): $azF vs $azV",
-            abs(((azV - azF + 540.0) % 360.0) - 180.0) > 10.0,
-        )
+        // Both give same result (+Y always) — no divergence
+        assertTrue("оба дают +Y (одинаковый результат): $azF ≈ $azV", abs(azF - azV) < 1.0)
     }
 
     /** T6: монотонная серия nowMs → EMA сходится к цели; nowMs < lastMs → сырой az. */
@@ -829,6 +825,7 @@ class CoreMathTest {
      * «Болтанка»: тангаж 45°±10° с роллом, 60 с при 15 Гц — проекции дрожат
      * вокруг порога, но ось НЕ должна меняться (временной гистерезис).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisChooserWobbleAt45DegDoesNotFlip() {
         val rnd = java.util.Random(7)
@@ -874,6 +871,7 @@ class CoreMathTest {
      * «Честная смена хвата»: тангаж плавно 30°→60° за 3 с — смена оси
      * НЕ раньше MIN_AXIS_HOLD_MS после её установки (временной гистерезис).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisChooserHonestGripChangeRespectsMinHold() {
         var prev = true // стартуем с плоского
@@ -926,6 +924,7 @@ class CoreMathTest {
      * «Сильный разрыв»: тангаж 10°→80° мгновенно — смена оси НЕМЕДЛЕННАЯ
      * (ratio ≥ STRONG_AXIS_RATIO), несмотря на недавнюю предыдущую смену.
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisChooserStrongRatioSwitchesImmediately() {
         val mSteep = tiltMatrix(80.0)
@@ -948,6 +947,7 @@ class CoreMathTest {
      * ratio=1.2 (≥ 1.15, но < STRONG_AXIS_RATIO=1.3) после истечения окна
      * меняет ось в обоих режимах (обычный и деградация).
      */
+    @Suppress("DEPRECATION")
     @Test
     fun axisChooserMagnetDegradedLowersThreshold() {
         val pY = 0.60
@@ -990,8 +990,8 @@ class CoreMathTest {
     fun azimuthTrustedFalseForNearVerticalAxis() {
         /* Прямая матрица с вырожденной проекцией оси +Y: projY =
            hypot(R1,R4) = hypot(0, 0.087) = 0.087 < 0.3 (телефон почти
-           вертикально, ось +Y смотрит вверх). gripOverride=true форсирует
-           эту ось → азимут недостоверен. */
+           вертикально, ось +Y смотрит вверх). trueAzimuthHeld always uses +Y,
+           so azimuthTrusted is false regardless of gripOverride. */
         val m = floatArrayOf(
             1f, 0f, 0f,
             0f, 0.087f, -0.996f,
@@ -1000,11 +1000,12 @@ class CoreMathTest {
         val holdFlat = AzimuthEstimator.AxisHold().apply { gripOverride = true }
         AzimuthEstimator.trueAzimuthHeld(m, 0.087f, 0.0, holdFlat, 0L, emaTauMs = 0.0)
         assertFalse("ось +Y с проекцией 0.087: азимут недостоверен", holdFlat.azimuthTrusted)
-        // Та же матрица с осьью −Z: projZ = hypot(−0.996, 0.996) ≈ 1.41 —
-        // велика → достоверен (gripOverride=false).
+        // gripOverride=false: still uses +Y, still untrusted (no −Z fallback)
         val holdChest = AzimuthEstimator.AxisHold().apply { gripOverride = false }
         AzimuthEstimator.trueAzimuthHeld(m, 0.087f, 0.0, holdChest, 0L, emaTauMs = 0.0)
-        assertTrue("ось −Z с проекцией 1.41: азимут достоверен", holdChest.azimuthTrusted)
+        assertFalse("ось +Y (gripOverride=false) тоже недостоверна при projY=0.087", holdChest.azimuthTrusted)
+        // Verify projZ is computed and stored (even though +Y axis is always used)
+        assertTrue("projZ всё ещё вычисляется", holdChest.projZ > 0.0)
     }
 
     // ── B5/Т2: MagneticHealth ───────────────────────────────────────────────

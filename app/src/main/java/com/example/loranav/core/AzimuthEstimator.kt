@@ -38,17 +38,9 @@ object AzimuthEstimator {
      * @param declinationDeg магнитное склонение в точке (+, восточное), градусы
      */
     fun trueAzimuth(rotationMatrix: FloatArray, absR8: Float, declinationDeg: Double): Double {
-        val east: Double
-        val north: Double
-        if (absR8 > FLAT_THRESHOLD) {
-            // Горизонтальный хват: направление на цель задаёт ось +Y корпуса
-            east = rotationMatrix[1].toDouble()
-            north = rotationMatrix[4].toDouble()
-        } else {
-            // Вертикальный хват «экраном к себе»: ось −Z корпуса («сквозь крышку»)
-            east = -rotationMatrix[2].toDouble()
-            north = -rotationMatrix[5].toDouble()
-        }
+        // Always use +Y axis (horizontal grip) — diagnostics match the active axis
+        val east = rotationMatrix[1].toDouble()
+        val north = rotationMatrix[4].toDouble()
         val az = Math.toDegrees(atan2(east, north)) + declinationDeg
         return (az % 360.0 + 360.0) % 360.0
     }
@@ -169,23 +161,12 @@ object AzimuthEstimator {
            замирает, а снижается — заморозка оси консервировала бы ошибку). */
         val projY = kotlin.math.hypot(rotationMatrix[1].toDouble(), rotationMatrix[4].toDouble())
         val projZ = kotlin.math.hypot(rotationMatrix[2].toDouble(), rotationMatrix[5].toDouble())
-        val chosen = hold.gripOverride ?: chooseFlatAxisByProjection(
-            projY, projZ, hold.flatAxis, nowMs, hold.axisSwitchedAtMs, magnetOk,
-        )
-        if (chosen != hold.flatAxis && hold.gripOverride == null) {
-            hold.axisSwitchedAtMs = nowMs
-        }
-        /* B5: gripOverride — решение пользователя, но азимут при вырожденной
-           проекции выбранной оси ВСЁ РАВНО недостоверен: флаг считаем
-           независимо от источника выбора оси, иначе «ХВАТ: плоский» при
-           телефоне вертикально рисовал бы достоверную стрелку из шума. */
-        hold.flatAxis = chosen
+        // Always use +Y (flat axis) — operator only uses horizontal grip
+        hold.flatAxis = true
         hold.projY = projY
         hold.projZ = projZ
-        val chosenProj = if (chosen) projY else projZ
-        hold.azimuthTrusted = chosenProj >= MIN_AXIS_PROJECTION
-        val az = if (chosen) flatAxisAzimuth(rotationMatrix, declinationDeg)
-        else verticalAxisAzimuth(rotationMatrix, declinationDeg)
+        hold.azimuthTrusted = projY >= MIN_AXIS_PROJECTION
+        val az = flatAxisAzimuth(rotationMatrix, declinationDeg)
         return smoothAzimuth(az, hold, nowMs, emaTauMs)
     }
 
@@ -220,6 +201,8 @@ object AzimuthEstimator {
      * @param magnetOk жив ли магнитометр (C1: !magnetOk → порог ниже, а не заморозка)
      * @return true — горизонтальный хват (ось +Y)
      */
+    @Suppress("DEPRECATION")
+    @Deprecated("Always use +Y axis; chooseFlatAxisByProjection kept for test compatibility")
     fun chooseFlatAxisByProjection(
         projY: Double,
         projZ: Double,

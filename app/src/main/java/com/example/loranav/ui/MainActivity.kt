@@ -763,10 +763,9 @@ class MainActivity : AppCompatActivity() {
                             if (r1 != null && n != null) service?.setCalibration(r1, n)
                         }
                     }
-                    /* B2: ручной override хвата компаса: arg = "auto"/"flat"/"chest".
-                       Авто-выбор по проекциям может уступать известной геометрии
-                       крепления пеленгатора — тогда фиксируем ось явно. */
-                    "grip" -> service?.setGripOverride(arg)
+                    /* B2: grip override removed — operator only uses horizontal grip (+Y).
+                       No-op: show toast confirming fixed grip. */
+                    "grip" -> toast("Хват зафиксирован: горизонтальный (+Y)")
                     // Мастер полевой калибровки: arg = "distM,rssi" —
                     // замер на точке; после ≥2 точек МНК даёт (rssi1m, n, σ).
                     // C3: fire-and-forget — результат покажет toast() из сервиса.

@@ -627,9 +627,10 @@ class NavigatorService : Service() {
             deg, rotationFusionIsGame, rotationAccuracy,
             magneticUnreliable = !magneticOk,
             matrixFrozen = freezeDetector.frozen(nowMs),
+            axisUntrusted = !axisHold.azimuthTrusted,
         )
         // Секция 0.3: хук для трейса — текущая ось в движок.
-        engine.lastAxisFlat = axisHold.flatAxis
+        engine.lastAxisFlat = true
     }
 
     /** B4: |R[8]| последнего кадра компаса (диагностика хвата для UI). */
@@ -678,9 +679,11 @@ class NavigatorService : Service() {
         accuracy: Int? = null,
         magneticUnreliable: Boolean = false,
         matrixFrozen: Boolean = false,
+        axisUntrusted: Boolean = false,
     ) {
         engine.setHeading(deg, fusionIsGame, accuracy,
-            magneticUnreliable = magneticUnreliable, matrixFrozen = matrixFrozen)
+            magneticUnreliable = magneticUnreliable, matrixFrozen = matrixFrozen,
+            axisUntrusted = axisUntrusted)
         // Кольцо азимута для скана: пакет атрибутируется по heading в момент
         // приёма (интерполяция), поэтому компас должен литься в scan непрерывно.
         // WALL-CLOCK намеренно (кольцо коррелирует с временем приёма пакетов).

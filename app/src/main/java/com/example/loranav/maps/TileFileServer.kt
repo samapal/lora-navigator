@@ -25,7 +25,8 @@ import java.util.concurrent.atomic.AtomicReference
  *  * тайл найден - 200 OK + image/png + immutable-кэш + CORS *;
  *  * тайл отсутствует - мгновенный 404 с Content-Length: 0 (НИКАКОГО
  *    онлайн-fallback: WebView на file:// не должен висеть в сети);
- *  * таймаут чтения сокета 2000 мс; stop() закрывает сокет и пул потоков.
+ *  * таймаут чтения сокета 15000 мс (15 с) для тяжёлых файлов (osm.json ~10 МБ);
+ *    stop() закрывает сокет и пул потоков.
  *
  * Это обход file://-CORS БЕЗ WebViewAssetLoader / androidx.webkit /
  * виртуальных доменов: страница грузится как file:///android_asset/... как раньше.
@@ -282,12 +283,34 @@ class TileFileServer(private val store: TileStore) {
             respond(out, 404, "Not Found", ByteArray(0))
             return
         }
-        val bytes = runCatching { f.readBytes() }.getOrNull()
-        if (bytes == null) {
-            respond(out, 404, "Not Found", ByteArray(0))
-            return
+        // Потоковая раздача: не выделяем 10 МБ в куче для каждого запроса.
+        // File.length() даёт Content-Length; copyTo() потоково читает файл.
+        val fileLen = f.length()
+        val header = buildResponseHeader(200, "OK", fileLen, contentType)
+        out.write(header.toByteArray(Charsets.ISO_8859_1))
+        runCatching { f.inputStream().use { it.copyTo(out) } }.getOrElse {
+            Log.w(TAG, "copy failed: ${f.path}")
         }
-        respond(out, 200, "OK", bytes, contentType = contentType)
+        out.flush()
+    }
+
+    /** Собирает HTTP-заголовки ответа. */
+    private fun buildResponseHeader(
+        code: Int,
+        reason: String,
+        contentLength: Long,
+        contentType: String? = null,
+    ): String {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
+        if (contentType != null) sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(contentLength).append("\r\n")
+        if (code == 200) {
+            sb.append("Cache-Control: max-age=31536000, immutable\r\n")
+        }
+        sb.append("Access-Control-Allow-Origin: *\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        return sb.toString()
     }
 
     private fun respond(
@@ -364,7 +387,7 @@ class TileFileServer(private val store: TileStore) {
         /** Open-Meteo DEM: GET /dem_grid/<key>.bin → бинарная DEM-сетка. */
         const val DEM_GRID_PREFIX = "/dem_grid/"
 
-        private const val SOCKET_TIMEOUT_MS = 2000
+        private const val SOCKET_TIMEOUT_MS = 15_000
         private const val MAX_THREADS = 4
 
         /**
