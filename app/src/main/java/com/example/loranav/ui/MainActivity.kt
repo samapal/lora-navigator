@@ -43,8 +43,11 @@ import com.example.loranav.service.NavigatorService
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -247,7 +250,7 @@ class MainActivity : AppCompatActivity() {
         // P3: единственный допустимый триггер — возвращение Activity на экран.
         // Повтор не выполняется при каждом regionsJson()/onRegionList и не чаще
         // одного раза за процесс благодаря one-shot slot в MapDownloader.
-        schedulePoliteOsmRetryIfNeeded()
+        lifecycleScope.launch { schedulePoliteOsmRetryIfNeeded() }
         /* Разрешение на точную геолокацию обычно выдают в системном диалоге /
            настройках, НЕ перезапуская приложение. Без этой проверки сервис
            оставался бы подписан без GPS весь сеанс: здесь переподнимаем
@@ -339,7 +342,7 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 svc.uiState.collectLatest { state ->
                     postToWeb(buildStateJs(state))
-                    autoDownloadAroundSelf(state)
+                    lifecycleScope.launch { autoDownloadAroundSelf(state) }
                 }
             }
         }
@@ -358,27 +361,27 @@ class MainActivity : AppCompatActivity() {
      */
     private var autoDownloadKey: String? = null
 
-    private fun autoDownloadAroundSelf(state: NavigatorService.UiState) {
-        if (!MapsFeature.isEnabled(this)) return
-        val fix = state.ownPosFix ?: return
+    private suspend fun autoDownloadAroundSelf(state: NavigatorService.UiState) = withContext(Dispatchers.IO) {
+        if (!MapsFeature.isEnabled(this@MainActivity)) return@withContext
+        val fix = state.ownPosFix ?: return@withContext
         val key = runCatching {
             TileStore.Region.makeKey(fix.lat, fix.lon, MapDownloader.DEFAULT_SIZE_KM)
-        }.getOrNull() ?: return
-        if (key == autoDownloadKey) return
-        val store = TileStore(this)
+        }.getOrNull() ?: return@withContext
+        if (key == autoDownloadKey) return@withContext
+        val store = TileStore(this@MainActivity)
         // Уже скачано (или докачивается) — ставить в очередь нечего.
-        if (store.region(key)?.ready == true) { autoDownloadKey = key; return }
+        if (store.region(key)?.ready == true) { autoDownloadKey = key; return@withContext }
         val active = runCatching {
-            WorkManager.getInstance(this)
-                .getWorkInfosByTag(MapDownloader.regionTag(key))
-                .get()
+            WorkManager.getInstance(this@MainActivity)
+                .getWorkInfosByTagFlow(MapDownloader.regionTag(key))
+                .first()
                 .any { !it.state.isFinished }
         }.getOrDefault(false)
-        if (active) { autoDownloadKey = key; return }
+        if (active) { autoDownloadKey = key; return@withContext }
         autoDownloadKey = key
         runCatching {
             MapDownloader.enqueue(
-                this, key, fix.lat, fix.lon, MapDownloader.DEFAULT_SIZE_KM,
+                this@MainActivity, key, fix.lat, fix.lon, MapDownloader.DEFAULT_SIZE_KM,
             )
             Log.i(TAG, "maps: автоскачивание региона вокруг себя $key")
         }.onFailure {
@@ -825,17 +828,19 @@ class MainActivity : AppCompatActivity() {
                     /* ── Офлайн-карты (Block 05): изолированные команды моста ──
                        Блоки 01–04 этих веток не касаются. */
                     "mapsPort" -> postToWeb("LN.maps.setPort(${tileServer?.localPort ?: 0})")
-                    "downloadRegion" -> downloadRegion(arg)
-                    "regionList" -> postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    "downloadRegion" -> lifecycleScope.launch { downloadRegion(arg) }
+                    "regionList" -> lifecycleScope.launch { val json = regionsJson(); postToWeb("LN.maps.onRegionList($json)") }
                     /* T1.6: отмена докачки выбранного региона (кнопка «Отмена»). */
-                    "regionCancel" -> {
-                        MapDownloader.cancel(this@MainActivity, arg)
+                    "regionCancel" -> lifecycleScope.launch {
+                        withContext(Dispatchers.IO) { MapDownloader.cancel(this@MainActivity, arg) }
                         postToWeb("LN.maps.onDownloadError('СКАЧИВАНИЕ ОТМЕНЕНО')")
-                        postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                        val json = regionsJson()
+                        postToWeb("LN.maps.onRegionList($json)")
                     }
-                    "regionDelete" -> {
-                        TileStore(this@MainActivity).deleteRegion(arg)
-                        postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                    "regionDelete" -> lifecycleScope.launch {
+                        withContext(Dispatchers.IO) { TileStore(this@MainActivity).deleteRegion(arg) }
+                        val json = regionsJson()
+                        postToWeb("LN.maps.onRegionList($json)")
                     }
                     else -> toast("Неизвестная команда: $command")
                 }
@@ -876,7 +881,7 @@ class MainActivity : AppCompatActivity() {
      * «регион слишком большой — уменьшите размер».
      * Аварийный флаг MapsFeature (только отладка через run-as) гаситenqueue.
      */
-    private fun downloadRegion(arg: String) {
+    private suspend fun downloadRegion(arg: String) {
         if (!MapsFeature.isEnabled(this)) {
             toast("Офлайн-карты выключены (аварийный флаг)")
             return
@@ -886,11 +891,14 @@ class MainActivity : AppCompatActivity() {
         val lon = parts.getOrNull(1)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_LON
         val size = parts.getOrNull(2)?.toDoubleOrNull() ?: MapDownloader.DEFAULT_SIZE_KM
         val key = TileStore.Region.makeKey(lat, lon, size)
-        MapDownloader.enqueue(this, key, lat, lon, size)
+        withContext(Dispatchers.IO) {
+            MapDownloader.enqueue(this@MainActivity, key, lat, lon, size)
+        }
         /* R3: регион виден в списке СРАЗУ — «<key> · N×N км · загрузка… 0%».
            До завершения задачи список не слался, поэтому докачка была невидима
            (C2: нечего выбирать, нечего отменять). */
-        postToWeb("LN.maps.onRegionList(${regionsJson()})")
+        val json = regionsJson()
+        postToWeb("LN.maps.onRegionList($json)")
         toast("Скачивание региона $key запущено")
     }
 
@@ -901,8 +909,8 @@ class MainActivity : AppCompatActivity() {
      * (считаем в Kotlin, не через TileFileServer); JS показывает
      * «<key> · 9×9 км · ✓» и «Занято: <сумма> МБ».
      */
-    private fun regionsJson(): String {
-        val store = TileStore(this)
+    private suspend fun regionsJson(): String = withContext(Dispatchers.IO) {
+        val store = TileStore(this@MainActivity)
         // P3: повтор принадлежит списку регионов, а не его сериализации для JS.
         // Намеренно не вызываем side-effecting enqueue из тела формирования JSON,
         // чтобы каждый путь к onRegionList не мог поставить повторную работу.
@@ -951,7 +959,7 @@ class MainActivity : AppCompatActivity() {
             })
         }
         // Итоговая строка «Занято: … МБ» (C1) — отдельным полем.
-        return JSONObject().apply {
+        JSONObject().apply {
             put("totalBytes", totalBytes)
             put("regions", arr)
         }.toString()
@@ -970,8 +978,8 @@ class MainActivity : AppCompatActivity() {
      * regionsJson(). Отложенный вызов не блокирует первый ответ списка и не
      * открывает второй слот: one-shot защита находится внутри MapDownloader.
      */
-    private fun schedulePoliteOsmRetryIfNeeded() {
-        val store = TileStore(this)
+    private suspend fun schedulePoliteOsmRetryIfNeeded() = withContext(Dispatchers.IO) {
+        val store = TileStore(this@MainActivity)
         val candidates = store.listRegions().filter {
             MapDownloader.shouldRetryMissingOsm(
                 ready = it.ready,
@@ -983,32 +991,30 @@ class MainActivity : AppCompatActivity() {
                 hasTopo = store.hasTopo(it.key),
             )
         }
-        if (candidates.isEmpty()) return
-        lifecycleScope.launch {
-            val candidate = candidates.firstOrNull { region ->
-                val activeTask = runCatching {
-                    WorkManager.getInstance(this@MainActivity)
-                        .getWorkInfosByTag(MapDownloader.regionTag(region.key))
-                        .get()
-                        .any { !it.state.isFinished }
-                }.getOrDefault(false)
-                !activeTask
-            } ?: return@launch
-            val allowedAt = MapDownloader.tryClaimOsmRetry(osmRetryLastAttemptMs)
-            if (allowedAt < 0L) return@launch
-            osmRetryLastAttemptMs = allowedAt
-            runCatching {
-                MapDownloader.enqueueOsmRetry(
-                    this@MainActivity,
-                    candidate.key,
-                    candidate.lat0,
-                    candidate.lon0,
-                    candidate.sizeKm,
-                )
-                Log.i(TAG, "maps: P3 единичный вежливый повтор OSM для ${candidate.key}")
-            }.onFailure {
-                Log.w(TAG, "maps: P3 повтор OSM не поставлен: ${it.message}")
-            }
+        if (candidates.isEmpty()) return@withContext
+        val candidate = candidates.firstOrNull { region ->
+            val activeTask = runCatching {
+                WorkManager.getInstance(this@MainActivity)
+                    .getWorkInfosByTagFlow(MapDownloader.regionTag(region.key))
+                    .first()
+                    .any { !it.state.isFinished }
+            }.getOrDefault(false)
+            !activeTask
+        } ?: return@withContext
+        val allowedAt = MapDownloader.tryClaimOsmRetry(osmRetryLastAttemptMs)
+        if (allowedAt < 0L) return@withContext
+        osmRetryLastAttemptMs = allowedAt
+        runCatching {
+            MapDownloader.enqueueOsmRetry(
+                this@MainActivity,
+                candidate.key,
+                candidate.lat0,
+                candidate.lon0,
+                candidate.sizeKm,
+            )
+            Log.i(TAG, "maps: P3 единичный вежливый повтор OSM для ${candidate.key}")
+        }.onFailure {
+            Log.w(TAG, "maps: P3 повтор OSM не поставлен: ${it.message}")
         }
     }
 
@@ -1025,12 +1031,12 @@ class MainActivity : AppCompatActivity() {
      * Незавершённые задачи докачки из WorkManager (тег [MapDownloader.TAG_PUBLIC]).
      * Ключ/координаты/размер — из InputData задачи, pct — из прогресса.
      */
-    private fun activeDownloads(): List<ActiveDownload> {
+    private suspend fun activeDownloads(): List<ActiveDownload> = withContext(Dispatchers.IO) {
         val out = mutableListOf<ActiveDownload>()
         val infos = runCatching {
-            WorkManager.getInstance(this)
-                .getWorkInfosByTag(MapDownloader.TAG_PUBLIC)
-                .get()
+            WorkManager.getInstance(this@MainActivity)
+                .getWorkInfosByTagFlow(MapDownloader.TAG_PUBLIC)
+                .first()
         }.getOrDefault(emptyList())
         infos.filter { !it.state.isFinished }.forEach { info ->
             // Ключ региона — из тега задачи (MapDownloader.regionTag); InputData
@@ -1057,7 +1063,7 @@ class MainActivity : AppCompatActivity() {
                 ),
             )
         }
-        return out
+        out
     }
 
     /**
@@ -1110,7 +1116,7 @@ class MainActivity : AppCompatActivity() {
                             val sig = "${info.id}|${info.state}|${p.getInt("pct", 0)}|$err"
                             if (lastProgressSigById[info.id] == sig) return@forEach
                             lastProgressSigById[info.id] = sig
-                            val json = JSONObject().apply {
+                            val progressJson = JSONObject().apply {
                                 put("pct", p.getInt("pct", 0))
                                 put("ok", p.getInt("ok", 0))
                                 put("ok404", p.getInt("ok404", 0))
@@ -1119,7 +1125,7 @@ class MainActivity : AppCompatActivity() {
                                 put("state", info.state.name)
                                 taskKey?.let { put("key", it) }
                             }
-                            postToWeb("LN.onDownloadProgress($json)")
+                            postToWeb("LN.onDownloadProgress($progressJson)")
                             /* R3/2.4: список регионов обновляется при СМЕНЕ
                                СОСТОЯНИЯ задачи (ENQUEUED/RUNNING/SUCCEEDED/
                                FAILED/CANCELLED), а не на каждый pct — иначе
@@ -1127,7 +1133,8 @@ class MainActivity : AppCompatActivity() {
                                на каждый процент прогресса. */
                             if (lastStateById[info.id] != info.state) {
                                 lastStateById[info.id] = info.state
-                                postToWeb("LN.maps.onRegionList(${regionsJson()})")
+                                val json = regionsJson()
+                                postToWeb("LN.maps.onRegionList($json)")
                             }
                         }
                     }
@@ -1168,7 +1175,8 @@ class MainActivity : AppCompatActivity() {
      *  2) 12345678 — десятичный node num (БЕЗ префикса всегда число!
      *     раньше hex пробовался первым и «64385079» парсилось как 0x64385079 —
      *     движок ждал пакеты от несуществующего маяка);
-     *  3) имя узла (короткое/длинное) из node-db пеленгатора.
+     *  3) имя узла (короткое/длинное) из node-db пеленгатора;
+     *  4) raw hex без префикса, только если по имени ничего не найдено.
      */
     private fun selectById(raw: String) {
         Log.d(TAG, "🔍 selectById: '$raw'")
@@ -1213,10 +1221,17 @@ class MainActivity : AppCompatActivity() {
             Log.d(TAG, "✅ Found node by name: ${node.hexId} (${node.longName})")
             svc.selectNode(node.id.toLong())
             toast("Маяк: " + (node.longName ?: node.shortName))
-        } else {
-            Log.w(TAG, "❌ Node not found: '$arg'")
-            toast("Узел «$arg» не найден — нажмите ИСКАТЬ и выберите из списка")
+            return
         }
+        // 4) fallback: raw hex без префикса «!» — только если именем не нашли.
+        val byRawHex = arg.toLongOrNull(radix = 16)
+        if (byRawHex != null) {
+            Log.d(TAG, "✅ Parsed raw hex '$arg' -> $byRawHex (0x${byRawHex.toString(16).uppercase()})")
+            svc.selectNode(byRawHex)
+            return
+        }
+        Log.w(TAG, "❌ Node not found: '$arg'")
+        toast("Узел «$arg» не найден — нажмите ИСКАТЬ и выберите из списка")
     }
 
     companion object {

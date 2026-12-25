@@ -1009,7 +1009,7 @@ class CoreMathTest {
 
     // ── B5/Т2: MagneticHealth ───────────────────────────────────────────────
 
-    /** Норма в пределах ±20 % от модели, тихая — достоверно. */
+    /** Норма в пределах ±40 % от модели, тихая — достоверно. */
     @Test
     fun magneticHealthNormInBandIsOk() {
         val mh = com.example.loranav.core.MagneticHealth()
@@ -1048,10 +1048,10 @@ class CoreMathTest {
     @Test
     fun magneticHealthNoisyWindowIsUnreliable() {
         val mh = com.example.loranav.core.MagneticHealth()
-        // Чередование 40/56 мкТл: каждое в полосе ±20 % от 48, но std велик.
+        // Чередование 28/68 мкТл: каждое в полосе ±40 % от 48, но std велик.
         var bad = false
         repeat(12) {
-            bad = mh.update(if (it % 2 == 0) 40.0 else 56.0, expectedFieldUtl = 48.0) || bad
+            bad = mh.update(if (it % 2 == 0) 28.0 else 68.0, expectedFieldUtl = 48.0) || bad
         }
         assertTrue("std > 5 мкТл → unreliable", bad)
     }

@@ -1,6 +1,6 @@
 # DEM Migration Progress
 
-**Последнее обновление:** 2026-12-24 (D1-P2/P4 и живая приёмка P1-B завершены; P3/A/C/D/E продолжаются, устройство Poco X3 Pro 680e238b)
+**Последнее обновление:** 2026-12-24 (D1-P2/P4 и живая приёмка P1-B завершены; P3/A/C/D/E продолжаются; P0/P1 threading/WorkManager/MagneticHealth-фиксы покрыты unit-тестами, устройство Poco X3 Pro 680e238b)
 **Источник правды:** [DEM_SPEC.md](DEM_SPEC.md)
 
 ---
@@ -36,7 +36,12 @@
   и `MIN_OSM_RETRY_BACKOFF_MS = 60_000` сохранены.
 - Worker с `EXTRA_OSM_RETRY` не перекачивает DEM и один раз вызывает существующий
   `fetchOsm`; неудача сохраняет готовый регион и P2-бейдж.
-- Проверено: `MapDownloaderTest` 39/39, `assembleDebug` SUCCESSFUL.
+- После P0/P1-фиксов `schedulePoliteOsmRetryIfNeeded()` выполняется suspend-коlierom
+  `MainActivity.onResume()`, WorkManager query читается через
+  `getWorkInfosByTagFlow(...).first()` внутри `withContext(Dispatchers.IO)`, а список
+  регионов/размеры каталогов больше не блокируют Main Thread.
+- Проверено: `MapDownloaderTest` 39/39, `assembleDebug` SUCCESSFUL,
+  `./gradlew :app:testDebugUnitTest --rerun-tasks` → 426 passed, 0 failed.
 - Остаток: актуальный статус зеркал Overpass с телефона, live-наблюдение единственной
   попытки WorkManager и финальный коммит P3 вместе с документацией.
 

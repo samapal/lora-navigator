@@ -11,8 +11,9 @@ package com.example.loranav.core
  * разброс в окне — мал.
  *
  * Критерии unreliable:
- *  - норма вне [0.8·F, 1.2·F] — рядом железо/магнит или магнитометр
- *    размагничен;
+ *  - норма вне [0.6·F, 1.4·F] — рядом железо/магнит или магнитометр
+ *    размагничен; широкий допуск покрывает static bias платы T114,
+ *    но всё ещё ловит saturation/failure;
  *  - std окна > `maxStdUtl` мкТл (по умолчанию [DEFAULT_MAX_STD_UTL]) —
  *    поля «шумит» (вибрации серво, дребезг датчика).
  *
@@ -41,9 +42,9 @@ class MagneticHealth(
         if (expectedFieldUtl <= 0.0) return unreliable
         window.addLast(normUtl)
         while (window.size > windowSize) window.removeFirst()
-        val lo = expectedFieldUtl * 0.8
-        val hi = expectedFieldUtl * 1.2
-        val outOfBand = normUtl < lo || normUtl > hi
+        val lo = expectedFieldUtl * MIN_EXPECTED_FIELD_RATIO
+        val hi = expectedFieldUtl * MAX_EXPECTED_FIELD_RATIO
+        val outOfBand = normUtl !in lo..hi
         val tooNoisy = window.size >= windowSize && std() > maxStdUtl
         unreliable = outOfBand || tooNoisy
         return unreliable
@@ -70,5 +71,11 @@ class MagneticHealth(
 
         /** Максимальный std нормы поля, мкТл. */
         const val DEFAULT_MAX_STD_UTL = 5.0
+
+        /** T114: нижняя граница нормы поля относительно expected geomagnetic norm. */
+        const val MIN_EXPECTED_FIELD_RATIO = 0.60
+
+        /** T114: верхняя граница нормы поля относительно expected geomagnetic norm. */
+        const val MAX_EXPECTED_FIELD_RATIO = 1.40
     }
 }

@@ -80,6 +80,12 @@ class NavigatorService : Service() {
     private val engineDispatcher = engineHandler.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + engineDispatcher)
 
+    /* T1.6: файл сессии — не потокобезопасен. Все open/write/close/rotate
+       операций logFile/logBytes выполняются ИМЕННО на этом одном IO-потоке.
+       limitedParallelism(1) не блокирует engine-thread и не сериализует
+       остальные IO-задачи приложения. */
+    private val logDispatcher = Dispatchers.IO.limitedParallelism(1)
+
     val link = LinkManager(scope)
     val engine = NavigatorEngine()
     private val ble = MeshtasticBle()
@@ -394,6 +400,10 @@ class NavigatorService : Service() {
             PackageManager.PERMISSION_GRANTED
 
     override fun onDestroy() {
+        /* B5: сначала отменяем отложенную перерегистрацию compass-листенера,
+           иначе coroutine может зарегистрировать listener уже после onDestroy. */
+        frozenRecoveryJob?.cancel()
+        frozenRecoveryJob = null
         // C2: снимаем сенсорный листенер ДО отмены scope и остановки потока —
         // иначе кадр может прийти в мёртвый Handler.
         runCatching { rotationSensor?.let { sensorManager?.unregisterListener(compassListener) } }
@@ -419,6 +429,16 @@ class NavigatorService : Service() {
         }
         runCatching { toneGen?.release() }
         runCatching { vibrator?.cancel() }
+        /* T1.6: flush/close файла сессии выполняем на том же single-thread IO
+           dispatcher, где писали, и до scope.cancel(), чтобы буфер гарантированно
+           попал на диск. */
+        runCatching {
+            kotlinx.coroutines.runBlocking(logDispatcher) {
+                withContext(NonCancellable) {
+                    closeSessionLogFile()
+                }
+            }
+        }.onFailure { Log.w(TAG, "sessionLog: закрытие не удалось: ${it.message}") }
         // BLE должен закрыться даже при отмене scope: disconnect в NonCancellable
         // (иначе scope.cancel() убивал корутину до client.disconnect()).
         runCatching {
@@ -550,6 +570,8 @@ class NavigatorService : Service() {
      */
     private val axisHold = AzimuthEstimator.AxisHold()
     private var rotationAccuracy: Int? = null
+
+    @Volatile
     private var rotationFusionIsGame = false
 
     /**
@@ -702,6 +724,8 @@ class NavigatorService : Service() {
     private var frozenRecoveryCount = 0
     private var frozenRecoveryAtMs = 0L
     private var frozenSinceMs = 0L
+    /** Отложенная перерегистрация compass-листенера после recovery r2. */
+    private var frozenRecoveryJob: Job? = null
 
     /** B5/Т3: последний кадр акселерометра — «доказательство», что телефон в руках. */
     private val accelListener = object : android.hardware.SensorEventListener {
@@ -718,12 +742,9 @@ class NavigatorService : Service() {
 
     /** B5/Т2: живой ли магнитометр (инверсия вердикта MagneticHealth).
      *
-     *  ПОЛЕВОЕ РЕШЕНИЕ: отслеживание достоверности магнитометра ОТКЛЮЧЕНО —
-     *  вердикт MagneticHealth больше не блокирует и не пугает пользователя
-     *  («МАГНИТОМЕТР НЕДОСТОВЕРЕН»). MagneticHealth и слушатель магнитометра
-     *  в коде оставлены (норма поля |B| продолжает писаться в лог), но
-     *  magneticOk всегда true. Если снова захочется детект деградации —
-     *  вернуть: magneticOk = !magneticHealth.isUnreliable в magnetometerListener. */
+     *  T114: допуск MagneticHealth расширен до ±40 % от ожидаемой нормы —
+     * статическое смещение платы больше не должно давать ложный
+     *  «МАГНИТОМЕТР НЕДОСТОВЕРЕН», но saturation/failure всё ещё ловится. */
     @Volatile
     private var magneticOk: Boolean = true
 
@@ -810,6 +831,9 @@ class NavigatorService : Service() {
         }
         sensorManager = sm
         rotationSensor = sensor
+        /* T1.5: тип fusion-датчика известен здесь до bind MainActivity —
+           startCompass() в onCreate() больше не стартует с ложным false. */
+        rotationFusionIsGame = sensor.type == android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR
         fusionIsGameHint?.let { rotationFusionIsGame = it }
         // C2: доставляем события НА engineHandler — без перехвата на main.
         sm.registerListener(compassListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler)
@@ -828,10 +852,8 @@ class NavigatorService : Service() {
     }
 
     /** B5/Т2: слушатель магнитометра — норма |B| кормит MagneticHealth.
-     *  Отслеживание достоверности ОТКЛЮЧЕНО (полевое решение): вердикт
-     *  MagneticHealth по-прежнему считается для диагностики в логе, но
-     *  magneticOk больше не выводится из него — пользователь не видит
-     *  «МАГНИТОМЕТР НЕДОСТОВЕРЕН» и блокировок нет. */
+     *  T114: MagneticHealth снова управляет magneticOk; допуск расширен,
+     *  чтобы не отключать курс из-за static bias платы T114. */
     private val magnetometerListener = object : android.hardware.SensorEventListener {
         override fun onSensorChanged(event: android.hardware.SensorEvent) {
             if (event.sensor.type != android.hardware.Sensor.TYPE_MAGNETIC_FIELD) return
@@ -841,7 +863,7 @@ class NavigatorService : Service() {
             )
             lastMagNormUtl = norm
             magneticHealth.update(norm, expectedFieldUtl)
-            // Намеренно НЕ трогаем magneticOk: детект деградации отключён.
+            magneticOk = !magneticHealth.isUnreliable
         }
 
         override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
@@ -878,14 +900,20 @@ class NavigatorService : Service() {
                 runCatching {
                     sm.unregisterListener(compassListener)
                 }
-                scope.launch {
+                frozenRecoveryJob?.cancel()
+                frozenRecoveryJob = scope.launch {
                     kotlinx.coroutines.delay(FROZEN_RECOVERY_RETRY_MS)
                     runCatching {
                         sm.registerListener(
                             compassListener, sensor,
                             android.hardware.SensorManager.SENSOR_DELAY_UI, engineHandler,
                         )
-                    }.onFailure { Log.w(TAG, "compass: recovery r2 провалился: ${it.message}") }
+                    }.onFailure {
+                        Log.w(TAG, "compass: recovery r2 провалился: ${it.message}")
+                        /* Не оставляем счётчик запертым навсегда: даём следующему
+                           frozen-событию попробовать recovery ещё раз. */
+                        if (frozenRecoveryCount >= 3) frozenRecoveryCount = 1
+                    }
                 }
             }
             else -> {
@@ -1031,18 +1059,31 @@ class NavigatorService : Service() {
     /**
      * Открыть файл текущей сессии + ротация старых (5 МБ × 3).
      * Вызывается из onCreate — пишет даже при выключенном экране.
+     * Вся работа с logFile/logBytes ограничена logDispatcher.
      */
     private fun startSessionLog() {
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val dir = File(filesDir, "logs").apply { mkdirs() }
-                rotateSessionLogs(dir)
-                val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                val f = File(dir, "session-$ts.jsonl")
-                logFile = FileWriter(f, true)
-                logBytes = f.length()
-            }.onFailure { Log.w(TAG, "sessionLog: старт не удался: ${it.message}") }
+        scope.launch(logDispatcher) {
+            startSessionLogOnLogDispatcher()
         }
+    }
+
+    /** Выполняется только на [logDispatcher]; не запускать из logDispatcher повторно. */
+    private fun startSessionLogOnLogDispatcher() {
+        runCatching {
+            val dir = File(filesDir, "logs").apply { mkdirs() }
+            rotateSessionLogs(dir)
+            val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val f = File(dir, "session-$ts.jsonl")
+            logFile = FileWriter(f, true)
+            logBytes = f.length()
+        }.onFailure { Log.w(TAG, "sessionLog: старт не удался: ${it.message}") }
+    }
+
+    /** Закрыть файл сессии. Вызывается только на [logDispatcher] или из onDestroy. */
+    private fun closeSessionLogFile() {
+        runCatching { logFile?.flush() }
+        runCatching { logFile?.close() }
+        logFile = null
     }
 
     /**
@@ -1083,7 +1124,7 @@ class NavigatorService : Service() {
             nowMs = now,
             snap = snap,
         ).let { sessionLog.serialize(it) }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(logDispatcher) {
             runCatching {
                 val w = logFile ?: return@runCatching
                 w.write(line); w.write("\n")
@@ -1092,7 +1133,7 @@ class NavigatorService : Service() {
                 // но обрезаем и текущий: переоткрываем новый файл.
                 if (logBytes >= SessionLog.MAX_FILE_BYTES) {
                     w.flush(); w.close(); logFile = null
-                    scope.launch { startSessionLog() }
+                    startSessionLogOnLogDispatcher()
                 }
             }.onFailure { Log.w(TAG, "sessionLog: запись не удалась: ${it.message}") }
         }
@@ -1343,10 +1384,11 @@ class NavigatorService : Service() {
                 event = event,
             ),
         )
-        scope.launch(Dispatchers.IO) {
+        scope.launch(logDispatcher) {
             runCatching {
                 val w = logFile ?: return@runCatching
                 w.write(line); w.write("\n")
+                logBytes += line.length + 1
             }.onFailure { Log.w(TAG, "sessionLog: событие не записано: ${it.message}") }
         }
     }
@@ -1426,7 +1468,7 @@ class NavigatorService : Service() {
             mapSnapshot = snap,
         )
         val line = sessionLog.serialize(entry)
-        scope.launch(Dispatchers.IO) {
+        scope.launch(logDispatcher) {
             runCatching {
                 val w = logFile ?: return@runCatching
                 w.write(line); w.write("\n")
