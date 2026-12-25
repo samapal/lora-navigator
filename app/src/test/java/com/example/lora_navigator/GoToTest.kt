@@ -57,7 +57,7 @@ class GoToTest {
         snr: Double? = 10.0,
         hops: Int = 0,
         pos: MeshPosition? = null,
-        portNum: Int = 5,
+        portNum: Int = 3, // POSITION_APP: реальный broadcast маяка с RSSI (5 = ROUTING_ACK отфильтровывается)
     ) = MeshSample(
         nodeNum = NODE,
         rssiDb = rssi,

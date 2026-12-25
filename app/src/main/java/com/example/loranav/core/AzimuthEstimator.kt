@@ -1,5 +1,6 @@
 package com.example.loranav.core
 
+import androidx.annotation.VisibleForTesting
 import kotlin.math.abs
 import kotlin.math.atan2
 
@@ -343,7 +344,8 @@ object AzimuthEstimator {
     private fun normalize(deg: Double): Double = (deg % 360.0 + 360.0) % 360.0
 
     /** Круговая дельта от fromDeg к toDeg в диапазоне [−180, +180]. */
-    private fun circularDelta(fromDeg: Double, toDeg: Double): Double {
+    @VisibleForTesting
+    internal fun circularDelta(fromDeg: Double, toDeg: Double): Double {
         val diff = (toDeg - fromDeg) % 360.0
         return when {
             diff > 180.0 -> diff - 360.0

@@ -62,13 +62,14 @@ class AdviceContractTest {
         rssi: Int? = -100,
         snr: Double? = 10.0,
         pos: MeshPosition? = null,
+        portNum: Int = 3, // POSITION_APP: реальный broadcast маяка с RSSI (5 = ROUTING_ACK отфильтровывается)
     ) = MeshSample(
         nodeNum = NODE,
         rssiDb = rssi,
         snr = snr,
         hops = 0,
         viaMqtt = false,
-        portNum = 5,
+        portNum = portNum,
         position = pos,
         rxTimeSec = 1_700_000_000L,
         packetId = 1,

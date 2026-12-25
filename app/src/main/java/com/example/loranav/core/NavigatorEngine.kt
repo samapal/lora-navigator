@@ -936,6 +936,15 @@ class NavigatorEngine {
             }
         }
 
+        /* ФИКС 3.4: Отфильтровать служебные пакеты PORT_ROUTING (portNum == 5) от RF-тракта. */
+        if (s.portNum == 5) {
+            if (com.example.loranav.BuildConfig.DEBUG) {
+                Log.w(TAG, "scan: пакет PORT_ROUTING от node=\${s.nodeNum} — отфильтрован из RF-тракта")
+            }
+            recompute(nowMs)
+            return
+        }
+
         /* Фильтры RSSI-тракта: градиент/скан получают только прямые пакеты
            с rx_rssi (hops>0 / нет rssi — режем, но координаты уже приняты). */
 

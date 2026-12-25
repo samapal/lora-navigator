@@ -2,6 +2,8 @@ package com.example.lora_navigator
 
 import com.example.loranav.core.AzimuthEstimator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -159,6 +161,159 @@ class AzimuthEstimatorTest {
             magnetOk = false,
         )
         assertEquals("strong ratio with !magnetOk → switch", false, result)
+    }
+
+    // ── circularDelta (ФИКС 1: круговая медиана) ─────────────────────────
+
+    /**
+     * CD1: circularDelta(350, 10) = +20 (короткая дуга через 0°).
+     * Линейная разница 10−350 = −340 → некорректна; круговая = +20.
+     */
+    @Test
+    fun circularDeltaAcrossZeroPositive() {
+        assertEquals(20.0, AzimuthEstimator.circularDelta(350.0, 10.0), 1e-9)
+    }
+
+    /**
+     * CD2: circularDelta(10, 350) = −20 (короткая дуга через 0° в обратную).
+     */
+    @Test
+    fun circularDeltaAcrossZeroNegative() {
+        assertEquals(-20.0, AzimuthEstimator.circularDelta(10.0, 350.0), 1e-9)
+    }
+
+    /**
+     * CD3: circularDelta(0, 0) = 0 (идемпотентность).
+     */
+    @Test
+    fun circularDeltaSameValue() {
+        assertEquals(0.0, AzimuthEstimator.circularDelta(90.0, 90.0), 1e-9)
+    }
+
+    /**
+     * CD4: circularDelta(0, 180) → ±180 — на границе, любой знак допустим,
+     * но |delta| = 180.
+     */
+    @Test
+    fun circularDeltaHalfCircle() {
+        val d = AzimuthEstimator.circularDelta(0.0, 180.0)
+        assertEquals(180.0, kotlin.math.abs(d), 1e-9)
+    }
+
+    /**
+     * CD5: circularDelta(355, 5) = +10 — через 0°.
+     */
+    @Test
+    fun circularDeltaNearZeroCrossing() {
+        assertEquals(10.0, AzimuthEstimator.circularDelta(355.0, 5.0), 1e-9)
+    }
+
+    // ── ФИКС 1: ось хвата при разрыве потока сенсора ──────────────────────
+
+    /**
+     * AH1: AxisHold.reset() сохраняет flatAxis только внутри reset();
+     * при разрыве потока (> RESET_GAP_MS) в onRotationMatrix —
+     * axisHold.reset() вызывается, но flatAxis возвращается к дефолту (true).
+     * Проверяем, что reset() действительно сбрасывает smoothedDeg и rawBuffer.
+     */
+    @Test
+    fun axisHoldResetClearsState() {
+        val hold = AzimuthEstimator.AxisHold()
+        // Накопим состояние
+        AzimuthEstimator.smoothAzimuth(100.0, hold, 1_000L, 300.0)
+        AzimuthEstimator.smoothAzimuth(105.0, hold, 1_100L, 300.0)
+        hold.flatAxis = false
+        hold.azimuthTrusted = false
+        hold.axisSwitchedAtMs = 500L
+
+        // Разрыв потока — reset
+        hold.reset()
+
+        assertEquals("flatAxis сброшен к дефолту", true, hold.flatAxis)
+        assertNull("smoothedDeg сброшен", hold.smoothedDeg)
+        assertEquals("rawBuffer очищен", 0, hold.rawBuffer.size)
+        assertEquals("axisSwitchedAtMs сброшен", 0L, hold.axisSwitchedAtMs)
+        assertTrue("azimuthTrusted восстановлен", hold.azimuthTrusted)
+    }
+
+    /**
+     * AH2: gripOverride НЕ сбрасывается при reset() — это решение пользователя.
+     * (NavigatorService.onRotationMatrix сохраняет gripOverride до и после reset).
+     */
+    @Test
+    fun axisHoldGripOverridePreservedOnReset() {
+        val hold = AzimuthEstimator.AxisHold()
+        hold.gripOverride = false  // "chest" режим
+        hold.reset()
+        assertEquals("gripOverride сохранён после reset", false, hold.gripOverride)
+    }
+
+    /**
+     * AH3: гистерезис 1.15 — дребезг ±14% (ratio=1.14) ось НЕ меняет,
+     * даже после истечения MIN_AXIS_HOLD_MS.
+     */
+    @Test
+    fun axisHoldBlocksSwitchJustBelowHysteresisAfterHoldTime() {
+        val result = AzimuthEstimator.chooseFlatAxisByProjection(
+            projY = 1.14,
+            projZ = 1.0,
+            prev = false,
+            nowMs = 10_000L,
+            axisSwitchedAtMs = 0L,
+            magnetOk = true,
+        )
+        assertEquals("ratio=1.14 < 1.15 → ось не меняется", false, result)
+    }
+
+    /**
+     * AH4: STRONG_AXIS_RATIO = 1.3 — ratio=1.29 НЕ даёт немедленной смены,
+     * но разрешает её после MIN_AXIS_HOLD_MS.
+     */
+    @Test
+    fun strongAxisRatioBoundary() {
+        // ratio = 1.29/1.0 = 1.29 < STRONG_AXIS_RATIO(1.3)
+        // candidateFlat = true (projY > projZ), prev = false → different
+        // ratio < 1.3 → не немедленная смена
+        // ratio ≥ 1.15, но hold time elapsed → смена разрешена
+        val result = AzimuthEstimator.chooseFlatAxisByProjection(
+            projY = 1.29,
+            projZ = 1.0,
+            prev = false,
+            nowMs = 700L,
+            axisSwitchedAtMs = 0L,
+            magnetOk = true,
+        )
+        assertEquals("ratio=1.29 после hold → смена", true, result)
+    }
+
+    /**
+     * AH5: smoothAzimuth с emaTauMs > 0 — slew-limit отклоняет скачок >90°.
+     */
+    @Test
+    fun smoothAzimuthSlewLimitRejectsLargeJump() {
+        val hold = AzimuthEstimator.AxisHold()
+        // Первый кадр: 0°
+        AzimuthEstimator.smoothAzimuth(0.0, hold, 0L, 300.0)
+        // Второй кадр через 1 с: 95° — скачок >90°
+        // При dtMs=1000, emaTauMs=300: alpha ≈ 0.96
+        // circularDelta(0, 95) = 95 > MAX_JUMP_DEG(90) → принимаем сразу
+        val r2 = AzimuthEstimator.smoothAzimuth(95.0, hold, 1_000L, 300.0)
+        // Скачок >90° принимается без сглаживания — результат близок к 95
+        assertEquals("скачок >90° принят", 95.0, r2, 0.01)
+    }
+
+    /**
+     * AH6: smoothAzimuth — EMA сглаживает малый сдвиг.
+     */
+    @Test
+    fun smoothAzimuthEmaSmoothsSmallChange() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(100.0, hold, 0L, 300.0)
+        // Сдвиг 5° < 90° → EMA сглаживает
+        val r2 = AzimuthEstimator.smoothAzimuth(105.0, hold, 100L, 300.0)
+        // alpha = 1 - exp(-100/300) ≈ 0.283
+        // smoothed = 100 + 0.283 * 5 ≈ 101.4
+        assertTrue("EMA сглаживает малый сдвиг: $r2", r2 > 100.0 && r2 < 105.0)
     }
 
     // ── Константы зафиксированы ─────────────────────────────────────────────

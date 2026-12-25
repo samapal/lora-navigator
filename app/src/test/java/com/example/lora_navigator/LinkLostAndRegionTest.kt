@@ -40,7 +40,7 @@ class LinkLostAndRegionTest {
             snr = snr,
             hops = 0,
             viaMqtt = false,
-            portNum = 5,
+            portNum = 3, // POSITION_APP: реальный broadcast маяка с RSSI (5 = ROUTING_ACK отфильтровывается)
             position = pos,
             rxTimeSec = 1_700_000_000L,
             packetId = 1,

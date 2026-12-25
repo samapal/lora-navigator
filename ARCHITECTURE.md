@@ -103,7 +103,9 @@ flowchart TD
   LM --> EN[Engine.onSample]
   EN --> FILT{фильтры: selectedNode / viaMqtt}
   FILT --> POS[acceptBeaconPosition: beacon.accept + кросс-валидация G5]
-  FILT --> SM[SignalMath.trueSignalDbm S]
+  POS --> RTF{порт: portNum == 5 PORT_ROUTING?}
+  RTF -->|да: ACK/маршрутизация| REJ[recompute + return:<br/>в RF-тракт не идёт]
+  RTF -->|нет| SM[SignalMath.trueSignalDbm S]
   SM --> LOG[SpatialLog.add: t,lat,lon,heading,S]
   SM --> RAW[rawS / lastRawS: без медианы и EMA]
   SM --> MED[median-3 + RssiSmoother EMA по времени]
@@ -149,6 +151,10 @@ ASCII-фолбэк (приём радио → UI):
 radio → SDK → LinkManager.samples → Engine.onSample
    ├─ фильтры: nodeNum == selectedNode, не viaMqtt
    ├─ position → beacon.accept (time/source/sats/clock-skew) → кросс-валидация G5 (по lastRawS)
+   ├─ portNum == 5 (PORT_ROUTING: ACK/маршрутизация) → recompute + return:
+   │    в RF-тракт НЕ идёт (ФИКС 3.4); позиция уже принята — порядок
+   │    «accept position → filter routing» сохраняется: координаты без rx_rssi
+   │    продолжат включать GO_TO
    ├─ S = RSSI − 10·log10(1+10^(−SNR/10)) → lastRawS / rawS (без сглаживания)
    ├─ SpatialLog.add(t, lat, lon, heading, S)         [только при own != null]
    ├─ median-3 → RssiSmoother.step(α = 1 − exp(−Δt/τ)) → smoothedRssi
@@ -329,6 +335,8 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
   Карта `bearingSmoothBySource` УДАЛЕНА (фикс регрессии «вперёд → назад → вбок»):
   синхронизация EMA при возврате источника более не нужна — adaptive slew
   обеспечивает плавный переход при любой величине скачка.
+
+**Фильтр PORT_ROUTING (ФИКС 3.4):** в `onSample` — ПОСЛЕ `acceptBeaconPosition` и ДО обновления `smoothedRssi`/`scan.onPacket`/`gradient.add`: безусловный `portNum == 5` (ACK/маршрутизация) → `recompute + return`. Служебные пакеты больше не загрязняют RF-тракт. Порядок «accept position → filter routing» сохраняется: координаты без `rx_rssi` продолжают включать GO_TO.
 
 #### ARROW_TRACE (полевая отладка 24.12)
 
@@ -815,6 +823,14 @@ flowchart LR
 | Регион с `osm.json`, но без `osm_index.json` («карты в плохом качестве»: рельеф без улиц/домов): P3-ветка не строила индекс, а гейты P3 внутри Worker и в MainActivity расходились | P3-ветка строит `osm_index.json` сразу после `fetchOsm`; гейты зеркальны (`needsOsmWork = !hasOsm \|\| !hasOsmIndex` в обоих местах); `shouldRetryMissingOsm(+hasOsmIndex)` |
 | Тесты гистерезиса жёстко кодировали «2 тика = стрелка» | циклы `until SOURCE_SWITCH_STREAK + 2` — тесты не зависят от значения константы (393/393 зелёных) |
 
+### Закрыто полевым тестом пеленгации (устранение замечаний: circular median + PORT_ROUTING) — не повторять:
+
+| Было | Стало |
+|---|---|
+| Линейная медиана углов `sorted()[size/2]` в `smoothAzimuth`: буфер `[358, 1, 2]` давал 2.0 вместо 1.0 (разрыв через 0° ломал сортировку) | Circular median: медиана по круговым дельтам `circularDelta(base, it)` от первого элемента буфера (`normalize(base + medDelta)`); `circularDelta` — `@VisibleForTesting internal` (тесты AzimuthEstimatorTest CM1–CM3 + CD1–CD5) |
+| Служебные пакеты `PORT_ROUTING` (`portNum == 5`: ACK/маршрутизация) текли в `smoothedRssi`, бины скана и градиент — уровень загрязнялся не-RF данными | Безусловный фильтр в `onSample` ПОСЛЕ `acceptBeaconPosition` и ДО RF-тракта: `portNum == 5` → `recompute + return`. Порядок «accept position → filter routing» сохранён: координаты без `rx_rssi` продолжают включать GO_TO (тест `portRoutingFilterAcceptsPositionBeforeFiltering`) |
+| Хелпер `beaconSample()` в фикстурах тестов использовал `portNum = 5` как дефолт | Дефолт `portNum = 3` (POSITION_APP — реальный broadcast маяка с RSSI). НЕ 0 (UNKNOWN_APP — «шифропакет», наращивает `encryptedFromTarget` и ломает advice-тесты) и НЕ 5 (ROUTING_ACK — отфильтровывается). Параметр `portNum` параметризован во всех шести файлах фикстур (NavigatorEngine/Advice/BlindArbitration/DeltaReject/GoTo/LinkLostAndRegion) |
+
 ## 10. Тесты и сборка
 
 | Файл | Что покрывает |
@@ -840,7 +856,7 @@ flowchart LR
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 393 теста, JVM, без устройства (0 падений)
+./gradlew :app:testDebugUnitTest     # 426 тестов, JVM, без устройства (0 падений)
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```
