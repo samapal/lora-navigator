@@ -9,6 +9,7 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Модель пути «лог-дистанция»:  RSSI(d) = rssi1m − 10·n·log10(d).
@@ -156,6 +157,9 @@ class GradientTracker(
 
         /** T2.4: максимальная разница курса для shadow-drop («не разворот»). */
         const val SHADOW_DROP_MAX_HEADING_DELTA_DEG = 30.0
+
+        /** Максимальный возраст сэмпла градиента, мс (5 мин). */
+        const val GRADIENT_MAX_AGE_MS = 300_000L
     }
 
     /**
@@ -176,13 +180,18 @@ class GradientTracker(
          * null — курс неизвестен (сэмпл не участвует в курсовом разнообразии).
          */
         val headingDeg: Double? = null,
+        /**
+         * Момент замера (wall-clock мс) — для темпорального старения в estimate().
+         * 0 — время неизвестно (старые тесты/вызовы): прунинг отключён.
+         */
+        val tMs: Long = 0L,
     ) {
         /** Нормированный вес (σ_r/σ_i)² при эталонном σ_r; σ_r ≤ 0 → 1.0. */
         fun weightNorm(sigmaR: Double): Double {
             if (sigmaR <= 0.0) return 1.0
             val snrPenalty = 1.0 + maxOf(0.0, -(snrDb ?: 0.0)) / 10.0
-            val accPenalty = kotlin.math.sqrt(1.0 + (accuracyM.toDouble() / 10.0).pow(2))
-            val omegaPenalty = kotlin.math.sqrt(1.0 + (omegaDps / 15.0).pow(2))
+            val accPenalty = sqrt(1.0 + (accuracyM.toDouble() / 10.0).pow(2))
+            val omegaPenalty = sqrt(1.0 + (omegaDps / 15.0).pow(2))
             val sigmaI = sigmaR * snrPenalty * accPenalty * omegaPenalty
             return (sigmaR / sigmaI).pow(2)
         }
@@ -192,6 +201,24 @@ class GradientTracker(
 
     /** База градиента в режиме CLOSE (шаг-и-сравнение): короче. */
     fun reset() { samples.clear() }
+
+    /**
+     * Заменить ПОСЛЕДНИЙ сэмпл, если он свежий и близкий по пути.
+     * Возвращает true, если замена произошла.
+     */
+    fun replaceLastIfFresh(
+        nowMs: Long,
+        maxAgeMs: Long,
+        maxPathDeltaM: Double,
+        newSample: Sample,
+    ): Boolean {
+        val last = samples.lastOrNull() ?: return false
+        if (nowMs - last.tMs > maxAgeMs) return false
+        if (abs(last.pathM - newSample.pathM) >= maxPathDeltaM) return false
+        samples.removeLast()
+        samples.addLast(newSample)
+        return true
+    }
 
     fun add(sample: Sample) {
         samples.addLast(sample)
@@ -231,7 +258,21 @@ class GradientTracker(
         val shadowModel: Boolean = false,
     )
 
-    fun estimate(sigmaR: Double): Gradient? {
+    /**
+     * Оценить градиент.
+     *
+     * @param sigmaR эталонный разброс σ_r (дБ).
+     * @param nowMs wall-clock время (мс) для темпорального прунинга;
+     *   0 — прунинг отключён (обратная совместимость с тестами).
+     */
+    fun estimate(sigmaR: Double, nowMs: Long = 0L): Gradient? {
+        // Темпоральное прунинг: удалить сэмплы старше GRADIENT_MAX_AGE_MS.
+        if (nowMs > 0L) {
+            while (samples.isNotEmpty() && samples.first().tMs > 0L &&
+                nowMs - samples.first().tMs > GRADIENT_MAX_AGE_MS) {
+                samples.removeFirst()
+            }
+        }
         if (samples.size < 3) return null
         val first = samples.first()
         val last = samples.last()
@@ -269,12 +310,18 @@ class GradientTracker(
         val bearing = (Math.toDegrees(atan2(b, c)) + 360.0) % 360.0
         // Оценка Δ на базе: проекция градиента на смещение конец-конец
         val delta = b * (last.east - first.east) + c * (last.north - first.north)
+        /* Надёжность: |Δ| ≥ max(4.0, 2·σ_r·√(2/N)) И база ≥ 25 м И N ≥ 6.
+           Плоский порог 2σ на малом N (3–5) пропускал шум; при N=40 и
+           σ=6 → 2·6·√(2/40) ≈ 2.7 < 4 → работает порог 4.0 дБ. */
+        val sc = samples.size
+        val reliableGate = abs(delta) >= maxOf(4.0, 2.0 * sigmaR * sqrt(2.0 / sc)) &&
+            base >= minBaseM && sc >= 6
         return Gradient(
             bearingDeg = bearing,
             gainDbPerM = gain,
             baseM = base,
             deltaDb = delta,
-            reliable = gain * base >= 2.0 * sigmaR,
+            reliable = reliableGate,
             shadowModel = false,
         )
     }
@@ -321,12 +368,15 @@ class GradientTracker(
         val gain = hypot(b, c)
         val bearing = (Math.toDegrees(atan2(b, c)) + 360.0) % 360.0
         val delta = b * (last.east - first.east) + c * (last.north - first.north)
+        val sc2 = samples.size
+        val reliableGate2 = abs(delta) >= maxOf(4.0, 2.0 * sigmaR * sqrt(2.0 / sc2)) &&
+            base >= minBaseM && sc2 >= 6
         return Gradient(
             bearingDeg = bearing,
             gainDbPerM = gain,
             baseM = base,
             deltaDb = delta,
-            reliable = gain * base >= 2.0 * sigmaR,
+            reliable = reliableGate2,
             shadowModel = true,
         )
     }

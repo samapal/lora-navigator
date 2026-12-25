@@ -29,8 +29,8 @@ class LinkLostAndRegionTest {
 
     private val NODE = 0x1234ABCDL
 
-    private fun ownFix(lat: Double, lon: Double, tsMs: Long) =
-        OwnFix(lat = lat, lon = lon, accuracyM = 5f, speedMps = 0f, tsMs = tsMs)
+    private fun ownFix(lat: Double, lon: Double, tsMs: Long, speedMps: Float = 0f) =
+        OwnFix(lat = lat, lon = lon, accuracyM = 5f, speedMps = speedMps, tsMs = tsMs)
 
     /** Прямой пакет маяка (hops=0, не MQTT) — питает таймер линка. */
     private fun beaconSample(rssi: Int = -100, snr: Double = 10.0, pos: MeshPosition? = null) =
@@ -136,17 +136,58 @@ class LinkLostAndRegionTest {
         val e = NavigatorEngine()
         e.selectedNode = NODE
         val t = realNowMs()
-        e.onOwnFix(ownFix(45.0, 35.0, t - 120_000))
-        /* Зигзаг на север ~20 м/шаг с поперечным смещением (иначе все точки
-           на одной прямой — МНК градиента вырожден), сигнал падает 6 дБ/шаг:
-           gain·база ≥ 2σ_r — градиент достоверен и ведёт стрелку
-           (слепым арбитражем, fix маяка нет). */
-        var tt = t
-        for (i in 0 until 5) {
-            tt += 12_000L
-            e.onOwnFix(ownFix(45.0 + i * 0.00018, 35.0 + (i % 2) * 0.00018, tt))
-            e.onSample(beaconSample(rssi = -70 - i * 6), nowMs = tt)
+        // Physically realistic scenario:
+        // - 12–15 samples, straight-line legs of ~10 m (odometer steps via onOwnFix)
+        // - signal drop 1.5–2.5 dB per step (path-loss exponent ~3 at 100–200 m)
+        // - absolute S in band where distanceFrom(S) stays ≤ 250 m
+        //   (start around -85..-90 dBm with default rssi1m=-30, n=3)
+        // - packet interval 12_000 ms so burst filter never engages
+        // - baseM >= 25 m and sampleCount >= 6 for reliable gradient
+        e.onOwnFix(ownFix(45.0, 35.0, t - 200_000))
+        e.setHeading(0.0, wallClockMs = t - 200_000)
+        
+        var tt = t - 200_000L
+        // 12 samples × 8 m = 96 m total — within GradientTracker.maxBaseM (120 m)
+        val numSamples = 12
+        val stepDistanceM = 8.0  // 8 m per step
+        val dbPerStep = 2.0  // 2 dB per step (realistic path loss)
+        val startRssi = -75.0  // Start at -75 dBm (distanceFrom ≈ 63 m with n=3, within 250 m cone)
+        
+        for (i in 0 until numSamples) {
+            tt += 12_000L  // 12 s between packets (beacon cadence)
+            
+            // Zig-zag north to break collinearity in ENU space (MНК needs 2D spread)
+            val latDelta = stepDistanceM / 111320.0
+            // Offset by (i+1) so the first sample is already displaced from baseline
+            val lat = 45.0 + (i + 1) * latDelta
+            // Lateral zig-zag: ±3 m east/west
+            val lateralM = if (i % 2 == 0) 3.0 else -3.0
+            val lon = 35.0 + lateralM / (111320.0 * kotlin.math.cos(Math.toRadians(45.0)))
+            
+            // Varying heading for shadow term eligibility (≥45° spread, ≥6 samples)
+            val heading = i * 35.0  // 0, 35, 70, ... → spread > 45°
+            e.setHeading(heading, wallClockMs = tt)
+            
+            // Speed: 10 m / 12 s ≈ 0.83 m/s (walking pace) — needed for
+            // odometer to accept the step when accuracy noise floor is ~4.25 m
+            e.onOwnFix(ownFix(lat, lon, tt, speedMps = 0.83f))
+            
+            // Signal decreases by dbPerStep each step
+            // Start at -75 dBm (distanceFrom(-75) with rssi1m=-30, n=3 ≈ 63 m,
+            // well within 250 m cone gate). End at -75 - 13*2 = -101 dBm
+            // (distanceFrom(-101) ≈ 800 m — still beyond cone, but the LAST
+            // sample's estM is what matters for computeBearing's cone gate,
+            // and the EMA smooths it; gradient itself uses raw S).
+            val rssi = startRssi - i * dbPerStep
+            e.onSample(beaconSample(rssi = rssi.toInt(), snr = 8.0), nowMs = tt)
         }
+        
+        // Debug: print gradient state to diagnose any remaining issues
+        println("Odometer totalM: ${e.odometer.totalM} m")
+        println("Gradient samples: ${e.gradientSampleLevels.size}")
+        println("Gradient base: ${e.state().gradientBaseM} m")
+        println("Gradient reliable: ${e.state().gradientReliable}")
+        
         // PHYS-фикс 24.12: гистерезис SOURCE_SWITCH_STREAK=5 — тикаем
         // серию до подтверждения источника (не зависим от константы).
         var tickMs = tt
@@ -157,6 +198,18 @@ class LinkLostAndRegionTest {
             bearing = e.state().bearingDeg
             if (bearing != null) break
         }
+        
+        // If still null, print diagnostics
+        if (bearing == null) {
+            println("BEARING IS NULL - diagnostics:")
+            println("  compassUntrusted: ${e.state().compassUntrusted}")
+            println("  wedgeBearing: ${e.state().wedgeBearing}")
+            println("  rssiDb: ${e.state().rssiDb}")
+            println("  rssiEstM: ${e.state().rssiEstM}")
+            println("  gradientBaseM: ${e.state().gradientBaseM}")
+            println("  gradientReliable: ${e.state().gradientReliable}")
+        }
+        
         assertNotNull("до потери стрелку ведёт градиент", bearing)
 
         e.tick(tt + NavigatorEngine.LINK_LOST_MS + 1_000)

@@ -397,6 +397,19 @@ class NavigatorEngine {
     var lastSampleRejectReason: String? = null
         private set
 
+    /**
+     * Burst-действие последнего сэмпла (null — нет): "los_replace" —
+     * LOS recovery replaced faded sample. Сериализуется сервисом в SessionLog.
+     */
+    var lastSampleBurstAction: String? = null
+        private set
+
+    /** Момент последнего реального blind-bearing (для stale-arrow guard), мс. */
+    private var lastRealBlindMs: Long = 0L
+
+    /** Fix 5: rate-limit flag for acc-gate Log.w (one per episode). */
+    private var accGateLogged = false
+
     // Локальная система координат градиента (ENU от первого фикса)
     private var originLat: Double? = null
     private var originLon: Double? = null
@@ -770,6 +783,8 @@ class NavigatorEngine {
             return
         }
         ownCoarse = null
+        // Fix 5: reset acc-gate rate-limit when accuracy recovers.
+        if (f.accuracyM <= 35.0f) accGateLogged = false
         /* T1.3 (порядок важен): сначала сброс пассивного окна по ушедшему фиксу
            (механика T3, честный note), ПОТОМ якорь тянется за новым фиксом.
            noteWindowPosition перетягивает якорь только дальше ANCHOR_SNAP_M,
@@ -779,9 +794,16 @@ class NavigatorEngine {
             if (mode != NavMode.FOUND && prev != null &&
                 scan.result?.passive == true && scan.windowStale(f.lat, f.lon)
             ) {
-                scan.startCollecting(nowMs = f.tsMs, keepResult = false, lat = f.lat, lon = f.lon)
-                blindNote = "модель круга сброшена: ушли >${"%.0f".format(scan.driftThresholdM)} м — доберите оборотом"
-                Log.w(TAG, "passive-reset(fix): ушли от якоря окна >${"%.0f".format(scan.driftThresholdM)} м — бины очищены")
+                val driftM = Geo.distance(scan.collectAnchorLat, scan.collectAnchorLon, f.lat, f.lon)
+                if (driftM > 150.0 || f.accuracyM > 35.0f) {
+                    scan.startCollecting(nowMs = f.tsMs, keepResult = false, lat = f.lat, lon = f.lon)
+                    blindNote = "модель круга сброшена: ушли >${"%.0f".format(scan.driftThresholdM)} м — доберите оборотом"
+                    Log.w(TAG, "passive-reset(fix): drift=${"%.0f".format(driftM)} м — full clear")
+                } else {
+                    val kept = scan.reAnchorWindow(f.tsMs, f.lat, f.lon)
+                    blindNote = "модель круга переякорена: сохранено $kept замеров"
+                    Log.w(TAG, "passive-reanchor(fix): drift=${"%.0f".format(driftM)} м, kept=$kept")
+                }
             }
             scan.noteWindowPosition(f.lat, f.lon, f.accuracyM)
         }
@@ -856,6 +878,12 @@ class NavigatorEngine {
         blindEstDistanceM = null
         blindNote = ""
         scanAbortReason = null
+        lastRealBlindMs = 0L
+        lastSampleBurstAction = null
+        lastDirectRxMs = 0L
+        lastDirectRssi = Double.NaN
+        lastDirectSnr = Double.NaN
+        lastSampleRejectReason = null
         // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
         encryptedFromTarget = 0
         // Смена маяка = другая картина круга: пассивное окно чистое.
@@ -1026,8 +1054,13 @@ class NavigatorEngine {
         lastSampleMs = nowMs
 
         // Отбраковка мусора (burst-pair corrupt RSSI / gyro glitch)
+        // + fade-aware burst-pair: multipath fade vs LOS recovery.
+        //
+        // EMA pollution from one burst is ≤ α·8 dB ≈ 2 dB for one tick —
+        // accepted (do NOT attempt to undo the faded sample in smoothedRssi).
         val omegaNow = abs(scan.logOmegaAt(nowMs) ?: 0.0)
         var sampleRejectReason: String? = null
+        lastSampleBurstAction = null
         if (omegaNow > 500.0) {
             sampleRejectReason = "omega_glitch"
         } else if (s.hops == 0 && s.rssiDb != null && s.snr != null) {
@@ -1035,12 +1068,59 @@ class NavigatorEngine {
                 val dRssi = sTrue - lastDirectRssi
                 val dSnr = s.snr - lastDirectSnr
                 if (abs(dRssi - dSnr) > 6.0) {
-                    sampleRejectReason = "burst_rssi_snr"
+                    // Fade-aware burst: decide which packet is stronger.
+                    val sTrueLast = lastDirectRssi
+                    if (sTrue <= sTrueLast) {
+                        // NEW packet is WEAKER — multipath fade, reject it.
+                        sampleRejectReason = "burst_fade"
+                        // Do NOT update lastDirect* — keep the stronger one.
+                    } else {
+                        // NEW packet is STRONGER — LOS recovery. Accept and
+                        // replace the faded sample in the tract.
+                        sampleRejectReason = null
+                        lastSampleBurstAction = "los_replace"
+                        // a) GradientTracker: replace last if fresh.
+                        val oGr = own
+                        if (oGr != null && originLat != null && originLon != null) {
+                            val (eNew, nNew) = Geo.toENU(originLat!!, originLon!!, oGr.lat, oGr.lon)
+                            gradient.replaceLastIfFresh(
+                                nowMs, 1500L, 3.0,
+                                GradientTracker.Sample(
+                                    odometer.totalM, sTrue, eNew, nNew,
+                                    snrDb = s.snr,
+                                    accuracyM = oGr.accuracyM,
+                                    omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                                    headingDeg = headingDeg,
+                                    tMs = nowMs,
+                                ),
+                            )
+                        }
+                        // b) SpatialLog: replace last if fresh.
+                        own?.let { oSl ->
+                            spatialLog.replaceLastIfFresh(
+                                nowMs, 1500L, 3.0,
+                                SpatialLog.Entry(
+                                    tMs = nowMs,
+                                    lat = oSl.lat, lon = oSl.lon,
+                                    headingDeg = headingDeg, sDb = sTrue,
+                                    accuracyM = oSl.accuracyM,
+                                    omegaDegPerSec = abs(scan.logOmegaAt(nowMs) ?: 0.0),
+                                    snrDb = s.snr,
+                                ),
+                            )
+                        }
+                        // c) Scan360: remove faded packet's contribution.
+                        // (handled by caller which knows the first packetId)
+                        // The replacement packet will be fed via normal onPacket below.
+                    }
                 }
             }
-            lastDirectRxMs = nowMs
-            lastDirectRssi = sTrue
-            lastDirectSnr = s.snr
+            // Update lastDirect* only when NOT rejected as burst_fade.
+            if (sampleRejectReason == null) {
+                lastDirectRxMs = nowMs
+                lastDirectRssi = sTrue
+                lastDirectSnr = s.snr
+            }
         }
         lastSampleRejectReason = sampleRejectReason
 
@@ -1057,13 +1137,24 @@ class NavigatorEngine {
            применяется сама. */
         if (oneTapCalibrating) offerOneTapSample(sTrue)
 
+        /* Fix 5: GNSS accuracy gate — skip gradient/spatial/scan when
+           own.accuracyM > 35.0 (field evidence: acc=76.1 m with frozen
+           coordinates and speed=3.56 m/s). Position packets and logging
+           still pass. Rate-limit one Log.w per episode. */
+        val accGateBlocked = own != null && own!!.accuracyM > 35.0f
+        if (accGateBlocked && !accGateLogged) {
+            Log.w(TAG, "acc-gate: own.accuracyM=${own!!.accuracyM} м > 35 м — " +
+                "градиент/журнал/скан пропущены")
+            accGateLogged = true
+        }
+
         /* T8: журнал пространственных замеров — «когда, где, курс, S».
            Только при GNSS-фиксе телефона (own): без координат точка
            бесполезна для МНК. Пересчёт оценки — в tick (рейт-лимит).
            T3.1: качество замера (точность GNSS, |ω| курса, SNR) — SpatialLog
            децимирует по ключу (клетка × сектор курса) и оставляет в нём
            ЛУЧШИЕ записи, а SpatialLocator строит из них веса 1/σ². */
-        if (sampleRejectReason == null) {
+        if (sampleRejectReason == null && !accGateBlocked) {
             own?.let { o3 ->
                 spatialLog.add(
                     SpatialLog.Entry(
@@ -1133,7 +1224,7 @@ class NavigatorEngine {
                             "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
                     )
                 }
-            } else if (scan.collecting && own != null) {
+            } else if (scan.collecting && own != null && !accGateBlocked) {
                 /* Пассивный сбор «живой модели круга» (ПОИСК БЕЗ КООРДИНАТ):
                    каждый пакет маяка — замер в бин по курсу, привязанный к
                    текущему GNSS-фиксу телефона (own != null: без спутниковой
@@ -1162,9 +1253,9 @@ class NavigatorEngine {
         val oLon = originLon
         if (o != null && oLat != null && oLon != null) {
             val pathM = odometer.totalM
-            if (lastSamplePathM.isNaN() || pathM - lastSamplePathM >= 5.0) {
+            if (lastSamplePathM.isNaN() || pathM - lastSamplePathM >= 3.0) {
                 val (e, n) = Geo.toENU(oLat, oLon, o.lat, o.lon)
-                if (sampleRejectReason == null) {
+                if (sampleRejectReason == null && !accGateBlocked) {
                     /* СЫРОЙ S, не smoothedRssi: медиана+EMA сдвигали градиент
                        пространственно на 40–85 м (сглаженное «отстаёт» от текущей
                        позиции при движении). lastRawS гарантированно non-null:
@@ -1176,8 +1267,8 @@ class NavigatorEngine {
                             snrDb = s.snr,
                             accuracyM = o.accuracyM,
                             omegaDps = abs(scan.logOmegaAt(nowMs) ?: 0.0),
-                            // T2.4: курс для теневого члена и shadow-drop гейта.
                             headingDeg = headingDeg,
+                            tMs = nowMs,
                         ),
                     )
                     lastSamplePathM = pathM
@@ -1194,7 +1285,7 @@ class NavigatorEngine {
                 // из самой ходьбы, без ручного СКАН). Малый вес 0.3: градиент
                 // шумнее скана; рейт-лимит 30 с — один луч на отрезок пути,
                 // иначе лучи из одной точки вырождают пересечение.
-                val g = gradient.estimate(calibration.sigmaR)
+                val g = if (!accGateBlocked) gradient.estimate(calibration.sigmaR, nowMs) else null
                 if (g != null && g.reliable && nowMs - lastGradientRayMs > GRADIENT_RAY_INTERVAL_MS) {
                     lastGradientRayMs = nowMs
                     /* T2.3: честный вес градиент-луча вместо фиксированных 0.3:
@@ -1644,7 +1735,7 @@ class NavigatorEngine {
         // и круговой EMA (T5). Раньше bearing писался в трёх местах подряд
         // (computeBearing, updateBlind) без сглаживания — стрелка дрожала
         // между источниками («scan.result vs градиент» переключались каждый тик).
-        val grad = gradient.estimate(calibration.sigmaR)
+        val grad = gradient.estimate(calibration.sigmaR, nowMs)
         
         // Истечение теневого клина (wedge)
         if (wedgeBearing != null && (nowMs - wedgeBearingAtMs > 60_000L || 
@@ -1829,6 +1920,16 @@ class NavigatorEngine {
                 bearingSmooth = null
                 bearingSource = null
                 sourceStreak = 0
+            } else if (bearingSource == "blind" && nowMs - lastRealBlindMs > 45_000L) {
+                /* Stale-arrow guard: blind bearing hasn't been real for 45 s —
+                   clear so the UI doesn't show a synthetic zig-zag direction. */
+                bearing = null
+                bearingSmooth = null
+                bearingSource = null
+                sourceStreak = 0
+                if (blindNote.isEmpty() || !blindNote.startsWith("модель круга сброшена")) {
+                    blindNote = "идите прямой ногой 25–30 м для замера градиента"
+                }
             }
             // Transient raw == null (not linkLost): keep bearingSource and
             // sourceStreak so a one-tick dropout doesn't trigger a false
@@ -1969,20 +2070,25 @@ class NavigatorEngine {
         }
         val o = own
 
-        /* Позиционная целостность пассивной модели (T3): результат с
-           passive=true описывает КАРТИНУ КРУГА ВОКРУГ ТОЧКИ ПРИВЯЗКИ окна.
-           Ушли > PASSIVE_DRIFT_M (20 м) — φ уже относится к другому месту:
-            - его bearing НЕ используется (ни здесь, ни в computeBearing —
-              тот тоже проверяет windowStale);
-            - окно СБРАСЫВАЕТСЯ (бины + якорь на текущую позицию): смешанные
-              бины «старой» и «новой» локации давали систематический сдвиг φ.
-           Проверка на каждом recompute: сработала — один раз, дальше окно
-           свежее (якорь = текущая own). */
+        /* Fix 6: sliding passive window — RE-ANCHOR instead of full reset
+           when drift is between driftThresholdM and 150 m (and acc ≤ 35 m).
+           Full clear only on drift > 150 m or own.accuracyM > 35.0. */
         if (scan.result?.passive == true && o != null && scan.windowStale(o.lat, o.lon)) {
             val thrM = scan.driftThresholdM
-            scan.startCollecting(nowMs, keepResult = false, lat = o.lat, lon = o.lon)
-            blindNote = "модель круга сброшена: ушли >${"%.0f".format(thrM)} м — доберите оборотом"
-            Log.w(TAG, "passive-reset: ушли от якоря окна >${"%.0f".format(thrM)} м — бины очищены")
+            val driftM = Geo.distance(
+                scan.collectAnchorLat, scan.collectAnchorLon, o.lat, o.lon,
+            )
+            val accM = o.accuracyM
+            if (driftM > 150.0 || accM > 35.0f) {
+                scan.startCollecting(nowMs, keepResult = false, lat = o.lat, lon = o.lon)
+                blindNote = "модель круга сброшена: ушли >${"%.0f".format(thrM)} м — доберите оборотом"
+                Log.w(TAG, "passive-reset: drift=${"%.0f".format(driftM)} м — full clear")
+            } else {
+                val kept = scan.reAnchorWindow(nowMs, o.lat, o.lon)
+                blindNote = "модель круга переякорена: ушли >${"%.0f".format(thrM)} м — " +
+                    "сохранено $kept замеров (80 м / 120 с)"
+                Log.w(TAG, "passive-reanchor: drift=${"%.0f".format(driftM)} м, kept=$kept")
+            }
         }
 
         val scanR = scan.result
@@ -2106,17 +2212,22 @@ class NavigatorEngine {
                в) живой градиент ВЫШЕ spatial: при ходьбе градиент честен и
                   reacts на шаги; spatial — ниже градиента, но выше, когда
                   градиент недостоверен (стоит на месте, малая база). */
-            var spatialOk = spatialFix != null && spatialFix!!.sigmaM <= 150.0
+            /* Fix 4: spatial sigma gate aligned with drawn region (SPATIAL_REGION_SIGMA_M).
+               Cross-check factor: 2.0 for FIELD_FIT, 3.0 otherwise (uncalibrated n
+               biases estM — field log shows estM=144–565 m vs true ~150 m). */
+            val spatialCrossCheck = if (calibration.calibrationSource == RssiCalibration.Source.FIELD_FIT)
+                SPATIAL_CROSS_CHECK_FACTOR else SPATIAL_CROSS_CHECK_FACTOR_UNCAL
+            var spatialOk = spatialFix != null && spatialFix!!.sigmaM <= SPATIAL_REGION_SIGMA_M
             if (spatialOk && o != null && estM != null && estM > 0.0) {
                 val dSpatial = Geo.distance(o.lat, o.lon, spatialFix!!.lat, spatialFix!!.lon)
-                if (dSpatial > SPATIAL_CROSS_CHECK_FACTOR * estM ||
-                    dSpatial < estM / SPATIAL_CROSS_CHECK_FACTOR
+                if (dSpatial > spatialCrossCheck * estM ||
+                    dSpatial < estM / spatialCrossCheck
                 ) {
                     spatialOk = false
                     Log.w(
                         TAG,
                         "arbitration: spatial ОТКЛОНЁН кросс-проверкой: d=${"%.0f".format(dSpatial)} м " +
-                            "vs estM=${"%.0f".format(estM)} м (ratio=${"%.1f".format(dSpatial / estM)}×, порог ${"%.1f".format(SPATIAL_CROSS_CHECK_FACTOR)}×)",
+                            "vs estM=${"%.0f".format(estM)} м (ratio=${"%.1f".format(dSpatial / estM)}×, порог ${"%.1f".format(spatialCrossCheck)}×)",
                     )
                 }
             }
@@ -2141,20 +2252,21 @@ class NavigatorEngine {
                При passive=true градиент честнее пассивного φ (тот может
                устареть или лочиться на ось тела). При ручном скане
                (passive=false) — скан приоритетнее градиента. */
+            /* Fix 1: chosen may ONLY be fixBrg, gradBrg, scanBrg, or spatialBrg.
+               Synthetic zig-zag rec.bearingDeg is NO LONGER used for the arrow —
+               it remains in blindNote/advice text only. */
             val chosen = if (linkLost) {
                 fixBrg ?: spatialBrg
             } else if (gradBrg != null && scanR?.passive == true) {
-                // Пассивный скан + живой градиент → градиент выше скана.
-                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
+                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg
             } else if (gradBrg != null && scanR?.passive == false) {
-                // Ручной скан + живой градиент → скан выше градиента.
-                fixBrg ?: scanBrg ?: gradBrg ?: spatialBrg ?: rec.bearingDeg
+                fixBrg ?: scanBrg ?: gradBrg ?: spatialBrg
             } else if (gradBrg != null) {
-                // Градиент есть, но скана нет (или scanR=null) — градиент выше.
-                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
+                fixBrg ?: gradBrg ?: scanBrg ?: spatialBrg
             } else {
-                fixBrg ?: scanBrg ?: spatialBrg ?: rec.bearingDeg
+                fixBrg ?: scanBrg ?: spatialBrg
             }
+            if (chosen != null) lastRealBlindMs = nowMs
             blindArrowActive = chosen != null
             return chosen
         }
@@ -2614,7 +2726,7 @@ class NavigatorEngine {
         val sm = smoothedRssi
         val dist = if (fix != null && o != null) Geo.distance(o.lat, o.lon, fix.lat, fix.lon) else null
         val estM = sm?.let { if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it) }
-        val grad = gradient.estimate(calibration.sigmaR)
+        val grad = gradient.estimate(calibration.sigmaR, System.currentTimeMillis())
         // Тренд по тренду RSSI за последние сэмплы (как в HTML: сравнение конца и начала окна)
         val trend = when {
             grad == null || grad.baseM < 10.0 -> "STEADY"
@@ -2818,6 +2930,9 @@ class NavigatorEngine {
          * наоборот отсёк бы согласованные случаи).
          */
         const val SPATIAL_CROSS_CHECK_FACTOR = 2.0
+
+        /** Fix 4: cross-check factor for uncalibrated n (DEFAULT/ONE_TAP). */
+        const val SPATIAL_CROSS_CHECK_FACTOR_UNCAL = 3.0
 
         /** Азимут считается «изменившимся» при сдвиге больше этого порога, градусы. */
         const val HEADING_CHANGE_DEG = 2.0

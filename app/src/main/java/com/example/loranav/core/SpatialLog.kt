@@ -162,6 +162,29 @@ class SpatialLog(
     }
 
     /**
+     * Заменить последнюю запись, если она свежая и близкая.
+     * Возвращает true, если замена произошла.
+     */
+    fun replaceLastIfFresh(
+        nowMs: Long,
+        maxAgeMs: Long,
+        maxDistM: Double,
+        newEntry: Entry,
+    ): Boolean {
+        val last = records.lastOrNull() ?: return false
+        if (nowMs - last.e.tMs > maxAgeMs) return false
+        if (Geo.distance(last.e.lat, last.e.lon, newEntry.lat, newEntry.lon) >= maxDistM) return false
+        // Remove old record from all structures
+        val oldKey = keyOf(last.e)
+        byKey[oldKey]?.remove(last)
+        if (byKey[oldKey]?.isEmpty() == true) byKey.remove(oldKey)
+        records.remove(last)
+        // Add new record
+        add(newEntry)
+        return true
+    }
+
+    /**
      * Prune ПРИ ВСТАВКЕ (T3.1): удалить записи старше [pruneAgeMs] от
      * новой ИЛИ дальше [pruneDistanceM] от позиции новой записи.
      * Точка и время отсчёта — новая запись: она единственная «текущая».

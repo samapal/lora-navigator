@@ -59,6 +59,12 @@ class Scan360(var cfg: Config = Config()) {
         val accuracyM: Float = 0f,
         val omegaDps: Double = 0.0,
         val tsMs: Long = 0L,
+        /** Пакетный ID — для removeSampleByPacketId (burst replacement). */
+        val packetId: Int? = null,
+        /** Широта якоря пассивного окна в момент замера — для sliding re-anchor. */
+        val anchorLat: Double = Double.NaN,
+        /** Долгота якоря пассивного окна в момент замера. */
+        val anchorLon: Double = Double.NaN,
     )
 
     data class Config(
@@ -572,6 +578,50 @@ class Scan360(var cfg: Config = Config()) {
     fun filledBins(): Int = samples.count { it.isNotEmpty() }
 
     /**
+     * Удалить сэмпл с заданным packetId из любого бина.
+     * Возвращает true, если сэмпл найден и удалён.
+     */
+    fun removeSampleByPacketId(packetId: Int): Boolean {
+        for (bin in samples.indices) {
+            val idx = samples[bin].indexOfFirst { it.packetId == packetId }
+            if (idx >= 0) {
+                samples[bin].removeAt(idx)
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Sliding re-anchor: keep bins whose samples were recorded within
+     * [maxDistM] of the new anchor and younger than [maxAgeMs].
+     * Clears remaining samples. Returns number of kept samples.
+     */
+    fun reAnchorWindow(
+        nowMs: Long,
+        newLat: Double,
+        newLon: Double,
+        maxDistM: Double = 80.0,
+        maxAgeMs: Long = 120_000L,
+    ): Int {
+        var kept = 0
+        for (bin in samples.indices) {
+            val surviving = samples[bin].filter { s ->
+                s.tsMs > 0L && nowMs - s.tsMs <= maxAgeMs &&
+                    !s.anchorLat.isNaN() && !s.anchorLon.isNaN() &&
+                    Geo.distance(newLat, newLon, s.anchorLat, s.anchorLon) <= maxDistM
+            }
+            kept += surviving.size
+            samples[bin].clear()
+            samples[bin].addAll(surviving)
+        }
+        result = null
+        collectLat = newLat
+        collectLon = newLon
+        return kept
+    }
+
+    /**
      * Сколько замеров накоплено в бин [bin] — диагностика добора бина до
      * [Config.minSamplesPerBin] (видимо в тесте и в отладочной сводке).
      */
@@ -632,7 +682,7 @@ class Scan360(var cfg: Config = Config()) {
             // Пассивный сбор: тот же пайплайн, но без abort-таймеров и prompt-тики.
             // Окно чистится по возрасту в [tick]; старт/стоп — движок (blind-режим).
             if (!collecting || phase == Phase.DONE) return
-            collectPacket(rxTimeMs, sDb, snrDb, accuracyM, omegaDps, tsMs)
+            collectPacket(rxTimeMs, sDb, snrDb, accuracyM, omegaDps, tsMs, packetId)
             return
         }
         // Дедуп: BURST-повтор того же пакета (SDK/routing-ack в ту же секунду).
@@ -672,7 +722,7 @@ class Scan360(var cfg: Config = Config()) {
             val med = median(cur.map { it.level })
             if (abs(sDb - med) > cfg.outlierDb) { rejectedCount++; return }
         }
-        cur.add(Sample(sDb, snrDb, accuracyM, omegaDps, tsMs))
+        cur.add(Sample(sDb, snrDb, accuracyM, omegaDps, tsMs, packetId = packetId))
     }
 
     /**
@@ -694,6 +744,7 @@ class Scan360(var cfg: Config = Config()) {
         accuracyM: Float = 0f,
         omegaDps: Double = 0.0,
         tsMs: Long = 0L,
+        packetId: Int? = null,
     ) {
         if (cfg.saturationEnabled && sDb >= cfg.saturateDb) {
             saturatedCount++
@@ -727,7 +778,13 @@ class Scan360(var cfg: Config = Config()) {
             rejectedCount++
             return
         }
-        samples[bin].add(Sample(sDb, snrDb, accuracyM, omegaDps, tsMs))
+        samples[bin].add(
+            Sample(sDb, snrDb, accuracyM, omegaDps, tsMs,
+                packetId = packetId,
+                anchorLat = collectLat,
+                anchorLon = collectLon,
+            ),
+        )
     }
 
     /**

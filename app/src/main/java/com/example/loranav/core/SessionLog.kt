@@ -45,6 +45,11 @@ class SessionLog {
          */
         val mapSnapshot: String? = null,
         val reject: String? = null,
+        /**
+         * Burst-действие: "los_replace" — LOS recovery replaced faded sample.
+         * Сериализуется только когда non-null (паттерн reject).
+         */
+        val burst: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -93,6 +98,7 @@ class SessionLog {
         str("event", e.event)
         str("mapSnapshot", e.mapSnapshot)
         str("reject", e.reject)
+        str("burst", e.burst)
         return sb.toString()
     }
 
@@ -124,6 +130,8 @@ class SessionLog {
         snap: Snapshot,
         /** Причина отбраковки сэмпла (null — принят): burst_rssi_snr / omega_glitch. */
         reject: String? = null,
+        /** Burst-действие (null — нет): los_replace. */
+        burst: String? = null,
     ): Entry = Entry(
         tMs = nowMs,
         nodeNum = nodeNum,
@@ -145,6 +153,7 @@ class SessionLog {
         binsFilled = snap.binsFilled,
         gate = snap.gate,
         reject = reject,
+        burst = burst,
     )
 
     companion object {

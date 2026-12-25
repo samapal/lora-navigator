@@ -156,17 +156,16 @@ class NavigatorEngineTest {
         assertTrue("пассивный результат опубликован", e.scanDebugPassiveResult)
         assertTrue("якорь окна выставлен", e.scanDebugAnchorSet)
 
-        // Уход на ~100 м от якоря (45.0 + 0.0009° ≈ 100 м по широте).
-        // T1.3: сброс по дрейфу выполняется в onOwnFix (до перетягивания якоря) —
-        // бины очищены и note выставлены уже на момент приёма ушедшего фикса.
-        e.onOwnFix(fix(45.0009, 35.0000, t))
-        assertEquals("бины сброшены на ушедшем фиксе", 0, e.scanDebugFilledBins)
+        // Уход на ~200 м от якоря (45.0 + 0.0018° ≈ 200 м по широте).
+        // Drift > 150m → FULL RESET (not re-anchor), bins cleared.
+        e.onOwnFix(fix(45.0018, 35.0000, t))
+        assertEquals("бины сброшены при full reset", 0, e.scanDebugFilledBins)
         assertTrue("окно больше не stale", !e.scanDebugWindowStale())
         t += 1_000L
         e.tick(nowMs = t)
         assertTrue("окно стабильно свежее после тика", !e.scanDebugWindowStale())
         assertTrue(
-            "blindNote о сбросе модели: '${e.blindNote}'",
+            "blindNote о full reset модели: '${e.blindNote}'",
             e.blindNote.startsWith("модель круга сброшена"),
         )
     }
@@ -1541,8 +1540,9 @@ class NavigatorEngineTest {
     // ── live-gradient priority, scan DONE low-gate revert ──────────────────
 
     /**
-     * Burst-pair rejection: |Δrssi − Δsnr| > 6 dB within 1500 ms triggers
-     * burst_rssi_snr reject reason.
+     * Burst-pair rejection with fade-aware logic: when new packet is WEAKER,
+     * reject with "burst_fade". When new packet is STRONGER, accept with
+     * lastSampleBurstAction = "los_replace".
      */
     @Test
     fun burstPairRejectionTriggersOnDivergence() {
@@ -1555,9 +1555,11 @@ class NavigatorEngineTest {
         assertNull("first sample accepted", e.lastSampleRejectReason)
 
         // Second packet within 1500 ms with divergent Δrssi/Δsnr
-        // rssi jumped +20 but snr jumped only +2 → |20-2| = 18 > 6 → reject
+        // rssi jumped +20 (stronger) but snr jumped only +2 → |20-2| = 18 > 6
+        // NEW packet is STRONGER (sTrue > lastDirectRssi) → accept with los_replace
         e.onSample(beaconSample(rssi = -80, snr = 12.0), nowMs = 3_000L)
-        assertEquals("burst_rssi_snr rejection", "burst_rssi_snr", e.lastSampleRejectReason)
+        assertNull("stronger packet accepted (not rejected)", e.lastSampleRejectReason)
+        assertEquals("burst action = los_replace", "los_replace", e.lastSampleBurstAction)
     }
 
     /**

@@ -1113,6 +1113,7 @@ class NavigatorService : Service() {
             nowMs = now,
             snap = snap,
             reject = engine.lastSampleRejectReason,
+            burst = engine.lastSampleBurstAction,
         ).let { sessionLog.serialize(it) }
         scope.launch(logDispatcher) {
             runCatching {
