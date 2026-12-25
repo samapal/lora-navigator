@@ -934,7 +934,9 @@ class NavigatorService : Service() {
             declValue = gf.declination.toDouble()
             /* B5/Т2: ожидаемая норма поля — для MagneticHealth (деградация
                магнитометра по данным). Пересчёт тот же: смена позиции/60 с. */
-            expectedFieldUtl = gf.fieldStrength.toDouble()
+            /* GeomagneticField.fieldStrength возвращает нанотеслы (нТл ≈ 49500),
+               а TYPE_MAGNETIC_FIELD отдаёт микротеслы (мкТл ≈ 49.5). Делим на 1000. */
+            expectedFieldUtl = gf.fieldStrength.toDouble() / 1000.0
             declCacheLat = pos.lat
             declCacheLon = pos.lon
             declComputedAtMs = now

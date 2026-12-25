@@ -1312,10 +1312,9 @@ class NavigatorEngineTest {
     // ── ФИКС 3: фильтр пакетов PORT_ROUTING (portNum == 5) ─────────────────
 
     /**
-     * PR1: пакет PORT_ROUTING (portNum=5) с rssiDb=−60 НЕ попадает в RF-тракт:
-     * smoothedRssi не меняется, rawS остаётся null, градиент пуст, бины скана
-     * не растут. Регрессия ФИКС 3.4: раньше ACK/маршрутизация загрязняли бы
-     * уровень и градиент.
+     * PR1: пакет PORT_ROUTING (portNum=5) БЕЗ прямого RF-замера (hops > 0 или rssiDb == null)
+     * НЕ попадает в RF-тракт: smoothedRssi не меняется, rawS остаётся null, градиент пуст,
+     * бины скана не растут. Служебные ретранслированные/синтетические пакеты отфильтровываются.
      */
     @Test
     fun portRoutingFilterRejectsPortNum5FromRfPath() {
@@ -1323,20 +1322,50 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
 
-        // Служебный пакет PORT_ROUTING: portNum=5, rssi=-60 (сильный сигнал —
-        // если бы он прошёл, smoothedRssi/rawS/градиент бы изменились).
-        val sample = beaconSample(rssi = -60, snr = 10.0, portNum = 5)
-        assertEquals("portNum=5 в сэмпле", 5, sample.portNum)
+        // Ретранслированный пакет PORT_ROUTING (hops=1) с rssiDb=-60.
+        val relayed = MeshSample(
+            nodeNum = NODE,
+            rssiDb = -60,
+            snr = 10.0,
+            hops = 1,
+            viaMqtt = false,
+            portNum = 5,
+            position = null,
+            rxTimeSec = 1_700_000_000L,
+            packetId = 1,
+        )
+        assertEquals("portNum=5 в сэмпле", 5, relayed.portNum)
 
-        e.onSample(sample, nowMs = 2_000L)
+        e.onSample(relayed, nowMs = 2_000L)
 
-        assertNull("rawS == null: PORT_ROUTING отфильтрован", e.rawS)
+        assertNull("rawS == null: PORT_ROUTING (hops=1) отфильтрован", e.rawS)
         assertTrue("градиент пуст", e.gradientSampleLevels.isEmpty())
         // smoothedRssi виден через NavState.rssiDb
         assertNull("smoothedRssi не тронут", e.state().rssiDb)
         // И бины скана не растут: тик не даёт passive-результата из одного пакета.
         e.tick(nowMs = 3_000L)
         assertEquals("бины скана не выросли", 0, e.scanDebugFilledBins)
+    }
+
+    /**
+     * PR1a: прямой пакет PORT_ROUTING (portNum=5, hops=0, rssiDb != null) — прямой ответ
+     * на want_response — ПРОХОДИТ в RF-тракт и обновляет уровень сигнала.
+     * В LoRa любой прямой пакет (hops == 0) излучается передатчиком маяка с той же
+     * мощностью и антенной, что и POSITION_APP — его rx_rssi и rx_snr физически достоверны.
+     */
+    @Test
+    fun portRoutingFilterAcceptsDirectPortNum5WithRssi() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
+
+        // Прямой ответ маяка на пинг: portNum=5, hops=0, rssiDb=-85.
+        val sample = beaconSample(rssi = -85, snr = 8.0, portNum = 5)
+        e.onSample(sample, nowMs = 2_000L)
+
+        // RF-тракт должен получить прямой пакет.
+        assertNotNull("rawS обновлён для прямого PORT_ROUTING", e.rawS)
+        assertNotNull("smoothedRssi обновлён", e.state().rssiDb)
     }
 
     /**

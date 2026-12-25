@@ -936,10 +936,14 @@ class NavigatorEngine {
             }
         }
 
-        /* ФИКС 3.4: Отфильтровать служебные пакеты PORT_ROUTING (portNum == 5) от RF-тракта. */
-        if (s.portNum == 5) {
+        /* ФИКС 3.4 (уточнение): служебные пакеты PORT_ROUTING (portNum == 5)
+           отфильтровываем ТОЛЬКО если у них нет прямого RF-замера (hops > 0 или
+           rx_rssi == null). Прямой ответ на want_response (hops == 0, rx_rssi != null)
+           излучается самим маяком и несёт достоверный уровень сигнала для шкалы
+           и поддержания линка (иначе без GPS-лока маяк молчит в RF-тракте). */
+        if (s.portNum == 5 && (s.hops > 0 || s.rssiDb == null)) {
             if (com.example.loranav.BuildConfig.DEBUG) {
-                Log.w(TAG, "scan: пакет PORT_ROUTING от node=${s.nodeNum} — отфильтрован из RF-тракта")
+                Log.w(TAG, "scan: пакет PORT_ROUTING без прямого RSSI от node=${s.nodeNum} — отфильтрован")
             }
             recompute(nowMs)
             return
@@ -1726,6 +1730,9 @@ class NavigatorEngine {
                 bearingSource = null
                 sourceStreak = 0
             }
+            // Transient raw == null (not linkLost): keep bearingSource and
+            // sourceStreak so a one-tick dropout doesn't trigger a false
+            // source switch stall (SOURCE_SWITCH_STREAK delay).
             return
         }
         // Источник: слепой арбитраж переопределяет computeBearing — если
