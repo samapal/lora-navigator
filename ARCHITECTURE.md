@@ -26,7 +26,7 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Тесты | JUnit 4.13.2, `unitTests.isReturnDefaultValues = true` (Log в движке — no-op на JVM) |
 
 Один Gradle-модуль `:app`. Ядро тестируется юнит-тестами без устройства:
-**434 теста зелёных** (`:app:testDebugUnitTest`, 0 падений; test-классы в пакете
+**480 тестов зелёных** (`:app:testDebugUnitTest`, 0 падений; test-классы в пакете
 `com.example.lora_navigator`). После P0/P1-фиксов threading/FGS-проверка включает
 session logger на single-thread IO dispatcher, lifecycle-safe frozen-compass recovery
 и async WorkManager/disk I/O в `MainActivity`. После полевого прогона 25.12
@@ -72,7 +72,8 @@ omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DON
 │ NavigatorEngine  FSM + арбитраж стрелки + advice + blind + scan      │
 │   (НЕ потокобезопасен: все мутации — на engine-thread)               │
 │ Scan360  SignalMath  RssiModel(+GradientTracker)  Odometer  Geo      │
-│ BeaconTracker  RayFix  BlindLocator  SpatialLog + SpatialLocator     │
+│ BeaconTracker  RayFix  BlindLocator  HotColdTracker                  │
+│ SpatialLog + SpatialLocator                                          │
 │ AzimuthEstimator (выбор оси ПО ПРОЕКЦИЯМ + временной гистерезис B5) │
 │ MagneticHealth (норма поля)  RotationFreezeDetector (залипание B5)  │
 │ RssiCalibrationWizard                                               │
@@ -89,10 +90,10 @@ omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DON
 Файлы и строки:
 
 - [MainActivity.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/ui/MainActivity.kt) — WebView-host и bridge; maps/WorkManager/disk I/O вынесены в suspend+IO
-- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 1003 строки
-- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 1905 строк
+- [lora-navigator.html](file:///Users/user/lora-navigator/app/src/main/assets/lora-navigator.html) — 1081 строки
+- [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — 2055 строк
 - [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — FGS, engine-thread, sensors, session logger
-- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 2815 строк
+- [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — 3391 строк
 - [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — 400 строк
 - [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — B5/Т2; T114 tolerance `0.60..1.40` от expected field
 - [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — 88 строк (B5/Т3)
@@ -128,6 +129,8 @@ flowchart TD
   RS --> MODE
   RS --> BL
   SC --> BL
+  SM --> HCT[HotColdTracker: hybrid displacement/time]
+  HCT --> BL
   MODE --> PB[publishBearing: гистерезис источника + круговой EMA + slew]
   BL --> PB
   PB --> NS[NavState]
@@ -368,6 +371,11 @@ SessionLog. Правило «результат скана становится 
   безусловным: после «моргнувшего» тика `source != bearingSource` триггерило ложную смену
   источника и стрелка замерла на `SOURCE_SWITCH_STREAK` (5 с). Теперь временный `null`
   просто делает ранний `return`, сохраняя активный источник и сглаженное значение.
+- **Мгновенный снап после Scan360 DONE (`scanJustFinished`):** при завершении скана
+  с `gate ≠ LOW` флаг `scanJustFinished = true`; в `publishBearing()` гистерезис
+  `SOURCE_SWITCH_STREAK` пропускается для первого паблиша — стрелка «щёлкает» на
+  результат скана без 5-секундной задержки. Флаг сбрасывается после первого
+  использования или в `resetForNode()`.
 
 **Фильтр PORT_ROUTING (ФИКС 3.4):** в `onSample` — ПОСЛЕ `acceptBeaconPosition` и ДО обновления `smoothedRssi`/`scan.onPacket`/`gradient.add`: безусловный `portNum == 5` (ACK/маршрутизация) → `recompute + return`. Служебные пакеты больше не загрязняют RF-тракт. Порядок «accept position → filter routing» сохраняется: координаты без `rx_rssi` продолжают включать GO_TO.
 
@@ -603,7 +611,9 @@ outlier-гейт пассивного окна **по предсказанию �
   от изменения — ложный «КОМПАС МОЛЧИТ» при честном стоянии на месте.
 - **GPS**: `GPS_PROVIDER` 1 с / 0 м и `NETWORK_PROVIDER` 2 с / 10 м, колбэки на
   `engineHandler.looper` (движок на nav-engine); мгновенный `getLastKnownLocation` из кэша;
-  retry-цикл `GPS_RETRY_MS = 5 с`, пока разрешение не выдано или провайдер недоступен.
+  retry-цикл с экспоненциальной задержкой (`GPS_RETRY_MS = 5 с` → `10 с` → `20 с` → `30 с`
+  cap), пока разрешение не выдано или провайдер недоступен; задержка сбрасывается при
+  новом вызове `startGps()` / `stopGps()`.
 - **BLE**: `autoConnectBonded()` — забондированные станции: сначала кэш рекламных пакетов
   (`CACHE_TTL_MS = 60 с`), иначе скан-окно `BONDED_SCAN_WINDOW_MS = 12 с`; паузы 10/15 с;
   после ручного `disconnect()` автоподключение останавливается. `connect/disconnect`
@@ -671,6 +681,11 @@ SessionLog через `consumeScanDoneSummary()`); подавление `spatial
 достоверным градиентом > 90°; `B_MAX_DB = 6` и физпроверка пика `d_strong < d_weak` в
 SpatialLocator (иначе `informative = false` + «НЕДОСТАТОЧНО ДАННЫХ — идите прямой ногой
 20–30 м» в `blindNote`, `navRegion = null`).
+
+Дополнительно к «Реализовано»:
+- **HotColdTracker** — hybrid displacement-first tracker (distance mode primary, time mode fallback);
+- **`scanJustFinished`** — мгновенный снап стрелки после Scan360 DONE (пропуск гистерезиса);
+- **GPS exponential backoff** — 5 → 10 → 20 → 30 с cap, сброс при `startGps()`/`stopGps()`.
 
 **Уже закрыто — не переделывать:** единый хват во ВСЕХ подсказках (T1.1: «вытянутая рука» /
 «горизонтально» в тексте не встречаются; grep по подсказкам пуст); шаг одометрии от последней
@@ -915,12 +930,13 @@ flowchart LR
 | [DemRasterTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemRasterTest.kt) | Terrarium encode/decode (carry B→G→R), quadrant slice 512→256, `planParents` (дедуп родителей), `gridGeometry` (формула U1), N2/U1 регрессии, `tilesForBbox` 30/56/66 |
 | [DemV2ParityTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemV2ParityTest.kt) | байтовый parity Kotlin-writer ↔ чистый JS-ридер: sentinel-значения против Big-endian, round-trip `encodeGridV2` (фикстура 49352 Б), асимметрия север/юг, v1-legacy (rowOrder=ЮГ, heights не перевёрнуты) |
 | [OpenTopoDataFallbackTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/OpenTopoDataFallbackTest.kt) | конфигурация fallback-ветки: батчи/пауза/бюджет, чистые JVM-константы и формулы |
+| [HotColdGuidanceTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/HotColdGuidanceTest.kt) | HotColdTracker hybrid displacement/time: distance windows → APPROACH/RECEDE, stationary pause preserves distance state, short walk with valid pathM does NOT fall back to time, timeFallbackWhenPathMNull, feedTrackerSamples with pathM parameter (17 тестов) |
 | ExampleUnitTest.kt | шаблонный тест (удалить при первом реальном тест-плане) |
 
 Команды:
 
 ```bash
-./gradlew :app:testDebugUnitTest     # 434 теста, JVM, без устройства (0 падений)
+./gradlew :app:testDebugUnitTest     # 480 тестов, JVM, без устройства (0 падений)
 ./gradlew :app:assembleDebug         # applicationId com.example.loranav.debug
 ./gradlew :app:connectedDebugAndroidTest   # только ExampleInstrumentedTest (шаблон)
 ```
