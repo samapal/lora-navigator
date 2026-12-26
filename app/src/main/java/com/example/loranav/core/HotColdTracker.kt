@@ -1,20 +1,30 @@
 package com.example.loranav.core
 
 /**
- * Block C: Hot/Cold tracker — определяет приближение/удаление по изменению
- * уровня сигнала на двух окнах пути по 25 м.
+ * Block C: Hot/Cold tracker — hybrid displacement-first tracker with strict
+ * time-window fallback when GNSS is unavailable/frozen.
  *
- * Логика:
+ * **Distance Mode (primary):** Triggered ONLY when `pathM` != null.
  *  - prev window = [pathM - 50, pathM - 25)
  *  - curr window = [pathM - 25, pathM]
- *  - если в обоих окнах >= 2 сэмплов: вычисляем медианы, deltaDb = currMedian - prevMedian
- *  - state = APPROACH if deltaDb >= 3.0, RECEDE if deltaDb <= -3.0, else FLAT
+ *  - Filter samples strictly where `sample.pathM != null`.
+ *  - If BOTH windows have >= 2 samples: deltaDb = currMedian - prevMedian.
+ *  - If windows lack samples (e.g. user walked only 10m): FLAT, deltaDb = null.
+ *    **DO NOT FALL BACK TO TIME MODE HERE.**
+ *
+ * **Time Mode (fallback):** Triggered ONLY when `pathM == null` (GNSS unavailable/frozen).
+ *  - prev window = [nowMs - 60_000, nowMs - 30_000)
+ *  - curr window = [nowMs - 30_000, nowMs]
+ *  - Filter samples strictly where `sample.pathM == null`.
+ *  - Require >= 2 samples each.
+ *
+ * State: APPROACH if deltaDb >= 3.0, RECEDE if deltaDb <= -3.0, else FLAT.
  */
 class HotColdTracker {
 
     enum class State { APPROACH, RECEDE, FLAT }
 
-    private data class Sample(val nowMs: Long, val sDb: Double)
+    data class Sample(val nowMs: Long, val pathM: Double?, val sDb: Double)
 
     private val samples = mutableListOf<Sample>()
 
@@ -32,31 +42,43 @@ class HotColdTracker {
 
     /**
      * Feed a new sample. Only feed when hops == 0, sampleRejectReason == null, !accGateBlocked.
+     *
+     * @param nowMs Current time in milliseconds.
+     * @param pathM Odometer total meters, or null when GNSS is unavailable/frozen.
+     * @param sDb True signal level in dBm.
      */
-    fun feed(nowMs: Long, sDb: Double) {
-        samples.add(Sample(nowMs, sDb))
-        // Keep only last 120s of samples
-        val cutoff = nowMs - 120_000L
-        samples.removeAll { it.nowMs < cutoff }
+    fun feed(nowMs: Long, pathM: Double?, sDb: Double) {
+        samples.add(Sample(nowMs, pathM, sDb))
 
-        updateState(nowMs)
-    }
-
-    private fun updateState(nowMs: Long) {
-        if (samples.size < 4) {
-            state = State.FLAT
-            deltaDb = null
-            prevMedianDb = null
-            currMedianDb = null
-            return
+        // Pruning
+        if (pathM != null) {
+            samples.removeAll {
+                it.pathM == null || it.pathM < pathM - 150.0 || nowMs - it.nowMs > 600_000L
+            }
+        } else {
+            samples.removeAll { nowMs - it.nowMs > 120_000L }
         }
 
-        val prevStart = nowMs - 60_000L
-        val prevEnd = nowMs - 30_000L
-        val currStart = nowMs - 30_000L
+        updateState(nowMs, pathM)
+    }
 
-        val prevSamples = samples.filter { it.nowMs >= prevStart && it.nowMs < prevEnd }
-        val currSamples = samples.filter { it.nowMs >= currStart && it.nowMs <= nowMs }
+    private fun updateState(nowMs: Long, pathM: Double?) {
+        if (pathM != null) {
+            // Distance Mode (primary)
+            updateStateDistance(pathM)
+        } else {
+            // Time Mode (fallback)
+            updateStateTime(nowMs)
+        }
+    }
+
+    private fun updateStateDistance(pathM: Double) {
+        val prevLo = pathM - 50.0
+        val prevHi = pathM - 25.0
+        val currLo = pathM - 25.0
+
+        val prevSamples = samples.filter { s -> s.pathM != null && s.pathM >= prevLo && s.pathM < prevHi }
+        val currSamples = samples.filter { s -> s.pathM != null && s.pathM >= currLo && s.pathM <= pathM }
 
         if (prevSamples.size < 2 || currSamples.size < 2) {
             state = State.FLAT
@@ -66,8 +88,8 @@ class HotColdTracker {
             return
         }
 
-        val prevMed = prevSamples.map { it.sDb }.sorted()[prevSamples.size / 2]
-        val currMed = currSamples.map { it.sDb }.sorted()[currSamples.size / 2]
+        val prevMed = median(prevSamples.map { it.sDb })
+        val currMed = median(currSamples.map { it.sDb })
 
         prevMedianDb = prevMed
         currMedianDb = currMed
@@ -78,6 +100,41 @@ class HotColdTracker {
             deltaDb!! <= -3.0 -> State.RECEDE
             else -> State.FLAT
         }
+    }
+
+    private fun updateStateTime(nowMs: Long) {
+        val prevStart = nowMs - 60_000L
+        val prevEnd = nowMs - 30_000L
+        val currStart = nowMs - 30_000L
+
+        val prevSamples = samples.filter { it.pathM == null && it.nowMs >= prevStart && it.nowMs < prevEnd }
+        val currSamples = samples.filter { it.pathM == null && it.nowMs >= currStart && it.nowMs <= nowMs }
+
+        if (prevSamples.size < 2 || currSamples.size < 2) {
+            state = State.FLAT
+            deltaDb = null
+            prevMedianDb = null
+            currMedianDb = null
+            return
+        }
+
+        val prevMed = median(prevSamples.map { it.sDb })
+        val currMed = median(currSamples.map { it.sDb })
+
+        prevMedianDb = prevMed
+        currMedianDb = currMed
+        deltaDb = currMed - prevMed
+
+        state = when {
+            deltaDb!! >= 3.0 -> State.APPROACH
+            deltaDb!! <= -3.0 -> State.RECEDE
+            else -> State.FLAT
+        }
+    }
+
+    private fun median(values: List<Double>): Double {
+        val sorted = values.sorted()
+        return sorted[sorted.size / 2]
     }
 
     fun reset() {

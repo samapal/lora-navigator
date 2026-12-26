@@ -1644,8 +1644,9 @@ class NavigatorService : Service() {
             gpsState = GpsState.NO_PERMISSION
             gpsRetryJob?.cancel()
             gpsRetryJob = scope.launch {
+                var retryDelay = GPS_RETRY_MS
                 while (!gpsStarted) {
-                    delay(GPS_RETRY_MS)
+                    delay(retryDelay)
                     if (ContextCompat.checkSelfPermission(
                             this@NavigatorService, Manifest.permission.ACCESS_FINE_LOCATION
                         ) == PackageManager.PERMISSION_GRANTED
@@ -1653,6 +1654,8 @@ class NavigatorService : Service() {
                         startGps()
                         return@launch
                     }
+                    // Exponential backoff: 5s -> 10s -> 20s -> 30s cap
+                    retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
                 }
             }
             // E: явная причина вместо молчаливого вечного retry — COARSE-only

@@ -75,19 +75,16 @@ class HotColdGuidanceTest {
         signalStepDb: Double,
         startMs: Long = 0L,
     ) {
-        // HotColdTracker uses TIME-based 30-second windows: at nowMs it
-        // compares [now - 60s, now - 30s) (prev) with [now - 30s, now]
-        // (curr) and needs >= 2 samples in EACH window. With the old 1-second
-        // spacing all samples fell into the current window and the previous
-        // window stayed empty (deltaDb = null, FLAT). 12-second spacing lets
-        // seven samples span 84 seconds (all kept by the 120-second cutoff),
-        // so the final update at 84 s sees prev = samples 2..4 (24 s, 36 s
-        // and 48 s inside [24 s, 54 s)) and curr = samples 5..6 (60 s and
-        // 72 s inside [54 s, 84 s]) — the intended median difference of
-        // 3 * signalStepDb.
+        // Distance-mode: each sample has a unique pathM. Windows are
+        // [pathM-50, pathM-25) (prev) and [pathM-25, pathM] (curr).
+        // With stepM=10 and count=7: pathM ranges from startPathM to
+        // startPathM+6*stepM. At the final sample, prev=[startPathM+60-50,
+        // startPathM+60-25) and curr=[startPathM+35, startPathM+60].
         repeat(count) { i ->
+            val pathM = startPathM + i * stepM
             tracker.feed(
                 nowMs = startMs + i * 12_000L,
+                pathM = pathM,
                 sDb = firstSignalDb + i * signalStepDb,
             )
         }
@@ -256,8 +253,8 @@ class HotColdGuidanceTest {
     fun flatWhenWindowHasFewerThanTwoSamples() {
         val tracker = HotColdTracker()
         // Только два сэмпла лежат в текущем окне; предыдущее окно пустое.
-        tracker.feed(nowMs = 0L, sDb = -100.0)
-        tracker.feed(nowMs = 75000L, sDb = -90.0)
+        tracker.feed(nowMs = 0L, pathM = 10.0, sDb = -100.0)
+        tracker.feed(nowMs = 75000L, pathM = 20.0, sDb = -90.0)
 
         assertEquals(
             "недостаточно данных в обоих окнах: обязан быть FLAT",
@@ -546,5 +543,84 @@ class HotColdGuidanceTest {
 
         // In SCAN_360 mode with no scan running/done, arrow should be null.
         assertNull("SCAN_360 mode без скана должен вернуть null", engine.state().bearingDeg)
+    }
+
+    // ── Hybrid Displacement Tracker Tests ─────────────────────────────────────
+
+    @Test
+    fun distanceWindowsTriggerApproach() {
+        // Walk 0m -> 20m at -95 dBm, then 30m -> 48m at -88 dBm.
+        // At pathM=48: prev=[-2, 23) -> {0,20} (2 samples); curr=[23,48] -> {30,48} (2 samples).
+        // currMedian = -88, prevMedian = -95, deltaDb = +7 >= 3 -> APPROACH.
+        val tracker = HotColdTracker()
+        tracker.feed(nowMs = 0L, pathM = 0.0, sDb = -95.0)
+        tracker.feed(nowMs = 5_000L, pathM = 10.0, sDb = -95.0)
+        tracker.feed(nowMs = 10_000L, pathM = 20.0, sDb = -95.0)
+        tracker.feed(nowMs = 15_000L, pathM = 30.0, sDb = -88.0)
+        tracker.feed(nowMs = 20_000L, pathM = 40.0, sDb = -88.0)
+        tracker.feed(nowMs = 25_000L, pathM = 48.0, sDb = -88.0)
+
+        assertEquals("distance windows should trigger APPROACH", HotColdTracker.State.APPROACH, tracker.state)
+        assertNotNull("deltaDb must be computed", tracker.deltaDb)
+        assertTrue("deltaDb >= 3: ${tracker.deltaDb}", tracker.deltaDb!! >= 3.0)
+    }
+
+    @Test
+    fun stationaryPausePreservesDistanceState() {
+        // Fill distance windows to get APPROACH, then advance 90s with pathM=48.
+        // State MUST remain APPROACH (distance windows preserve the gradient).
+        val tracker = HotColdTracker()
+        tracker.feed(nowMs = 0L, pathM = 0.0, sDb = -95.0)
+        tracker.feed(nowMs = 5_000L, pathM = 10.0, sDb = -95.0)
+        tracker.feed(nowMs = 10_000L, pathM = 20.0, sDb = -95.0)
+        tracker.feed(nowMs = 15_000L, pathM = 30.0, sDb = -88.0)
+        tracker.feed(nowMs = 20_000L, pathM = 40.0, sDb = -88.0)
+        tracker.feed(nowMs = 25_000L, pathM = 48.0, sDb = -88.0)
+
+        assertEquals("should be APPROACH before pause", HotColdTracker.State.APPROACH, tracker.state)
+
+        // Stationary: advance 90 seconds while pathM stays at 48.
+        // No new samples, just a feed with same pathM to trigger state recalc.
+        tracker.feed(nowMs = 25_000L + 90_000L, pathM = 48.0, sDb = -88.0)
+
+        // Distance windows still hold: prev=[-2,23) still has {0,10,20}, curr=[23,48] still has {30,40,48}
+        assertEquals("APPROACH must persist during stationary pause", HotColdTracker.State.APPROACH, tracker.state)
+    }
+
+    @Test
+    fun shortWalkWithValidPathDoesNotFallBackToTime() {
+        // Walk only 10m with valid pathM. State MUST be FLAT (deltaDb = null).
+        // It MUST NOT fall back to time mode.
+        val tracker = HotColdTracker()
+        tracker.feed(nowMs = 0L, pathM = 0.0, sDb = -95.0)
+        tracker.feed(nowMs = 5_000L, pathM = 5.0, sDb = -93.0)
+        tracker.feed(nowMs = 10_000L, pathM = 10.0, sDb = -91.0)
+
+        // At pathM=10: prev=[-40, -15) -> empty, curr=[-15, 10] -> {0,5,10}.
+        // prev has 0 samples < 2 -> FLAT, deltaDb = null. No time fallback.
+        assertEquals("short walk with valid pathM must be FLAT", HotColdTracker.State.FLAT, tracker.state)
+        assertNull("short walk must NOT fall back to time mode", tracker.deltaDb)
+    }
+
+    @Test
+    fun timeFallbackWhenPathMNull() {
+        // Set pathM = null. Feed samples over 60 seconds.
+        // Verify time windows compute deltaDb correctly.
+        val tracker = HotColdTracker()
+        // Time-mode samples: 30s apart, need >= 2 per window.
+        // prev window [now-60s, now-30s), curr window [now-30s, now].
+        tracker.feed(nowMs = 0L, pathM = null, sDb = -95.0)
+        tracker.feed(nowMs = 10_000L, pathM = null, sDb = -95.0)
+        tracker.feed(nowMs = 20_000L, pathM = null, sDb = -95.0)
+        tracker.feed(nowMs = 40_000L, pathM = null, sDb = -88.0)
+        tracker.feed(nowMs = 50_000L, pathM = null, sDb = -88.0)
+        tracker.feed(nowMs = 60_000L, pathM = null, sDb = -88.0)
+
+        // At nowMs=60000: prev=[0, 30000) -> {0,10000,20000} (3 samples),
+        // curr=[30000, 60000] -> {40000,50000,60000} (3 samples).
+        // prevMedian=-95, currMedian=-88, deltaDb=+7 -> APPROACH.
+        assertEquals("time fallback should trigger APPROACH", HotColdTracker.State.APPROACH, tracker.state)
+        assertNotNull("time fallback must compute deltaDb", tracker.deltaDb)
+        assertTrue("time fallback deltaDb >= 3: ${tracker.deltaDb}", tracker.deltaDb!! >= 3.0)
     }
 }

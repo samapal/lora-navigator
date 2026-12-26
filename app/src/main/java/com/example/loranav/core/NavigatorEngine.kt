@@ -441,6 +441,9 @@ class NavigatorEngine {
     private var preScanBearing: Double? = null
     private var preScanBearingSource: String? = null
 
+    /** Immediate arrow snap after Scan360 completes (bypasses SOURCE_SWITCH_STREAK). */
+    private var scanJustFinished = false
+
     /** Scan360 DONE summary for SessionLog (consumed and cleared by service). */
     var lastScanDoneSummary: String? = null
         private set
@@ -1015,6 +1018,7 @@ class NavigatorEngine {
         hotColdTracker.reset()
         hotColdArrowActive = false
         hotColdStateForUi = null
+        scanJustFinished = false
         hotColdDeltaForUi = null
         // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
         encryptedFromTarget = 0
@@ -1471,7 +1475,8 @@ class NavigatorEngine {
 
         // Block C: feed HotColdTracker when hops == 0, sample accepted, !accGateBlocked.
         if (s.hops == 0 && sampleRejectReason == null && !accGateBlocked) {
-            hotColdTracker.feed(nowMs, sTrue)
+            val validPathM = if (own != null && !ownFrozen && !accGateBlocked) odometer.totalM else null
+            hotColdTracker.feed(nowMs, validPathM, sTrue)
         }
 
         recompute(nowMs)
@@ -1651,6 +1656,11 @@ class NavigatorEngine {
                 Log.w(TAG, "scan360: DONE LOW gate — reverted bearing to pre-scan state")
             }
             // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
+            // Immediate arrow snap: bypass SOURCE_SWITCH_STREAK for first publish.
+            val r2 = scan.result
+            if (r2 != null && r2.gate != Scan360.Gate.LOW) {
+                scanJustFinished = true
+            }
             onScanFinished()
             /* Ручной прогон закончился: в blind-режиме пассивный сбор
                («живая модель круга») ПРОДОЛЖАЕТСЯ на накопленных бинах —
@@ -2167,7 +2177,7 @@ class NavigatorEngine {
         val switching = source != bearingSource
         if (switching) {
             sourceStreak++
-            if (sourceStreak < SOURCE_SWITCH_STREAK) {
+            if (sourceStreak < SOURCE_SWITCH_STREAK && !scanJustFinished) {
                 // Преимущество нового источника ещё не подтверждено —
                 // держим предыдущий (уже сглаженный) курс.
                 bearing = prev
@@ -2176,8 +2186,15 @@ class NavigatorEngine {
             }
             sourceStreak = 0
             bearingSource = source
+            // Immediate snap after Scan360 DONE: consume the bypass flag.
+            if (scanJustFinished) {
+                scanJustFinished = false
+            }
         } else {
             sourceStreak = 0
+            if (scanJustFinished) {
+                scanJustFinished = false
+            }
         }
         val smoothed = if (prev == null) {
             raw
@@ -2330,7 +2347,7 @@ class NavigatorEngine {
                 if (blindActive && mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING) {
                     if (hotColdTracker.deltaDb == null) {
                         // First ~60 s before both 30 s windows fill.
-                        blindNote = "СБОР БАЗЫ ТЕПЛО/ХОЛОД (~60 с) — идите прямо"
+                        blindNote = "СБОР БАЗЫ ТЕПЛО/ХОЛОД (пройдите ~40 м) — идите прямо"
                         blindArrowActive = false
                         hotColdArrowActive = true
                         return null

@@ -744,7 +744,7 @@
       if (txt) {
         /* Счётчик точек журнада ходьбы рядом: гейт SpatialLocator ≥ 20 точек
            при базе ≥ 50 м — сразу видно, копятся ли они для пеленга. */
-        g.textContent = txt + (typeof pts === "number" ? " · точек " + pts : "");
+        g.textContent = txt + (typeof pts === "number" ? " · точек " + pts + "/20" : "");
         g.style.display = "block";
         g.style.background = txt.indexOf("фиксы приходят") >= 0 ? "#123a1e" : "#5a1414";
       } else {
