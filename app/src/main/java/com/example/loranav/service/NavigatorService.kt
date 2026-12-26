@@ -1230,6 +1230,7 @@ class NavigatorService : Service() {
             snap = snap,
             reject = engine.lastSampleRejectReason,
             burst = engine.lastSampleBurstAction,
+            hotCold = engine.hotColdTracker.diagSummary(),
         ).let { sessionLog.serialize(it) }
         scope.launch(logDispatcher) {
             runCatching {

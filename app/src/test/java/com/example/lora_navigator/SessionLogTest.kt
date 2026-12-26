@@ -117,4 +117,22 @@ class SessionLogTest {
         val json = log.serialize(e)
         assertFalse("mapSnapshot не пишется при null", hasField(json, "mapSnapshot"))
     }
+
+    /** HotCold telemetry field: serialized when non-null, omitted when null. */
+    @Test
+    fun hotColdSerializesAndOmits() {
+        val log = SessionLog()
+        // Non-null: field present with expected content.
+        val e = SessionLog.Entry(
+            tMs = 1_700_000_000_000L,
+            hotCold = "APPROACH;mode=DIST;d=4.2;prev=-95.0;curr=-90.8",
+        )
+        val json = log.serialize(e)
+        assertTrue("hotCold field present", hasField(json, "hotCold"))
+        assertTrue("hotCold content", json.contains("APPROACH;mode=DIST;d=4.2;prev=-95.0;curr=-90.8"))
+        // Null: field omitted.
+        val e2 = SessionLog.Entry(tMs = 2L)
+        val json2 = log.serialize(e2)
+        assertFalse("hotCold omitted when null", hasField(json2, "hotCold"))
+    }
 }

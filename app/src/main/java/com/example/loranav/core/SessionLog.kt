@@ -50,6 +50,11 @@ class SessionLog {
          * Сериализуется только когда non-null (паттерн reject).
          */
         val burst: String? = null,
+        /**
+         * HotColdTracker diagnostic: "STATE;mode=MODE;d=DELTA;prev=PREV;curr=CURR".
+         * Сериализуется только когда non-null.
+         */
+        val hotCold: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -99,6 +104,7 @@ class SessionLog {
         str("mapSnapshot", e.mapSnapshot)
         str("reject", e.reject)
         str("burst", e.burst)
+        str("hotCold", e.hotCold)
         return sb.toString()
     }
 
@@ -132,6 +138,8 @@ class SessionLog {
         reject: String? = null,
         /** Burst-действие (null — нет): los_replace. */
         burst: String? = null,
+        /** HotColdTracker diagnostic string (null — not applicable). */
+        hotCold: String? = null,
     ): Entry = Entry(
         tMs = nowMs,
         nodeNum = nodeNum,
@@ -154,6 +162,7 @@ class SessionLog {
         gate = snap.gate,
         reject = reject,
         burst = burst,
+        hotCold = hotCold,
     )
 
     companion object {

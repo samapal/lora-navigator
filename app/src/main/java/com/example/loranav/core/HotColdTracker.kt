@@ -40,6 +40,10 @@ class HotColdTracker {
     var currMedianDb: Double? = null
         private set
 
+    /** Diagnostic: last mode that produced a state update — "DIST", "TIME", or "NONE". */
+    var lastModeUsed: String = "NONE"
+        private set
+
     /**
      * Feed a new sample. Only feed when hops == 0, sampleRejectReason == null, !accGateBlocked.
      *
@@ -65,9 +69,11 @@ class HotColdTracker {
     private fun updateState(nowMs: Long, pathM: Double?) {
         if (pathM != null) {
             // Distance Mode (primary)
+            lastModeUsed = "DIST"
             updateStateDistance(pathM)
         } else {
             // Time Mode (fallback)
+            lastModeUsed = "TIME"
             updateStateTime(nowMs)
         }
     }
@@ -143,5 +149,14 @@ class HotColdTracker {
         deltaDb = null
         prevMedianDb = null
         currMedianDb = null
+        lastModeUsed = "NONE"
+    }
+
+    /** Diagnostic one-liner for session JSONL logging. */
+    fun diagSummary(): String {
+        val d = deltaDb?.let { "%.1f".format(it) } ?: "null"
+        val prev = prevMedianDb?.let { "%.1f".format(it) } ?: "null"
+        val curr = currMedianDb?.let { "%.1f".format(it) } ?: "null"
+        return "${state.name};mode=$lastModeUsed;d=$d;prev=$prev;curr=$curr"
     }
 }
