@@ -3,6 +3,7 @@ package com.example.loranav.core
 import androidx.annotation.VisibleForTesting
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.acos
 
 /**
  * Азимут телефона для пеленга «телом-экраном» (хват вертикально у груди).
@@ -112,8 +113,48 @@ object AzimuthEstimator {
     /** Разрыв потока азимута, мс: после — сглаживание не применяется. */
     const val RESET_GAP_MS = 1_500L
 
-    /** больший поворот за кадр, градусы — принимается без сглаживания. */
+    /**
+     * @deprecated B6: телепорт по порогу удалён — скачки подтверждаются
+     * двумя кадрами ([JUMP_CONFIRM_DEG] / [JUMP_CONFIRM_WINDOW_MS]).
+     * Оставлен для совместимости тестов legacy-семантики.
+     */
+    @Deprecated("B6: заменён подтверждением двумя кадрами")
     const val MAX_JUMP_DEG = 90.0
+
+    /** B6: минимальный круговой скачок, градусы — кандидаты на подтверждение. */
+    const val JUMP_CONFIRM_DEG = 75.0
+
+    /** B6: окно подтверждения скачка, мс — второй кадр должен прийти в нём. */
+    const val JUMP_CONFIRM_WINDOW_MS = 1_000L
+
+    /** B6: допуск согласования двух кадров скачка, градусы. */
+    const val JUMP_CONFIRM_TOLERANCE_DEG = 30.0
+
+    // ── B6: пороги tilt-гейта и cross-check источника (чистые константы) ──
+
+    /** B6: EMA-постоянная времени гравитации (акселерометр), мс. */
+    const val GRAVITY_EMA_TAU_MS = 500.0
+
+    /** B6: наклон (°, от вертикали) — вход в «телефон не горизонтально». */
+    const val TILT_UNTRUSTED_ENTER_DEG = 60.0
+
+    /** B6: наклон (°) — выход из «телефон не горизонтально» (гистерезис). */
+    const val TILT_UNTRUSTED_EXIT_DEG = 50.0
+
+    /** B6: расхождение RV vs accel+mag (°), дольше которого включается AM. */
+    const val RV_AM_DISAGREE_DEG = 30.0
+
+    /** B6: время (>), после которого рассогласование latch-ит accel+mag, мс. */
+    const val RV_AM_DISAGREE_MS = 2_000L
+
+    /** B6: расхождение RV vs accel+mag (°), дольше которого возвращается RV. */
+    const val RV_AM_AGREE_DEG = 15.0
+
+    /** B6: время (>), после которого согласие источников снимает latch, мс. */
+    const val RV_AM_AGREE_MS = 3_000L
+
+    /** B6: минимальная норма |g| (м/с²) для расчёта наклона — защита от acos(NaN). */
+    const val GRAVITY_NORM_MIN = 1e-3
 
     /**
      * Истинный азимут с гистерезисом выбора оси и угловым сглаживанием.
@@ -275,6 +316,43 @@ object AzimuthEstimator {
         nowMs: Long,
         emaTauMs: Double,
     ): Double {
+        /* B6: подтверждение скачка работает по СЫРОМУ азимуту (до median-of-3):
+           медиана из 3 кадров гасит ОДИНОЧНЫЙ выброс, но устойчивый поворот
+           (все кадры скакнули) проходит медиану нетронутом — именно его надо
+           подтвердить двумя кадрами. Двойная фильтрация (медиана ПЕРЕД
+           подтверждением) делала подтверждение недостижимым: буфер из 3
+           кадров со сгруппированными значениями возвращал старое сырое.
+
+           A2: подтверждение требуется для ЛЮБОГО большого шага — условие
+           непрерывности потока (dt ≤ RESET_GAP_MS) СНЯТО намеренно: одиночный
+           180°-глитч держится даже после разрыва потока, пока второй
+           согласованный кадр (в пределах JUMP_CONFIRM_TOLERANCE_DEG и
+           JUMP_CONFIRM_WINDOW_MS) его не подтвердит. RESET_GAP_MS по-прежнему
+           гасит EMA-сглаживание (стрелка не ползёт минутами после залипания). */
+        val jumpDetected = hold.smoothedDeg != null && emaTauMs > 0.0 &&
+            abs(circularDelta(hold.smoothedDeg!!, azDeg)) > JUMP_CONFIRM_DEG
+        if (jumpDetected) {
+            val pj = hold.pendingJumpDeg
+            if (pj != null && (nowMs - hold.pendingJumpMs) <= JUMP_CONFIRM_WINDOW_MS &&
+                abs(circularDelta(pj, azDeg)) <= JUMP_CONFIRM_TOLERANCE_DEG
+            ) {
+                // Второй согласованный кадр — скачок реален, принимаем сырой.
+                hold.pendingJumpDeg = null
+                hold.smoothedDeg = normalize(azDeg)
+                hold.lastMs = nowMs
+                return hold.smoothedDeg!!
+            }
+            // Первый кадр скачка (или подтверждение просрочено/не совпало):
+            // запоминаем и держим текущее сглаженное значение.
+            hold.pendingJumpDeg = azDeg
+            hold.pendingJumpMs = nowMs
+            hold.lastMs = nowMs
+            return hold.smoothedDeg!!
+        }
+        // A2: нормальный шаг — кандидат на скачок сброшен (подтверждение
+        // не требуется; копить старый сырой кадр нельзя).
+        hold.pendingJumpDeg = null
+
         // B3: фильтрация одиночных выбросов >90° через median-of-3 по сырому az.
         // Circular median: медиана круговых дельт от первого элемента буфера,
         // иначе [358, 1, 2] → линейная сортировка даёт 2.0 вместо 1.0.
@@ -313,13 +391,7 @@ object AzimuthEstimator {
         // при просадке частоты кадров темп сглаживания не замедляется.
         val alpha = (1.0 - Math.exp(-dtMs / emaTauMs)).coerceIn(0.0, 1.0)
         val d = circularDelta(hold.smoothedDeg!!, rawMedian)
-        // Slew-limit: поворот больше MAX_JUMP_DEG — это не шум, а смена
-        // ориентации или скачок сенсора; принимаем сразу, без растягивания.
-        if (abs(d) > MAX_JUMP_DEG) {
-            hold.smoothedDeg = rawMedian
-        } else {
-            hold.smoothedDeg = normalize(hold.smoothedDeg!! + alpha * d)
-        }
+        hold.smoothedDeg = normalize(hold.smoothedDeg!! + alpha * d)
         hold.lastMs = nowMs
         return hold.smoothedDeg!!
     }
@@ -389,6 +461,15 @@ object AzimuthEstimator {
          */
         var azimuthTrusted: Boolean = true
 
+        /**
+         * B6: сырой азимут кадра-кандидата на большой скачок (подтверждение
+         * двумя кадрами); null — подтверждение не требуется / сброшено.
+         */
+        var pendingJumpDeg: Double? = null
+
+        /** B6: монотонные часы (elapsedRealtime) кадра-кандидата, мс. */
+        var pendingJumpMs: Long = 0L
+
         fun reset() {
             flatAxis = true
             smoothedDeg = null
@@ -396,6 +477,151 @@ object AzimuthEstimator {
             rawBuffer.clear()
             axisSwitchedAtMs = 0L
             azimuthTrusted = true
+            pendingJumpDeg = null
+            pendingJumpMs = 0L
         }
+    }
+
+    // ── B6: чистые решения tilt-гейта и выбора источника (JVM-тестируемые) ──
+
+    /**
+     * B6: наклон телефона по EMA-гравитации, градусы от вертикали.
+     *
+     * accel содержит линейное ускорение ходьбы, поэтому |g| и gz сглаживаются
+     * EMA (τ≈[GRAVITY_EMA_TAU_MS] мс) ПЕРЕД расчётом угла. При нулевой норме
+     * (датчик молчит) возвращается NaN — вызывающий код обязан не публиковать
+     * такой tilt (защита от acos(NaN), отравившего бы tiltUntrusted).
+     *
+     * @param gravityNormEma EMA |g|, м/с²
+     * @param gravityZEma    EMA проекции g на ось Z корпуса (вдоль экрана)
+     * @return наклон в градусах 0..180 или NaN при вырожденной норме
+     */
+    fun tiltFromGravity(gravityNormEma: Double, gravityZEma: Double): Double {
+        if (!(gravityNormEma > GRAVITY_NORM_MIN)) return Double.NaN
+        val cosTilt = (abs(gravityZEma) / gravityNormEma).coerceIn(0.0, 1.0)
+        return Math.toDegrees(acos(cosTilt))
+    }
+
+    /**
+     * B6: гистерезис tilt-гейта. Вход: tilt > [TILT_UNTRUSTED_ENTER_DEG];
+     * выход: tilt < [TILT_UNTRUSTED_EXIT_DEG]. Промежуточная зона (50–60°)
+     * сохраняет текущее состояние — бейдж не мигает на промежуточных углах
+     * и при ходьбе (линейное ускорение фильтруется EMA гравитации).
+     *
+     * @param tiltUntrusted текущее состояние гейта
+     * @param tiltDeg       наклон кадра; NaN (вырожденная норма) — состояние
+     *   НЕ меняется
+     * @return то же состояние (bool) — функция чистая, решение принимает вызывающий
+     */
+    fun tiltGateHysteresis(tiltUntrusted: Boolean, tiltDeg: Double): Boolean {
+        if (tiltDeg.isNaN()) return tiltUntrusted
+        return when {
+            !tiltUntrusted && tiltDeg > TILT_UNTRUSTED_ENTER_DEG -> true
+            tiltUntrusted && tiltDeg < TILT_UNTRUSTED_EXIT_DEG -> false
+            else -> tiltUntrusted
+        }
+    }
+
+    /**
+     * B6: решение latch-а источника курса (ROTATION_VECTOR vs accel+mag)
+     * с гистерезисом и dwell-таймерами на МОНОТОННЫХ часах.
+     *
+     * Вход в AM: delta > [RV_AM_DISAGREE_DEG] дольше [RV_AM_DISAGREE_MS];
+     * выход: delta < [RV_AM_AGREE_DEG] дольше [RV_AM_AGREE_MS]. Логика чистая —
+     * таймеры передаются и возвращаются вызывающим кодом.
+     *
+     * @param useAccelMag          текущий latch-источник
+     * @param rvDisagreeSinceMs    монотонные часы начала рассогласования
+     *   ([NO_TIMER] = -1 — таймер не заведён; 0 — валидное начало отсчёта)
+     * @param rvAgreeSinceMs       монотонные часы начала согласия ([NO_TIMER] — нет)
+     * @param deltaDeg             круговое расхождение источников, градусы
+     * @param nowMs                монотонные часы кадра
+     * @return Decision(useAccelMag, rvDisagreeSinceMs, rvAgreeSinceMs, changed)
+     */
+    fun updateSourceLatch(
+        useAccelMag: Boolean,
+        rvDisagreeSinceMs: Long,
+        rvAgreeSinceMs: Long,
+        deltaDeg: Double,
+        nowMs: Long,
+    ): SourceLatchDecision {
+        /* Контракт sentinel-а: «таймер не заведён» = [NO_TIMER] (-1), а не 0:
+           монотонные часы (elapsedRealtime) могут начинаться с 0, и первый кадр
+           при nowMs=0 с 0-sentinel'ом терялся бы. Вызывающий код инициализирует
+           поля сервиса [NO_TIMER]. */
+        if (!useAccelMag) {
+            if (deltaDeg > RV_AM_DISAGREE_DEG) {
+                val since = if (rvDisagreeSinceMs != NO_TIMER) rvDisagreeSinceMs else nowMs
+                if (nowMs - since > RV_AM_DISAGREE_MS) {
+                    return SourceLatchDecision(true, NO_TIMER, NO_TIMER, changed = true)
+                }
+                return SourceLatchDecision(false, since, NO_TIMER, changed = false)
+            }
+            return SourceLatchDecision(false, NO_TIMER, NO_TIMER, changed = false)
+        }
+        if (deltaDeg < RV_AM_AGREE_DEG) {
+            val since = if (rvAgreeSinceMs != NO_TIMER) rvAgreeSinceMs else nowMs
+            if (nowMs - since > RV_AM_AGREE_MS) {
+                return SourceLatchDecision(false, NO_TIMER, NO_TIMER, changed = true)
+            }
+            return SourceLatchDecision(true, NO_TIMER, since, changed = false)
+        }
+        return SourceLatchDecision(true, NO_TIMER, NO_TIMER, changed = false)
+    }
+
+    /** B6: «таймер не заведён» — вызывающий код инициализирует поля этим значением. */
+    const val NO_TIMER = -1L
+
+    /** B6: результат [updateSourceLatch]; sinceMs = [NO_TIMER] — таймер не заведён. */
+    data class SourceLatchDecision(
+        val useAccelMag: Boolean,
+        val rvDisagreeSinceMs: Long,
+        val rvAgreeSinceMs: Long,
+        val changed: Boolean,
+    )
+
+    /**
+     * B6: шаг EMA гравитации (акселерометр) для tilt-гейта.
+     *
+     * @param normEma0 текущая EMA |g| (0 — инициализация)
+     * @param zeEma0   текущая EMA gz (0 — инициализация)
+     * @param normNow  |g| текущего кадра, м/с²
+     * @param zeNow    gz текущего кадра, м/с²
+     * @param dtMs     Δt монотонных часов (<=0 — без обновления)
+     * @return обновлённые (normEma, zeEma) либо исходные при dt<=0/NaN
+     */
+    fun gravityEmaStep(
+        normEma0: Double,
+        zeEma0: Double,
+        normNow: Double,
+        zeNow: Double,
+        dtMs: Long,
+    ): Pair<Double, Double> {
+        if (normNow.isNaN() || zeNow.isNaN()) return normEma0 to zeEma0
+        if (normEma0 <= 0.0 || zeEma0 == 0.0) {
+            /* Первый кадр (или сброс): EMA = сырому значению. dt<=0 допустим:
+               сервис при dt=0 (первый кадр акселерометра) всё равно обязан
+               засеять EMA — иначе tiltFromGravity работал бы на (0,0) → NaN
+               и гейт молчал бы до второго кадра. */
+            return normNow to zeNow
+        }
+        if (dtMs <= 0L) return normEma0 to zeEma0
+        val alpha = (1.0 - Math.exp(-dtMs.toDouble() / GRAVITY_EMA_TAU_MS)).coerceIn(0.0, 1.0)
+        return (normEma0 + alpha * (normNow - normEma0)) to
+            (zeEma0 + alpha * (zeNow - zeEma0))
+    }
+
+    /**
+     * B6: истинный азимут по сырым accel+mag (эталон cross-check для
+     * ROTATION_VECTOR). Матрица поворота строится вызывающим кодом
+     * (SensorManager.getRotationMatrix); здесь — только ориентация и склонение.
+     *
+     * @param orientation 3 элемента SensorManager.getOrientation(azimuth, pitch, roll)
+     * @param declinationDeg магнитное склонение (+, восточное), градусы
+     * @return нормализованный истинный азимут 0..360
+     */
+    fun accelMagAzimuth(orientation: FloatArray, declinationDeg: Double): Double {
+        val az = Math.toDegrees(orientation[0].toDouble()) + declinationDeg
+        return (az % 360.0 + 360.0) % 360.0
     }
 }

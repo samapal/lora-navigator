@@ -32,6 +32,7 @@ import com.example.loranav.mesh.MeshtasticBle
 import com.example.loranav.mesh.MeshtasticUsb
 import com.example.loranav.mesh.RadioTransports
 import com.example.loranav.core.AzimuthEstimator
+import com.example.loranav.core.Geo
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
@@ -421,6 +422,22 @@ class NavigatorService : Service() {
         frozenSinceMs = 0L
         rotationAccuracy = null
         lastRotationFrameElapsedMs = 0L
+        /* B6: сброс состояния tilt-гейта и cross-check accel+mag вместе с
+           сервисом (иначе следующий сеанс наследует latch/EMA предыдущего). */
+        amHold.reset()
+        haveAccel = false
+        haveMag = false
+        tiltUntrusted = false
+        useAccelMag = false
+        rvDisagreeSinceMs = AzimuthEstimator.NO_TIMER
+        rvAgreeSinceMs = AzimuthEstimator.NO_TIMER
+        gravityZ = 0.0
+        gravityNorm = 0.0
+        lastAccelFrameMs = 0L
+        diagMagAzRV = Double.NaN
+        diagAzAM = Double.NaN
+        diagDelta = Double.NaN
+        diagTilt = Double.NaN
         /* T3.3.3: освободить ресурсы сонификации и wake-lock вместе с сервисом:
            unacquired release бросает исключение — поэтому isHeld. */
         runCatching {
@@ -545,6 +562,11 @@ class NavigatorService : Service() {
         scope.launch { engine.stopScan360() }
     }
 
+    /** Set the explicit arrow mode (HOT_COLD, SCAN_360, AUTO). */
+    fun setArrowMode(mode: com.example.loranav.core.NavigatorEngine.ArrowMode) {
+        scope.launch { engine.setArrowMode(mode) }
+    }
+
     /** Освежить список активным опросом онлайн-узлов (не всей node-db). */
     fun pingAllNodes() {
         scope.launch {
@@ -573,6 +595,31 @@ class NavigatorService : Service() {
 
     @Volatile
     private var rotationFusionIsGame = false
+
+    /* ── B6: tilt-гейт + cross-check ROTATION_VECTOR против accel+mag ─────────
+       Все поля живут НА engine-thread (сенсорные события доставляются туда),
+       отдельная синхронизация не нужна. Дwell-таймеры — на МОНОТОННЫХ часах
+       (event.timestamp), wall-clock при подкрутке NTP сорвал бы их. */
+    private val lastAccel = FloatArray(3)
+    private val lastMag = FloatArray(3)
+    private var haveAccel = false
+    private var haveMag = false
+    private var tiltUntrusted = false
+    private var gravityZ = 0.0
+    private var gravityNorm = 0.0
+    private var lastAccelFrameMs = 0L
+    private var rvDisagreeSinceMs = AzimuthEstimator.NO_TIMER
+    private var rvAgreeSinceMs = AzimuthEstimator.NO_TIMER
+    private var useAccelMag = false
+    private val amHold = AzimuthEstimator.AxisHold()
+    private val amMatrix = FloatArray(9)
+    private val amOrientation = FloatArray(3)
+
+    /** B6: последняя диагностика cross-check для 2-секундной строки «compass:». */
+    @Volatile private var diagMagAzRV = Double.NaN
+    @Volatile private var diagAzAM = Double.NaN
+    @Volatile private var diagDelta = Double.NaN
+    @Volatile private var diagTilt = Double.NaN
 
     /**
      * Момент последнего кадра сенсора — watchdog разрыва потока (> RESET_GAP_MS).
@@ -604,30 +651,60 @@ class NavigatorService : Service() {
             axisHold.gripOverride = grip
         }
         lastRotationFrameElapsedMs = nowMs
-        // B4: переход хвата — смена оси даёт скачок азимута 90–180° (ортогональные
-        // оси). Не гасим его EMA (τ не трогаем), а КРАТКОВРЕМЕННО ПОМЕЧАЕМ для UI:
-        // пользователь видит «ПЕРЕХОД ХВАТА» вместо «сумасшедшей» стрелки.
-        val flatBefore = axisHold.flatAxis
         val deg = AzimuthEstimator.trueAzimuthHeld(
             matrix, absR8, declination, axisHold, nowMs, magnetOk = magneticOk,
         )
-        if (axisHold.flatAxis != flatBefore) {
-            gripTransitionUntilMs = System.currentTimeMillis() + GRIP_TRANSITION_MS
-            Log.w(
-                TAG,
-                "compass: смена оси хвата ${if (flatBefore) "+Y(плоский)" else "−Z(у груди)"} → " +
-                    "${if (axisHold.flatAxis) "+Y(плоский)" else "−Z(у груди)"}, absR8=${"%.2f".format(absR8)} " +
-                    "projY=${"%.2f".format(axisHold.projY)} projZ=${"%.2f".format(axisHold.projZ)}",
-            )
-        }
         lastAbsR8 = absR8
+
+        /* B6: SINGLE-PASS cross-check ROTATION_VECTOR против accel+mag и выбор
+           источника. DECISION (latch/tilt) — чистые функции AzimuthEstimator;
+           здесь только сенсорные данные и ЕДИНСТВЕННЫЙ setHeading на кадр.
+           Двойной setHeading записал бы два разных угла в кольцо скана →
+           фиктивная omegaNow() (2026 °/с в полевом логе) и неверные бины. */
+        var chosen = deg
+        if (haveAccel && haveMag &&
+            android.hardware.SensorManager.getRotationMatrix(amMatrix, null, lastAccel, lastMag)
+        ) {
+            android.hardware.SensorManager.getOrientation(amMatrix, amOrientation)
+            val azAmRaw = AzimuthEstimator.accelMagAzimuth(amOrientation, declination)
+            // amHold — ОТДЕЛЬНЫЙ AxisHold: сырой azAM шумит ±5–15° на ходу,
+            // в кольцо скана публикуется только сглаженное значение.
+            val azAM = AzimuthEstimator.smoothAzimuth(azAmRaw, amHold, nowMs, 180.0)
+            val delta = Geo.angularDistance(deg, azAM)
+            diagMagAzRV = deg
+            diagAzAM = azAM
+            diagDelta = delta
+            val decision = AzimuthEstimator.updateSourceLatch(
+                useAccelMag, rvDisagreeSinceMs, rvAgreeSinceMs, delta, nowMs,
+            )
+            if (decision.changed) {
+                useAccelMag = decision.useAccelMag
+                rvDisagreeSinceMs = decision.rvDisagreeSinceMs
+                rvAgreeSinceMs = decision.rvAgreeSinceMs
+                Log.w(
+                    TAG,
+                    "compass: источник курса → ${if (useAccelMag) "accel+mag" else "ROTATION_VECTOR"} " +
+                        "(delta=${"%.1f".format(delta)}°, useAM=$useAccelMag)",
+                )
+            } else {
+                rvDisagreeSinceMs = decision.rvDisagreeSinceMs
+                rvAgreeSinceMs = decision.rvAgreeSinceMs
+            }
+            chosen = if (useAccelMag) azAM else deg
+        } else {
+            diagMagAzRV = deg
+            diagAzAM = Double.NaN
+            diagDelta = Double.NaN
+        }
+
         /* B5: проброс достоверности в движок — magneticUnreliable (Т2) и
-           matrixFrozen (Т3)参与 compassUntrusted и бейджей компаса. */
+           matrixFrozen (Т3)参与 compassUntrusted и бейджей компаса.
+           B6: axisUntrusted additionally when the phone is tilted (tilt gate). */
         setHeading(
-            deg, rotationFusionIsGame, rotationAccuracy,
+            chosen, rotationFusionIsGame, rotationAccuracy,
             magneticUnreliable = !magneticOk,
             matrixFrozen = freezeDetector.frozen(nowMs),
-            axisUntrusted = !axisHold.azimuthTrusted,
+            axisUntrusted = !axisHold.azimuthTrusted || tiltUntrusted,
         )
         // Секция 0.3: хук для трейса — текущая ось в движок.
         engine.lastAxisFlat = true
@@ -637,28 +714,26 @@ class NavigatorService : Service() {
     @Volatile
     private var lastAbsR8: Float = 0f
 
-    /** B4: wall-дедлайн бейджа «переход хвата» (смена оси < GRIP_TRANSITION_MS назад). */
+    /**
+     * B6: бейдж «переход хвата» больше не обновляется — ось зафиксирована (+Y).
+     * Поле оставлено для совместимости UiState.gripTransition (всегда false).
+     */
     @Volatile
+    @Suppress("unused")
     private var gripTransitionUntilMs: Long = 0L
 
     /**
-     * B2: ручной override хвата для выбора оси азимута.
-     * @param mode "auto" — авто-выбор по проекциям; "flat" — плоский хват (ось +Y);
-     *   "chest" — хват у груди (ось −Z). Команда Bridge.cmd("grip", mode).
+     * B2/A7: команда хвата. Оператор использует ТОЛЬКО горизонтальный хват
+     * (+Y, верх телефона вперёд) — ось в азимуте зафиксирована жёстко
+     * ([AzimuthEstimator.trueAzimuthHeld] всегда ставит flatAxis = true),
+     * поэтому команда стала no-op: выбор оси пользователю больше не отдаётся,
+     * а toast лишь подтверждает фактическое состояние хвата.
+     *
+     * @param mode аргумент игнорируется (legacy-вызовы bridge.js сохранены).
      */
+    @Suppress("UNUSED_PARAMETER")
     fun setGripOverride(mode: String) {
-        axisHold.gripOverride = when (mode.lowercase()) {
-            "flat" -> true
-            "chest" -> false
-            else -> null
-        }
-        toast(
-            when (mode.lowercase()) {
-                "flat" -> "ХВАТ: плоский (ось +Y)"
-                "chest" -> "ХВАТ: у груди (ось −Z)"
-                else -> "ХВАТ: авто"
-            },
-        )
+        toast("Хват зафиксирован: горизонтальный (+Y)")
     }
 
     /** Точность fusion-датчика (SENSOR_STATUS_*) — форвардит MainActivity. */
@@ -722,12 +797,35 @@ class NavigatorService : Service() {
     /** Отложенная перерегистрация compass-листенера после recovery r2. */
     private var frozenRecoveryJob: Job? = null
 
-    /** B5/Т3: последний кадр акселерометра — «доказательство», что телефон в руках. */
+    /**
+     * B5/Т3: последний кадр акселерометра — «доказательство», что телефон в руках.
+     * B6: дополнительно — сырьё для tilt-гейта: EMA гравитации (τ≈500 мс) по
+     * монотонным часам event.timestamp; наклон считается в onRotationMatrix.
+     * accel содержит линейное ускорение ходьбы, поэтому сырой наклон publishing
+     * запрещён — только EMA + гистерезис (иначе compassUntrusted мигает).
+     */
     private val accelListener = object : android.hardware.SensorEventListener {
         override fun onSensorChanged(event: android.hardware.SensorEvent) {
             if (event.sensor.type != android.hardware.Sensor.TYPE_ACCELEROMETER) return
             val nowMs = event.timestamp / 1_000_000
             freezeDetector.updateAccel(event.values.copyOf(), nowMs)
+            val v = event.values
+            lastAccel[0] = v[0]; lastAccel[1] = v[1]; lastAccel[2] = v[2]
+            haveAccel = true
+            val norm = kotlin.math.sqrt(
+                (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).toDouble(),
+            )
+            // g > 1e-3 guard: нулевой/вырожденный вектор не участвует в EMA
+            // (иначе acos(NaN) отравил бы tiltUntrusted навсегда).
+            if (norm > AzimuthEstimator.GRAVITY_NORM_MIN) {
+                val dtMs = if (lastAccelFrameMs == 0L) 0L else nowMs - lastAccelFrameMs
+                val (newNorm, newZ) = AzimuthEstimator.gravityEmaStep(
+                    gravityNorm, gravityZ, norm, v[2].toDouble(), dtMs,
+                )
+                gravityNorm = newNorm
+                gravityZ = newZ
+                lastAccelFrameMs = nowMs
+            }
         }
 
         override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
@@ -785,9 +883,16 @@ class NavigatorService : Service() {
                 Log.w(TAG, "compass-gap: ${frameElapsed - lastFrameElapsedForGap} мс без событий сенсора")
             }
             lastFrameElapsedForGap = frameElapsed
+            /* B6: tilt-гейт пересчитывается КАЖДЫЙ кадр fusion (не только 15 Гц
+               лог-строки): наклон меняется быстрее, чем пишется лог. EMA гравитации
+               обновляется в accelListener; здесь — только наклон + гистерезис. */
+            val tiltNow = AzimuthEstimator.tiltFromGravity(gravityNorm, gravityZ)
+            tiltUntrusted = AzimuthEstimator.tiltGateHysteresis(tiltUntrusted, tiltNow)
+            diagTilt = tiltNow
             onRotationMatrix(matrix.copyOf(), absR8, declination, frameElapsed)
             if (nowWall - lastCompassLogMs >= COMPASS_LOG_INTERVAL_MS) {
                 lastCompassLogMs = nowWall
+                val tilt = AzimuthEstimator.tiltFromGravity(gravityNorm, gravityZ)
                 Log.w(
                     TAG,
                     "compass: az=${"%.1f".format(engine.headingDeg ?: Double.NaN)} " +
@@ -798,7 +903,12 @@ class NavigatorService : Service() {
                         "magNorm=${if (lastMagNormUtl.isNaN()) "n/a" else "%.1f".format(lastMagNormUtl)} " +
                         "magBad=${!magneticOk} frozen=$frozen " +
                         "azTrusted=${axisHold.azimuthTrusted} " +
-                        "axisAge=${frameElapsed - axisHold.axisSwitchedAtMs}",
+                        "axisAge=${frameElapsed - axisHold.axisSwitchedAtMs} " +
+                        "magAzRV=${if (diagMagAzRV.isNaN()) "n/a" else "%.1f".format(diagMagAzRV)} " +
+                        "azAM=${if (diagAzAM.isNaN()) "n/a" else "%.1f".format(diagAzAM)} " +
+                        "delta=${if (diagDelta.isNaN()) "n/a" else "%.1f".format(diagDelta)} " +
+                        "tilt=${if (tilt.isNaN()) "n/a" else "%.1f".format(tilt)} " +
+                        "useAM=$useAccelMag tiltUntrusted=$tiltUntrusted",
                 )
             }
         }
@@ -854,6 +964,9 @@ class NavigatorService : Service() {
             lastMagNormUtl = norm
             magneticHealth.update(norm, expectedFieldUtl)
             magneticOk = !magneticHealth.isUnreliable
+            /* B6: сырьё cross-check accel+mag — MagneticHealth не трогаем. */
+            lastMag[0] = v[0]; lastMag[1] = v[1]; lastMag[2] = v[2]
+            haveMag = true
         }
 
         override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
@@ -1586,6 +1699,7 @@ class NavigatorService : Service() {
                     accuracyM = loc.accuracy,
                     speedMps = if (loc.hasSpeed()) loc.speed else 0f,
                     tsMs = loc.time,
+                    courseDeg = if (loc.hasBearing() && loc.speed >= 0.5f) loc.bearing else null,
                 )
             )
             // «Моя позиция» в UI — только GPS/A-GPS телефона; грубый cell/Wi-Fi
@@ -1773,7 +1887,8 @@ class NavigatorService : Service() {
         /** C2: зазор событий сенсора дольше — лог «compass-gap», мс. */
         private const val COMPASS_GAP_LOG_MS = 500L
 
-        /** B4: длительность бейджа «переход хвата» (смена оси +Y↔−Z), мс. */
+        /** B4/B6: не используется — ось зафиксирована (+Y), бейдж перехода отключён. */
+        @Suppress("unused")
         private const val GRIP_TRANSITION_MS = 2_000L
 
         /** C2: возраст кэша магнитного склонения до пересчёта, мс. */

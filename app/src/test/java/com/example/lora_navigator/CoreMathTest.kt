@@ -227,41 +227,76 @@ class CoreMathTest {
     }
 
     /**
-     * EMA по ВРЕМЕНИ: после одного шага с τ=300 мс и Δt=300 мс α≈0.63 —
-     * значение подошло бы к цели, но не достигло её.
+     * B6: EMA по ВРЕМЕНИ — шаг меньше порога подтверждения скачка (75°)
+     * сглаживается, но не достигая цели за один шаг (α≈0.63 при Δt=300/τ=300).
+     * (Раньше тест подавал 90° — с B6 это кадр-кандидат на подтверждение. )
      */
     @Test
     fun smoothAzimuthApproachesButDoesNotJump() {
         val hold = AzimuthEstimator.AxisHold()
         AzimuthEstimator.smoothAzimuth(0.0, hold, 0L, 300.0)
-        val out = AzimuthEstimator.smoothAzimuth(90.0, hold, 300L, 300.0)
-        assertTrue("промежуточное значение, получено $out", out in 1.0..89.0)
+        val out = AzimuthEstimator.smoothAzimuth(60.0, hold, 300L, 300.0)
+        assertTrue("промежуточное значение, получено $out", out in 1.0..59.0)
     }
 
     /**
-     * Slew-limit: поворот больше MAX_JUMP_DEG — не шум, а смена ориентации.
-     * Принимается сразу, без растягивания на минуты.
+     * B6: большой поворот (190°) больше порога подтверждения — одиночный кадр
+     * НЕ принимается сразу (ждётся второй согласованный кадр), но принимается
+     * на следующем кадре потопа — без растягивания на минуты.
      */
     @Test
-    fun smoothAzimuthAcceptsLargeJumpImmediately() {
+    fun smoothAzimuthAcceptsLargeJumpAfterConfirmation() {
         val hold = AzimuthEstimator.AxisHold()
         AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
-        val out = AzimuthEstimator.smoothAzimuth(200.0, hold, 100L, 300.0)
+        // Кадр-кандидат: держит 10° и запоминает pending.
+        val held = AzimuthEstimator.smoothAzimuth(200.0, hold, 100L, 300.0)
+        assertEquals("одиночный кадр скачка удержан", 10.0, held, 0.001)
+        // Второй согласованный кадр в окне подтверждения — принят.
+        val out = AzimuthEstimator.smoothAzimuth(200.0, hold, 166L, 300.0)
         assertEquals(200.0, out, 0.001)
     }
 
     /**
      * Разрыв потока (Δt > RESET_GAP_MS): сглаживание не применяется — иначе
      * после «залипания» сенсора стрелка минутами ползла бы к правде.
+     *
+     * A2: проверка сделана на шаге НИЖЕ порога подтверждения (90°) — именно
+     * это и есть «разрыв гасит EMA». Скачок СВЫШЕ порога после разрыва больше
+     * НЕ принимается сразу: подтверждение требуется для ЛЮБОГО большого шага
+     * (см. [smoothAzimuthHoldsGlitchAfterStreamGap]) — иначе одиночный
+     * 180°-глитч, пришедший сразу после разрыва потока, уводил бы стрелку
+     * на пол-круга без единого подтвержденного кадра.
      */
     @Test
     fun smoothAzimuthResetsAfterStreamGap() {
         val hold = AzimuthEstimator.AxisHold()
         AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
         val out = AzimuthEstimator.smoothAzimuth(
-            100.0, hold, AzimuthEstimator.RESET_GAP_MS + 1_000L, 300.0,
+            60.0, hold, AzimuthEstimator.RESET_GAP_MS + 1_000L, 300.0,
         )
-        assertEquals(100.0, out, 0.001)
+        assertEquals(60.0, out, 0.001)
+    }
+
+    /**
+     * A2 (полевой 180°-глитч): подтверждение требуется для ЛЮБОГО большого
+     * шага — условие непрерывности потока (dt ≤ RESET_GAP_MS) снято.
+     * Одиночный скачок после РАЗРЫВА потока удерживается и принимается
+     * только вторым согласованным кадром.
+     */
+    @Test
+    fun smoothAzimuthHoldsGlitchAfterStreamGap() {
+        val hold = AzimuthEstimator.AxisHold()
+        AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
+        // Кадр-глитч на 190° ПОСЛЕ разрыва потока: удержан (pendingJump заведён).
+        val held = AzimuthEstimator.smoothAzimuth(
+            200.0, hold, AzimuthEstimator.RESET_GAP_MS + 1_000L, 300.0,
+        )
+        assertEquals("одиночный 180°-глитч после разрыва удержан", 10.0, held, 0.001)
+        // Второй согласованный кадр в окне подтверждения — скачок принят.
+        val confirmed = AzimuthEstimator.smoothAzimuth(
+            200.0, hold, AzimuthEstimator.RESET_GAP_MS + 1_500L, 300.0,
+        )
+        assertEquals(200.0, confirmed, 0.001)
     }
 
     /** τ = 0 — сглаживание выключено: значение проходит как есть. */

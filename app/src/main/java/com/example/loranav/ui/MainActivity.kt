@@ -32,6 +32,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.loranav.core.NavState
+import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.maps.MapDownloader
 import com.example.loranav.maps.MapsFeature
 import com.example.loranav.maps.TileFileServer
@@ -494,6 +495,27 @@ class MainActivity : AppCompatActivity() {
            живёт минуты (EMA по времени), нужно «данные в моменте». */
         nav.rawS?.let { put("rawS", it) }
         nav.rawSAgeMs?.let { put("rawSAge", it) }
+        /* Block B: быстрый уровень S (медиана 5 пакетов) — ПЕРВИЧНОЕ число
+           #dbm: сглаженное живёт минуты и на подходе к цели отстаёт. */
+        nav.rssiFastDb?.let { put("rssiFast", it) }
+        /* Block C: hot/cold-подсказка (ТЕПЛЕЕ/ХОЛОДНЕЕ/РОВНО + Δ дБ) — баннер
+           и цвет трека в bridge.js. */
+        nav.hotColdState?.let { put("hotColdState", it) }
+        nav.hotColdDeltaDb?.let { put("hotColdDeltaDb", it) }
+        /* Block C: лучи RayFix — слой карты «Лучи» (по умолчанию выключен,
+           переключатель LN._layerRays в bridge.js). */
+        if (nav.rayFixRays.isNotEmpty()) {
+            put("rays", JSONArray().apply {
+                nav.rayFixRays.forEach { r ->
+                    put(JSONObject().apply {
+                        put("lat", r.lat)
+                        put("lon", r.lon)
+                        put("brg", r.bearingDeg)
+                        put("conf", r.confidence)
+                    })
+                }
+            })
+        }
         /* Относительный сектор (φ модели − курс): «маяк СПЕРЕДИ/СПРАВА/СЗАДИ/СЛЕВА».
            Считается каждый тик — при повороте на месте пакетов нет. */
         nav.relativeBearingDeg?.let { put("relBearing", it) }
@@ -538,6 +560,9 @@ class MainActivity : AppCompatActivity() {
         put("linkWarn", nav.linkWarn)
         put("linkLost", nav.linkLost)
         nav.rssiAgeMs?.let { put("rssiAge", it) }
+        /* Explicit arrow mode and GNSS frozen state */
+        put("arrowMode", nav.arrowMode)
+        put("ownFrozen", nav.ownFrozen)
         /* Задача B: область вероятности маяка (эллипс на карте) и линия
            «куда идти» — рисуется html drawMap() через G(), только нативный писатель. */
         nav.region?.let { r ->
@@ -807,6 +832,20 @@ class MainActivity : AppCompatActivity() {
                     }
                     // T1.6: экспорт JSONL-лога сессии (FileProvider + ACTION_SEND).
                     "shareLog" -> shareSessionLog()
+                    /* Explicit arrow mode selector */
+                    "arrowMode" -> {
+                        val svc = service
+                        if (svc != null) {
+                            val mode = when (arg.uppercase()) {
+                                "HOT_COLD" -> NavigatorEngine.ArrowMode.HOT_COLD
+                                "SCAN_360" -> NavigatorEngine.ArrowMode.SCAN_360
+                                "AUTO" -> NavigatorEngine.ArrowMode.AUTO
+                                else -> NavigatorEngine.ArrowMode.HOT_COLD
+                            }
+                            svc.setArrowMode(mode)
+                            toast("Режим стрелки: $arg")
+                        }
+                    }
                     /* ── Офлайн-карты (Block 05): изолированные команды моста ──
                        Блоки 01–04 этих веток не касаются. */
                     "mapsPort" -> postToWeb("LN.maps.setPort(${tileServer?.localPort ?: 0})")

@@ -37,7 +37,26 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 </style></head><body><div id="app">
 <header><b>▌ТАКТИЧЕСКИЙ ПОИСК</b><span>LoRa 868 МГц</span><span id="clk">--:--:--</span></header>
 <section class="box"><h3>01 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
-<section class="box"><h3>02 · СВЯЗЬ И РЕЖИМЫ</h3><div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
+<section class="box"><h3>02 · СВЯЗЬ И РЕЖИМЫ</h3>
+<!-- Block C: бейдж режима FSM крупно — «режим: CLOSE» и т.п. Пользователь на
+     ходу не читает простыню advice; режим = ключевая подсказка «что делать». -->
+<div id="modebadge" style="margin:2px 0 4px;padding:4px 8px;border:1px solid #35d0ff;color:#35d0ff;font-weight:bold;text-align:center;font-size:15px;letter-spacing:.06em">РЕЖИМ: —</div>
+<!-- Block C: баннер горячо/холодно (ТЕПЛЕЕ/ХОЛОДНЕЕ/РОВНО + Δ дБ). Заполняется
+     bridge.js из nav.hotColdState/hotColdDeltaDb; цвет — зелёный/красный/жёлтый. -->
+<div id="hotcoldbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #2de05f;color:#2de05f;font-weight:bold;text-align:center"></div>
+<!-- Arrow Mode selector: 3-button segmented row -->
+<div class="row" id="arrowModeRow" style="gap:4px;margin:8px 0">
+<button id="modeHotCold" class="on" onclick="LN.setArrowMode('HOT_COLD')">ТЕПЛО/ХОЛОД</button>
+<button id="modeScan360" onclick="LN.setArrowMode('SCAN_360')">СКАН 360°</button>
+<button id="modeAuto" onclick="LN.setArrowMode('AUTO')">АВТО (эксперим.)</button>
+</div>
+<!-- Map layer toggle buttons -->
+<div class="row" id="layerButtonsRow" style="gap:4px;margin:8px 0">
+<button id="btnLayerTrail" class="on" onclick="LN.toggleLayer('trail')">ТРЕК: ВКЛ</button>
+<button id="btnLayerRegion" class="on" onclick="LN.toggleLayer('region')">ЗОНА SPATIAL: ВКЛ</button>
+<button id="btnLayerRays" onclick="LN.toggleLayer('rays')">ЛУЧИ: ВЫКЛ</button>
+</div>
+<div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
 <section class="box"><h3>03 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
 <!-- Задача A: бейдж потери связи с маяком. Жёлтый «МАЯК МОЛЧИТ N с» (warn) /
      красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ» (lost). Заполняется bridge.js
@@ -97,11 +116,14 @@ var TRAIL_MAX_PTS=250;  /* D1/T4: лимит точек */
 var TRAIL_MAX_MS=30*60*1000; /* D1/T4: лимит возраста по времени */
 /* D1: добавить мировую точку трека. ВЫЗЫВАТЬ только при A!=null (нужен toXY
    для порога записи и телепорт-гейта). Возвращает true, если точка добавлена. */
-function trailPush(la,lon){
+/* Block C: уровень S (дБм),associated с последней точкой трека. Пишет bridge.js
+   из NavState (rssiFast, fallback rawS); drawMap красит сегменты по нему —
+   тепловой трек показывает, ГДЕ сигнал был сильнее. null — нет замера. */
+function trailPush(la,lon,sDb){
   var now=Date.now(),q=toXY(la,lon),l=trail[trail.length-1];
   /* Первая точка после холодного старта (trail пуст) — пишем БЕЗ телепорт-гейта:
      сравнивать не с чем. */
-  if(!l){trail.push({lat:la,lon:lon,tsMs:now});return true}
+  if(!l){trail.push({lat:la,lon:lon,tsMs:now,s:sDb});return true}
   var d=Math.hypot(q[0]-toXY(l.lat,l.lon)[0],q[1]-toXY(l.lat,l.lon)[1]);
   /* Дедуп: слияние с последней точкой при шаге ≤ 8 м (штатный порог записи). */
   if(d<=8)return false;
@@ -110,7 +132,10 @@ function trailPush(la,lon){
      фантомный сегмент). Пишем с маркером brk — рисующий оборвёт сегмент (moveTo)
      и продолжит с честной новой позиции. */
   var brk=d>=TRAIL_GAP_M;
-  trail.push({lat:la,lon:lon,tsMs:now,brk:brk});
+  /* Block C: sDb — уровень S в момент ЗАМЕРА точки (тепловой трек).
+     undefined (старые вызовы setOwn/симулятор) → null: точка красится
+     нейтральным цветом, а не «последним известным» уровнем. */
+  trail.push({lat:la,lon:lon,tsMs:now,brk:brk,s:(sDb==null?null:sDb)});
   /* Т4: обрезка по количеству и по возрасту (хвост — самое старое). */
   while(trail.length>TRAIL_MAX_PTS)trail.shift();
   while(trail.length>1&&now-trail[0].tsMs>TRAIL_MAX_MS)trail.shift();
@@ -844,7 +869,9 @@ function drawMap(){
      заливка + контур + подпись «ОБЛАСТЬ МАЯКА ±N м (source)». Источник — только
      нативный писатель LN._region (bridge.js setRegion); для source=gps это круг σ.
      При mirror — «ЗЕРКАЛО: 2 гипотезы»; при linkLost — «по старым замерам, N с». */
-  var rg=window.LN&&LN._region;
+  /* Block C: гейт слоя «Зона Spatial» — переключатель в панели 04 (bridge.js
+     LN._layerRegion). По умолчанию включена. */
+  var rg=(window.LN&&window.LN._layerRegion===false)?null:(window.LN&&LN._region);
   if(rg&&rg.lat!=null&&rg.lon!=null){var rq=toXY(rg.lat,rg.lon),raz=(rg.azimuth!=null&&isFinite(rg.azimuth))?rg.azimuth*Math.PI/180:0,rsa=Math.sin(raz),rca=Math.cos(raz),RK=48,rp=[];
     for(var ri=0;ri<=RK;ri++){var rt=ri/RK*TAU,rct=Math.cos(rt),rst=Math.sin(rt);
       var ex = rq[0]+rg.semiMajor*rsa*rct+rg.semiMinor*rca*rst, ey = rq[1]+rg.semiMajor*rca*rct-rg.semiMinor*rsa*rst;
@@ -854,6 +881,27 @@ function drawMap(){
     var rlp=G(rq[0],rq[1],30);mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=3*dpr;mx.strokeStyle='#0b0d0a';
     var rlabel='ОБЛАСТЬ МАЯКА ±'+Math.round(rg.semiMajor)+' м ('+(rg.source||'?')+')'+(rg.mirror?' · ЗЕРКАЛО: 2 гипотезы':'')+((window.LN&&LN.linkLost&&rg.ageS!=null)?' · по старым замерам, '+Math.round(rg.ageS)+' с':'');
     mx.strokeText(rlabel,rlp[0],rlp[1]);mx.fillStyle='#2de05f';mx.fillText(rlabel,rlp[0],rlp[1]);}
+  /* Block C: слой «Лучи» (RayFix) — по умолчанию ВЫКЛЮЧЕН (вырожденные лучи
+     чаще врали, чем помогали: полевой провал spatial в 30 м при маяке в
+     1466 м). Переключатель LN._layerRays (bridge.js, панель 04). Каждый луч —
+     от точки замера вдоль азимута на пересечение с точкой оценки. */
+  var rlys=window.LN&&LN._layerRays?window.LN._rays:null;
+  if(rlys&&rlys.length){var rsol=window.LN&&LN._rayFixPt;
+    mx.strokeStyle='#ff8c00';mx.lineWidth=2*dpr;mx.setLineDash([6*dpr,5*dpr]);
+    rlys.forEach(function(r){
+      if(r.lat==null)return;var rq2=toXY(r.lat,r.lon),rb=r.brg*Math.PI/180;
+      /* Длина луча фиксирована (300 м) — реального пересечения native не
+         знает, а длинный луч до горизонта рисовал бы фантомную геометрию. */
+      var re=G(rq2[0]+Math.sin(rb)*300,rq2[1]+Math.cos(rb)*300,4);
+      var rstar=G(rq2[0],rq2[1],4);
+      mx.beginPath();mx.moveTo(rstar[0],rstar[1]);mx.lineTo(re[0],re[1]);mx.stroke();
+      mx.fillStyle='#ff8c00';mx.beginPath();mx.arc(rstar[0],rstar[1],4*dpr,0,TAU);mx.fill();
+    });
+    mx.setLineDash([]);
+    if(rsol&&rsol.lat!=null){var rq3=toXY(rsol.lat,rsol.lon),rp3=G(rq3[0],rq3[1],8);
+      mx.strokeStyle='#ffd400';mx.lineWidth=3*dpr;mx.beginPath();
+      mx.moveTo(rp3[0]-9*dpr,rp3[1]);mx.lineTo(rp3[0]+9*dpr,rp3[1]);
+      mx.moveTo(rp3[0],rp3[1]-9*dpr);mx.lineTo(rp3[0],rp3[1]+9*dpr);mx.stroke();}}
   /* Задача B: линия «КУДА ИДТИ» — от своей позиции вдоль walkBearing на walkDist,
      со стрелкой и подписью «ИДИТЕ ~N м». Данные — LN._walk (нативный писатель). */
   var wk=window.LN&&LN._walk;
@@ -872,23 +920,46 @@ function drawMap(){
      с moveTo). Никаких фантомных лучей к углам кадра.
      D1/T3: brk=true (телепорт-гейт при записи) — разрыв сегмента (moveTo). */
   var trHl=window.LN&&LN.linkLost;
-  mx.strokeStyle=trHl?'#9fc6ff':'#4a7fd8';mx.lineWidth=(trHl?5:3)*dpr;
+  /* Block C: ТЕПЛОВОЙ ТРЕК — каждый сегмент красится своим цветом по уровню S
+     в его КОНЦЕ (−115 дБм красный → −85 жёлтый → −50 ярко-зелёный, см.
+     LN.heatColor в bridge.js). Раньше трек был одноцветным: «где сигнал был
+     сильнее» на карте не читалось вовсе, а это и есть подсказка поиска.
+     При linkLost — пунктир (подсказка возврата), цвет сохраняется.
+     Гейт LN._layerTrail (переключатель в панели 04). */
+  if(!window.LN||window.LN._layerTrail!==false){
+  mx.lineWidth=(trHl?5:3)*dpr;
   if(trHl)mx.setLineDash([10*dpr,7*dpr]);
-  mx.beginPath();
   var trOpen=false; /* открыт ли текущий сегмент (после moveTo был lineTo) */
+  var trPrev=null,trBest=null; /* точка МАКС S — на ней рисуем метку */
   trail.forEach(function(t){
-    if(t.brk)trOpen=false; /* явный разрыв сегмента (телепорт-гейт записи) */
+    if(t.brk){trOpen=false;trPrev=null}
     var q=toXY(t.lat,t.lon);
     /* hAt() клампит индексы сетки, поэтому для точки ВНЕ участка он вернул бы
        высоту КРАЯ (валидное число) — точку нельзя рисовать через hAt, иначе
        вернём клампинг. inBounds=false → обрыв сегмента (T2). */
     var inB=Math.abs(q[0])<=R&&Math.abs(q[1])<=R;
-    if(!inB){trOpen=false;return} /* за участком — обрыв, НЕ кламп */
+    if(!inB){trOpen=false;trPrev=null;return} /* за участком — обрыв, НЕ кламп */
     var p=P(q[0],q[1],hAt(q[0],q[1])+2);
-    if(trOpen)mx.lineTo(p[0],p[1]);else{mx.moveTo(p[0],p[1]);trOpen=true}
+    if(trPrev){
+      /* Цвет сегмента — по уровню в его конце (t.s); нет замера → нейтральный. */
+      mx.strokeStyle=(window.LN&&LN.heatColor)?LN.heatColor(t.s):'#4a7fd8';
+      mx.beginPath();mx.moveTo(trPrev[0],trPrev[1]);mx.lineTo(p[0],p[1]);mx.stroke();
+    }
+    if(t.s!=null&&(trBest==null||t.s>trBest.s))trBest={s:t.s,p:p};
+    trPrev=p;
   });
-  mx.stroke();
+  /* Метка МАКС S: где уровень был выше всего — главная подсказка теплового
+     трека (цель ищут там, где сигнал максимален, а не там, где стоят). */
+  if(trBest){
+    mx.textAlign='center';mx.font='bold '+(11*dpr)+'px monospace';mx.lineWidth=4*dpr;
+    mx.strokeStyle='#0b0d0a';
+    var mxl='МАКС S ('+Math.round(trBest.s)+' дБм)';
+    mx.strokeText(mxl,trBest.p[0],trBest.p[1]-12*dpr);
+    mx.fillStyle='#3cff5a';mx.fillText(mxl,trBest.p[0],trBest.p[1]-12*dpr);
+    mx.fillStyle='#3cff5a';mx.beginPath();mx.arc(trBest.p[0],trBest.p[1],5*dpr,0,TAU);mx.fill();
+  }
   mx.setLineDash([]);
+  }
   var m0=G(me.x,me.y,3),hr=heading*Math.PI/180,m1=G(me.x+Math.sin(hr)*90,me.y+Math.cos(hr)*90,3);
   mx.strokeStyle='rgba(66,133,244,.6)';mx.lineWidth=6*dpr;mx.beginPath();mx.moveTo(m0[0],m0[1]);mx.lineTo(m1[0],m1[1]);mx.stroke();
   mx.fillStyle='#4a7fd8';mx.strokeStyle='#9db7ee';mx.lineWidth=3*dpr;mx.beginPath();mx.arc(m0[0],m0[1],8*dpr,0,TAU);mx.fill();mx.stroke();
@@ -956,6 +1027,12 @@ window.LN={
      при tgt!=null не вмешиваемся — цель выбирает setTarget.
      ensureAreaAround закрыта в inline-IIFE — это единственная точка доступа
      для bridge.js; логику setOwn/setTarget не трогаем. */
+  /* Block C: точка трека С УРОВНЕМ S (тепловой трек). Пишется bridge.js на
+     свежем пакете маяка: цвет сегмента — уровень в этой точке. Позиция при
+     этом НЕ меняется (её ведёт setOwn): пакет маяка не есть фикс телефона —
+     порог записи (8 м) и телепорт-гейт (100 м) внутри trailPush сами решат,
+     новая ли это точка. При !A точка не пишется (toXY без A дал бы [0,0]). */
+  pushTrailPoint:function(sDb){if(A&&me.lat!=null)trailPush(me.lat,me.lon,sDb)},
   reloadArea:function(){if(me.lat!=null&&!tgt)ensureAreaAround(me.lat,me.lon,true)},
   /* FORCE-перезагрузка участка ПОД Точкой (для bridge.js при приходе PORT).
      В отличие от reloadArea НЕ проверяет areaLoading: инкрементит loadSeq

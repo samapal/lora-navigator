@@ -87,6 +87,7 @@ data class OwnFix(
     val accuracyM: Float,
     val speedMps: Float,
     val tsMs: Long,
+    val courseDeg: Float? = null,
 )
 
 /** Режимы машины состояний пеленга (по TZ: COLD → GO_TO → GRADIENT → CLOSE → FOUND). */
@@ -321,6 +322,16 @@ data class NavState(
     /** Длина шага «куда идти», м; null — оценки нет. */
     val walkDistM: Double? = null,
 
+    /** Block B: быстрый уровень S (медиана 5 пакетов, дБм); null — окна нет. */
+    val rssiFastDb: Double? = null,
+
+    /** Block C: состояние Hot/Cold (APPROACH/RECEDE/FLAT); null — не активен. */
+    val hotColdState: String? = null,
+    /** Block C: Δ уровня Hot/Cold (curr−prev медиана), дБ; null — нет. */
+    val hotColdDeltaDb: Double? = null,
+    /** Block C: лучи RayFix для слоя карты «Лучи» (пусто — лучей нет). */
+    val rayFixRays: List<RayFix.Ray> = emptyList(),
+
     // ── ARROW_TRACE: полевая отладка писателя стрелки (24.12) ────────────────
     /**
      * Последние строки ARROW_TRACE (≤ 10, свежие в конце): кто вёл стрелку
@@ -328,4 +339,10 @@ data class NavState(
      * Показываются в UI по долгому тапу на компас — без adb в поле.
      */
     val arrowTrace: List<String> = emptyList(),
+
+    /** Explicit arrow mode selector. */
+    val arrowMode: String = "HOT_COLD",
+
+    /** True if GNSS is frozen and coordinates are not updating. */
+    val ownFrozen: Boolean = false,
 )

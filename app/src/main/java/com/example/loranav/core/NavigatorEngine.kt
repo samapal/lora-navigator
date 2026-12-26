@@ -19,6 +19,22 @@ class NavigatorEngine {
     var calibration = RssiCalibration()
 
     val odometer = Odometer()
+
+    /** Block C: Hot/Cold tracker для blind-режима. */
+    val hotColdTracker = HotColdTracker()
+
+    /** Explicit arrow mode selector. */
+    enum class ArrowMode { HOT_COLD, SCAN_360, AUTO }
+    var arrowMode: ArrowMode = ArrowMode.HOT_COLD
+        private set
+
+    /** True if GNSS is frozen and coordinates are not updating. */
+    var ownFrozen: Boolean = false
+        private set
+
+    private var ownFixHistory = mutableListOf<OwnFix>()
+    private var lastStreakSampleMs: Long = 0L
+
     /**
      * Скан «тело-экран»: СВОБОДНЫЙ оборот (opportunistic binning) + пеленг
      * из взвешенного МНК-фита косинусоиды по всему кругу (см. [Scan360]).
@@ -29,7 +45,7 @@ class NavigatorEngine {
     private var scan = Scan360(
         Scan360.Config(
             sectorDeg = 45.0,
-            minSamplesPerBin = 2,
+            minSamplesPerBin = 3,
             saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
             // T1.4: боевая компенсация задержки rx: T_air(LONG_FAST)/2 ≈ 290 мс
             // + BLE-доставка 100–200 мс ≈ 550 мс. Дефолт Config = 0 (тесты).
@@ -235,7 +251,14 @@ class NavigatorEngine {
     /** Окно медианы перед EMA: одиночные всплески RSSI (насыщение, multipath) режутся. */
     private val rawWindow = ArrayDeque<Double>()
 
+    /** Block B: быстрый уровень S (медиана последних 5 пакетов) для FSM-порогов. */
+    private val rawSWindow = ArrayDeque<Double>()
+
     private var smoothedRssi: Double? = null
+
+    /** Block B: медиана последних 5 пакетов (null — окна нет). */
+    private fun fastSignalDb(): Double? =
+        if (rawSWindow.isEmpty()) null else rawSWindow.sorted()[rawSWindow.size / 2]
 
     /**
      * Момент приёма позиции маяка (принятой beacon.accept), мс; 0 — не принималась.
@@ -392,6 +415,28 @@ class NavigatorEngine {
     private var wedgeBearing: Double? = null
     private var wedgeBearingAtMs: Long = 0L
 
+    /** Block B: серия «CLOSE покинут» (пакеты < closeExit) — dwell против выброса. */
+    private var closeExitStreak = 0
+
+    /** Block B: серия пакетов ≥ FOUND_RSSI_DBM подряд — «blind FOUND» без GPS. */
+    private var foundRssiStreak = 0
+
+    /** Block B: момент смены режима (wall-clock мс) — для лога «mode: …». */
+    private var modeSinceMs = 0L
+
+    /**
+     * Block C: Hot/Cold-арбитраж ведёт стрелку в этом тике (blind-режим, не
+     * FOUND, скан не RUNNING). Читается [recompute] для публикации стрелки
+     * БЕЗ фолбэка на градиент: FLAT обязан действительно скрыть стрелку.
+     */
+    private var hotColdArrowActive = false
+
+    /** Block C: Hot/Cold-состояние для NavState/UI (null — arbitration не активен). */
+    private var hotColdStateForUi: String? = null
+
+    /** Block C: Δ уровня Hot/Cold (curr−prev медиана), дБ; null — нет. */
+    private var hotColdDeltaForUi: Double? = null
+
     /** Scan360 DONE hygiene: pre-scan bearing/source snapshot for revert on low gate. */
     private var preScanBearing: Double? = null
     private var preScanBearingSource: String? = null
@@ -496,6 +541,13 @@ class NavigatorEngine {
 
     /** R7: причина последнего Δ-отклонения цели (null — не отклонялась). */
     val diagDeltaRejectReason: String? get() = beacon.lastRejectReason
+
+    /**
+     * Block C: снимок лучей RayFix для слоя карты («Лучи», по умолчанию
+     * выключен): точка замера + азимут. Пусто — лучей нет.
+     */
+    @Suppress("unused") // читается из MainActivity.navJson (слой карты)
+    val rayFixRays: List<RayFix.Ray> get() = rayFix.snapshot()
 
     /** Добавить луч напрямую (тесты: вырожденный/полный rayFix). */
     fun addDebugRay(ray: RayFix.Ray) {
@@ -785,6 +837,13 @@ class NavigatorEngine {
     /** Идёт ли сейчас прогон скана (для ускоренного пинга в сервисе). */
     val scanRunning: Boolean get() = scan.phase == Scan360.Phase.RUNNING
 
+    /** Block C: курс own-фикса (bearing), null — нет или низкая скорость. */
+    var ownCourseDeg: Double? = null
+        private set
+
+    /** Block C: предыдущий фикс для вычисления курса при отсутствии bearing. */
+    private var prevCourseFix: OwnFix? = null
+
     fun onOwnFix(f: OwnFix) {
         lastOwnFixMs = System.currentTimeMillis()
         // Фикс без GNSS-фиксации (точность > 150 м — cell/Wi-Fi в помещении):
@@ -796,6 +855,42 @@ class NavigatorEngine {
         ownCoarse = null
         // Fix 5: reset acc-gate rate-limit when accuracy recovers.
         if (f.accuracyM <= 35.0f) accGateLogged = false
+
+        // GNSS frozen detection logic
+        ownFixHistory.add(f)
+        if (ownFixHistory.size > 10) ownFixHistory.removeAt(0) // keep only last 10
+
+        if (ownFixHistory.size >= 3) {
+            val oldest = ownFixHistory.first()
+            val newest = ownFixHistory.last()
+            val spanMs = newest.tsMs - oldest.tsMs
+            if (spanMs > 20_000L) {
+                var maxDist = 0.0
+                for (i in ownFixHistory.indices) {
+                    for (j in i + 1 until ownFixHistory.size) {
+                        val d = Geo.distance(
+                            ownFixHistory[i].lat, ownFixHistory[i].lon,
+                            ownFixHistory[j].lat, ownFixHistory[j].lon
+                        )
+                        if (d > maxDist) maxDist = d
+                    }
+                }
+                if (maxDist < 3.0) {
+                    ownFrozen = true
+                } else {
+                    ownFrozen = false
+                    ownFixHistory.clear() // reset history if moved
+                }
+            }
+        }
+        // Reset ownFrozen if a new fix moves > 5.0 m away
+        if (own != null) {
+            val d = Geo.distance(own!!.lat, own!!.lon, f.lat, f.lon)
+            if (d > 5.0) {
+                ownFrozen = false
+                ownFixHistory.clear()
+            }
+        }
         /* T1.3 (порядок важен): сначала сброс пассивного окна по ушедшему фиксу
            (механика T3, честный note), ПОТОМ якорь тянется за новым фиксом.
            noteWindowPosition перетягивает якорь только дальше ANCHOR_SNAP_M,
@@ -831,6 +926,17 @@ class NavigatorEngine {
             originLon = f.lon
         }
         odometer.add(f.lat, f.lon, f.accuracyM, f.speedMps, f.tsMs)
+
+        // Block C: курс own-фикса.
+        ownCourseDeg = f.courseDeg?.toDouble()
+        if (ownCourseDeg == null) {
+            val p = prevCourseFix
+            if (p != null && p.accuracyM <= 20f && f.accuracyM <= 20f) {
+                val d = Geo.distance(p.lat, p.lon, f.lat, f.lon)
+                if (d >= 5.0) ownCourseDeg = Geo.bearing(p.lat, p.lon, f.lat, f.lon)
+            }
+        }
+        if (f.accuracyM <= 20f) prevCourseFix = f
     }
 
     /** Сброс при смене выбранного узла. */
@@ -848,8 +954,15 @@ class NavigatorEngine {
         lastSpatialFixMs = 0L
         smoothedRssi = null
         rawWindow.clear()
+        rawSWindow.clear()
+        closeExitStreak = 0
+        foundRssiStreak = 0
+        modeSinceMs = 0L
         lastRawS = null
         lastSnr = null
+        ownFrozen = false
+        ownFixHistory.clear()
+        lastStreakSampleMs = 0L
         // Задача A: состояние линка сбрасывается сменой маяка.
         rawS = null
         rawSAtMs = 0L
@@ -865,6 +978,8 @@ class NavigatorEngine {
         deltaFailStreak = 0
         wedgeBearing = null
         wedgeBearingAtMs = 0L
+        ownCourseDeg = null
+        prevCourseFix = null
         /* T3.3: другой маяк — другая картина пеленгов, накопленное расхождение
            к нему отношения не имеет. Однотап-сбор тоже сбрасываем: калибровка
            «в 10 м от МАЯКА» после смены узла измеряла старый маяк. */
@@ -896,6 +1011,11 @@ class NavigatorEngine {
         lastDirectRssi = Double.NaN
         lastDirectSnr = Double.NaN
         lastSampleRejectReason = null
+        // Block C: hot/cold — другой маяк, другой профиль уровня.
+        hotColdTracker.reset()
+        hotColdArrowActive = false
+        hotColdStateForUi = null
+        hotColdDeltaForUi = null
         // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
         encryptedFromTarget = 0
         // Смена маяка = другая картина круга: пассивное окно чистое.
@@ -936,6 +1056,16 @@ class NavigatorEngine {
             blindEstDistanceM = null
             blindNote = ""
         }
+    }
+
+    /** Set the explicit arrow mode (HOT_COLD, SCAN_360, AUTO). */
+    fun setArrowMode(mode: ArrowMode) {
+        arrowMode = mode
+        // Reset hot/cold tracker on mode change
+        hotColdTracker.reset()
+        hotColdArrowActive = false
+        hotColdStateForUi = null
+        hotColdDeltaForUi = null
     }
 
     /** Последний завершённый скан добавлен в трекер лучей; пересчитываем оценку. */
@@ -1166,14 +1296,14 @@ class NavigatorEngine {
            T3.1: качество замера (точность GNSS, |ω| курса, SNR) — SpatialLog
            децимирует по ключу (клетка × сектор курса) и оставляет в нём
            ЛУЧШИЕ записи, а SpatialLocator строит из них веса 1/σ². */
-        if (sampleRejectReason == null && !accGateBlocked) {
+        if (sampleRejectReason == null && !accGateBlocked && !ownFrozen) {
             own?.let { o3 ->
                 spatialLog.add(
                     SpatialLog.Entry(
                         tMs = nowMs,
                         lat = o3.lat,
                         lon = o3.lon,
-                        headingDeg = headingDeg,
+                        headingDeg = if (compassUntrusted) null else headingDeg,
                         sDb = sTrue,
                         accuracyM = o3.accuracyM,
                         omegaDegPerSec = abs(scan.logOmegaAt(nowMs) ?: 0.0),
@@ -1197,6 +1327,9 @@ class NavigatorEngine {
             }
             // EMA по ВРЕМЕНИ: α = 1 − exp(−Δt/τ) вместо поштучной 0.35.
             smoothedRssi = smoother.step(median, nowMs)
+            // Block B: быстрый уровень для FSM (медиана 5 пакетов, без EMA).
+            rawSWindow.addLast(sTrue)
+            while (rawSWindow.size > 5) rawSWindow.removeFirst()
         }
         /* T1.5: окно тренда пополняется ЗДЕСЬ — один раз на пакет, а не на
            каждый вызов state()/rssiTrend() (pushUiState зовётся на каждом
@@ -1312,7 +1445,7 @@ class NavigatorEngine {
                 // из самой ходьбы, без ручного СКАН). Малый вес 0.3: градиент
                 // шумнее скана; рейт-лимит 30 с — один луч на отрезок пути,
                 // иначе лучи из одной точки вырождают пересечение.
-                val g = if (!accGateBlocked) gradient.estimate(calibration.sigmaR, nowMs) else null
+                val g = if (!accGateBlocked && !ownFrozen) gradient.estimate(calibration.sigmaR, nowMs) else null
                 if (g != null && g.reliable && nowMs - lastGradientRayMs > GRADIENT_RAY_INTERVAL_MS) {
                     lastGradientRayMs = nowMs
                     /* T2.3: честный вес градиент-луча вместо фиксированных 0.3:
@@ -1335,6 +1468,12 @@ class NavigatorEngine {
                 }
             }
         }
+
+        // Block C: feed HotColdTracker when hops == 0, sample accepted, !accGateBlocked.
+        if (s.hops == 0 && sampleRejectReason == null && !accGateBlocked) {
+            hotColdTracker.feed(nowMs, sTrue)
+        }
+
         recompute(nowMs)
     }
 
@@ -1670,8 +1809,16 @@ class NavigatorEngine {
                     smoothedRssi = null
                     smoother.reset()
                     rawWindow.clear()
+                    rawSWindow.clear()
+                    closeExitStreak = 0
+                    foundRssiStreak = 0
                     rssiHistory.clear()
                     lastSnr = null
+                    /* Block C: уровень маяка пропал — hot/cold-профиль больше
+                       не про что сравнивать; окно трекера чистим. */
+                    hotColdTracker.reset()
+                    hotColdStateForUi = null
+                    hotColdDeltaForUi = null
                     Log.w(TAG, "link: LOST — прямых пакетов нет ${ageMs / 1000} с")
                 }
             }
@@ -1733,10 +1880,22 @@ class NavigatorEngine {
         // Гистерезис на порогах CLOSE/FOUND: без него шумящий RSSI на столе
         // дёргает advice и режим туда-сюда каждые пару пакетов.
         val prevMode = mode
-        val inCloseZone = prevMode == NavMode.CLOSE || prevMode == NavMode.FOUND
-        val closeThreshold =
-            if (inCloseZone) RssiCalibration.CLOSE_DBM + CLOSE_HYSTERESIS_DB
-            else RssiCalibration.CLOSE_DBM
+        val inClose = prevMode == NavMode.CLOSE || prevMode == NavMode.FOUND
+        val closeEnter = RssiCalibration.CLOSE_DBM
+        val closeExit = RssiCalibration.CLOSE_DBM - CLOSE_HYSTERESIS_DB
+        val sFast = fastSignalDb()
+        val gpsFound = dist != null && dist < 15.0 &&
+            (sFast ?: Double.NEGATIVE_INFINITY) >= RssiCalibration.SATURATION_DBM - 5.0
+        // Per-packet streak logic
+        val isNewPacket = rawSAtMs > 0L && rawSAtMs != lastStreakSampleMs
+        if (isNewPacket) {
+            lastStreakSampleMs = rawSAtMs
+            if (sFast != null && sFast >= FOUND_RSSI_DBM) foundRssiStreak++ else foundRssiStreak = 0
+            if (inClose && sFast != null && sFast < closeExit) closeExitStreak++ else closeExitStreak = 0
+        }
+        val blindFound = foundRssiStreak >= FOUND_RSSI_STREAK
+        val closeCandidate = sFast != null && sFast >= (if (inClose) closeExit else closeEnter)
+        val leaveClose = inClose && closeExitStreak >= CLOSE_EXIT_STREAK
         /* G2/G4/T3.3/R3: блокировка GO_TO.
            - FIELD_FIT: Δ-серия × DELTA_FAIL_MAX при ЛЮБОМ age (H1-фикс: убран
              age>60 гейт — он вечно обходил last-known координаты маяка без
@@ -1749,12 +1908,16 @@ class NavigatorEngine {
                 (beacon.currentFix(nowMs)?.ageS ?: 0.0) > 60.0
             )
         mode = when {
-            // SX1262 насыщается около -40 дБм: цель рядом, дистанция по сигналу meaningless
-            dist != null && dist < 15.0 && sm != null && sm >= RssiCalibration.SATURATION_DBM - 5.0 -> NavMode.FOUND
+            gpsFound || blindFound -> NavMode.FOUND
             fix != null && fix.sigmaM <= GO_TO_SIGMA_M && !goToBlocked -> NavMode.GO_TO
-            sm != null && sm >= closeThreshold -> NavMode.CLOSE
+            closeCandidate && !leaveClose -> NavMode.CLOSE
+            inClose && !leaveClose -> NavMode.CLOSE
             fix != null && fix.sigmaM <= 400.0 -> NavMode.GRADIENT
             else -> NavMode.COLD
+        }
+        if (mode != prevMode) {
+            modeSinceMs = nowMs
+            Log.w(TAG, "mode: $prevMode→$mode sFast=$sFast sm=$sm dist=$dist foundStreak=$foundRssiStreak closeExit=$closeExitStreak")
         }
 
         // Пеленг: сырое направление от текущего источника — единый писатель
@@ -1788,7 +1951,15 @@ class NavigatorEngine {
         // получает уже слитое значение, а трейсу нужны раздельные).
         lastRawNav = rawBearing
         lastRawBlind = blindRaw
-        publishBearing(blindRaw ?: rawBearing, nowMs)
+        /* Block C: Hot/Cold — стрелка идёт ПРЯМО от blindRaw с подписью
+           источника "hotcold", БЕЗ фолбэка на rawBearing (computeBearing):
+           иначе FLAT (blindRaw = null) тихо откатывался бы на градиент и
+           «РОВНО» рисовало бы стрелку, противореча advice. */
+        if (hotColdArrowActive) {
+            publishBearing(blindRaw, nowMs, sourceOverride = "hotcold")
+        } else {
+            publishBearing(blindRaw ?: rawBearing, nowMs)
+        }
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
 
@@ -1929,7 +2100,7 @@ class NavigatorEngine {
      *    круговой EMA α = [BEARING_EMA_ALPHA] c slew-limit ≥30°/с
      *    (разворот не отстаёт >1 с).
      */
-    private fun publishBearing(raw: Double?, nowMs: Long) {
+    private fun publishBearing(raw: Double?, nowMs: Long, sourceOverride: String? = null) {
         if (scan.phase == Scan360.Phase.RUNNING) {
             bearing = scanPrompt?.targetDeg
             bearingSmooth = bearing
@@ -1939,6 +2110,14 @@ class NavigatorEngine {
             return
         }
         if (raw == null) {
+            // Immediate hide on FLAT for hotcold source
+            if (sourceOverride == "hotcold") {
+                bearing = null
+                bearingSmooth = null
+                bearingSource = null
+                sourceStreak = 0
+                return
+            }
             /* Задача A: при потере связи стрелка не имеет права держать
                старый RF-источник — нет оценки → bearing = null. Стрелка
                ВСЕГДА только на маяк, НИКОГДА на точку контакта/трек. */
@@ -1947,7 +2126,8 @@ class NavigatorEngine {
                 bearingSmooth = null
                 bearingSource = null
                 sourceStreak = 0
-            } else if (bearingSource == "blind" && nowMs - lastRealBlindMs > 45_000L) {
+            } else if ((bearingSource == "blind" || bearingSource == "hotcold") &&
+                nowMs - lastRealBlindMs > 45_000L) {
                 /* Stale-arrow guard: blind bearing hasn't been real for 45 s —
                    clear so the UI doesn't show a synthetic zig-zag direction. */
                 bearing = null
@@ -1965,7 +2145,7 @@ class NavigatorEngine {
         }
         // Источник: слепой арбитраж переопределяет computeBearing — если
         // blindRaw отличается от rawBearing, ведёт blind-арбитр.
-        val source = if (blindArrowActive) "blind" else "nav"
+        val source = sourceOverride ?: if (blindArrowActive) "blind" else "nav"
         /* Задача A: при потере связи запрещены ВСЕ живые RF-источники
            (скан, градиент, blind-совет), но РАЗРЕШЕНЫ координатные оценки
            (GPS маяка, RayFix, SpatialLocator). computeBearing уже делает
@@ -2139,6 +2319,69 @@ class NavigatorEngine {
         blindEstDistanceM = rec.estDistanceM
         // Не затираем честный «passive reset» нотис общей фразой recommend.
         if (!blindNote.startsWith("модель круга сброшена")) blindNote = rec.note
+
+        /* Block C: Hot/Cold guidance — ЕДИНСТВЕННЫЙ писатель стрелки в blind-режиме:
+           ни SpatialLocator, ни GradientTracker, ни RayFix, ни пассивный Scan360
+           её НЕ подменяют. Стрелка идёт строго от HotColdTracker + headingDeg:
+             APPROACH → headingDeg; RECEDE → headingDeg + 180°; FLAT (или headingDeg == null) →
+             стрелки нет вовсе (recompute() не даёт фолбэка на градиент). */
+        hotColdArrowActive = false
+        /* Гейт «данные ЕСТЬ»: HotColdTracker считает Δ только по ДВУМЯ
+           заполненным окнам по 25 м (≥2 замера в каждом). До этого deltaDb = null
+           и состояние — дефолтный FLAT, который НЕ означает «уровень ровный»:
+           это «данных ещё нет». Прерогатива «vedёт hot/cold» без данных бы
+           потухла в первые ~50 м ходьбы и убила бы все остальные источники
+           стрелки (скан/лучи/градиент) ровно на старте поиска. */
+        val hotColdHasData = hotColdTracker.deltaDb != null
+        if (blindActive && mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING &&
+            hotColdHasData
+        ) {
+            val hcState = hotColdTracker.state
+            val hcDelta = hotColdTracker.deltaDb
+            val heading = headingDeg
+            hotColdStateForUi = hcState.name
+            hotColdDeltaForUi = hcDelta
+
+            when (hcState) {
+                HotColdTracker.State.APPROACH -> {
+                    if (heading != null && !compassUntrusted) {
+                        blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — идите прямо"
+                        blindArrowActive = true
+                        hotColdArrowActive = true
+                        lastRealBlindMs = nowMs
+                        return heading
+                    }
+                    /* Курса нет — стрелку не ведём. */
+                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                    blindArrowActive = false
+                    hotColdArrowActive = true
+                    return null
+                }
+                HotColdTracker.State.RECEDE -> {
+                    if (heading != null && !compassUntrusted) {
+                        blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — развернитесь"
+                        blindArrowActive = true
+                        hotColdArrowActive = true
+                        lastRealBlindMs = nowMs
+                        return (heading + 180.0) % 360.0
+                    }
+                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                    blindArrowActive = false
+                    hotColdArrowActive = true
+                    return null
+                }
+                HotColdTracker.State.FLAT -> {
+                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                    blindArrowActive = false
+                    hotColdArrowActive = true
+                    return null
+                }
+            }
+        } else {
+            hotColdStateForUi = null
+            hotColdDeltaForUi = null
+        }
+
         // Приоритет слепых направлений: живой пик/модель скана > оценка
         // пересечения лучей > градиент. FOUND (цель рядом) — стрелку не ведём.
         /* Идёт Скан-360°: стрелку держит computeBearing (целевой бин) —
@@ -2480,7 +2723,12 @@ class NavigatorEngine {
             }
         }
         walkBearingDeg = bearing
+        /* Block C: когда стрелкой правит Hot/Cold — шаг ЖЁСТКО 25 м (ширина
+           окна трекера): adviseM пространственной оценки здесь был бы чужим
+           масштабом, а пользователь получает «ИДИТЕ ~25 м» ровно на столько,
+           сколько нужно, чтобы следующий сдвиг окна стал измеримым. */
         walkDistM = when {
+            bearingSource == "hotcold" || hotColdArrowActive -> 25.0
             mode == NavMode.GO_TO -> dist
             navRegion != null && navRegion!!.source == "spatial" ->
                 spatialFix?.adviceM?.takeIf { it > 0.0 }
@@ -2592,7 +2840,8 @@ class NavigatorEngine {
                 "стрелка ведёт по сигналу, не по координатам]"
         } ?: ""
         if (mode == NavMode.FOUND) {
-            return "ЦЕЛЬ ОБНАРУЖЕНА — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote"
+            val sf = fastSignalDb()
+            return "ЦЕЛЬ РЯДОМ (S≈${sf?.let { "%.0f".format(it) } ?: "—"} дБм) — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote"
         }
         /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
            GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
@@ -2704,6 +2953,12 @@ class NavigatorEngine {
             Scan360.Phase.DONE -> scan.result?.let { r -> gateHint(r) } ?: ""
             else -> ""
         }
+        /* C8: тень тела делает φ неоднозначным (монета 50/50 с φ+180°) —
+           пользователь обязан знать, что ось тела не определена, иначе
+           идёт в другую сторону от цели с одинаковой уверенностью. */
+        val shadowHint = if (scan.result?.shadowSuspect == true) {
+            " [ось тела: пеленг неоднозначен ±180°]"
+        } else ""
         /* Пассивная «живая модель круга»: статус накопления бинов виден
            всегда (и при NEEDS_SCAN, и при FOLLOW_BEARING) — пользователь
            понимает, что сбор идёт сам, без СКАН 360. */
@@ -2717,7 +2972,7 @@ class NavigatorEngine {
                     "направление уточняется по мере прохода; СКАН 360° не обязателен]"
             }
         } else ""
-        return base + scanHint + passiveHint + ownNote
+        return base + scanHint + shadowHint + passiveHint + ownNote
     }
 
     /** Пояснение ворота уверенности для advice (стрелка при gate ≥ MEDIUM). */
@@ -2864,8 +3119,17 @@ class NavigatorEngine {
             region = navRegion,
             walkBearingDeg = walkBearingDeg,
             walkDistM = walkDistM,
+            rssiFastDb = fastSignalDb(),
+            // ── Block C: hot/cold guidance ──
+            hotColdState = hotColdStateForUi,
+            hotColdDeltaDb = hotColdDeltaForUi,
+            rayFixRays = rayFixRays,
             // ── ARROW_TRACE: полевая отладка писателя стрелки ──
             arrowTrace = arrowTrace.toList(),
+
+            // ── Explicit arrow mode and GNSS frozen state ──
+            arrowMode = arrowMode.name,
+            ownFrozen = ownFrozen,
         )
     }
 
@@ -2891,6 +3155,15 @@ class NavigatorEngine {
 
         /** Гистерезис порога CLOSE, дБ (защита от дёргания режимов на шумящем RSSI). */
         const val CLOSE_HYSTERESIS_DB = 4.0
+
+        /** Block B: dwell против выброса из CLOSE, пакетов подряд. */
+        const val CLOSE_EXIT_STREAK = 3
+
+        /** Block B: порог «blind FOUND» (убрать GPS), дБм. */
+        const val FOUND_RSSI_DBM = -45.0
+
+        /** Block B: серия пакетов ≥ FOUND_RSSI_DBM для blind FOUND. */
+        const val FOUND_RSSI_STREAK = 3
 
         /** G2: порог σ координат маяка для GO_TO, м. */
         const val GO_TO_SIGMA_M = 100.0

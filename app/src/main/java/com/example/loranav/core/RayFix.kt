@@ -157,6 +157,13 @@ object RayFix {
 
         fun size(): Int = rays.size
 
+        /**
+         * Снимок лучей ( Block C: слой «Лучи» на карте — bridge.js рисует их
+         * от точки замера вдоль [Ray.bearingDeg]). Копия: внутренний deque
+         * мутируется [add]/[prune] и не должен «протекать» наружу.
+         */
+        fun snapshot(): List<Ray> = rays.toList()
+
         private fun prune(nowSec: Long) {
             while (rays.isNotEmpty() && nowSec - rays.first().timeSec > maxRayAgeSec) {
                 rays.removeFirst()

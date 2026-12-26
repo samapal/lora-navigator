@@ -115,6 +115,73 @@
     LN._walk = (bearingDeg != null && distM != null) ? { bearing: bearingDeg, dist: distM } : null;
   };
 
+  /* ── Block C: слои карты (переключатели в панели 04) ──────────────────────
+     Тепловой трек / Зона Spatial / Лучи. Значения переживают перерисовку;
+     drawMap (lora-navigator.html) читает их как LN._layer*.
+     По умолчанию: трек и зона включены, лучи выключены (лучи вырождены чаще,
+     чем полезны в поле). */
+  LN._layerTrail = true;
+  LN._layerRegion = true;
+  LN._layerRays = false;
+
+  /** Цвет точки теплового трека по уровню S: −115 дБм (красный) → −85 (жёлтый)
+   *  → −50 (ярко-зелёный). Линейная интерполяция в двух сегментах. */
+  function heatColor(sDb) {
+    if (sDb == null) return '#4a7fd8';
+    var stops = [[-115, [220, 40, 40]], [-85, [230, 200, 40]], [-50, [60, 255, 90]]];
+    if (sDb <= stops[0][0]) return 'rgb(' + stops[0][1].join(',') + ')';
+    if (sDb >= stops[2][0]) return 'rgb(' + stops[2][1].join(',') + ')';
+    for (var i = 0; i < stops.length - 1; i++) {
+      if (sDb >= stops[i][0] && sDb <= stops[i + 1][0]) {
+        var t = (sDb - stops[i][0]) / (stops[i + 1][0] - stops[i][0]);
+        var a = stops[i][1], b = stops[i + 1][1];
+        return 'rgb(' + Math.round(a[0] + t * (b[0] - a[0])) + ',' +
+          Math.round(a[1] + t * (b[1] - a[1])) + ',' +
+          Math.round(a[2] + t * (b[2] - a[2])) + ')';
+      }
+    }
+    return '#4a7fd8';
+  }
+  LN.heatColor = heatColor;
+
+  /* ── Arrow Mode and Layer Toggle functions ─────────────────────────────── */
+  LN.setArrowMode = function(mode) {
+    cmd('arrowMode', mode);
+    // Update button states
+    var modes = ['modeHotCold', 'modeScan360', 'modeAuto'];
+    modes.forEach(function(id) {
+      var btn = $(id);
+      if (btn) btn.classList.remove('on');
+    });
+    var activeBtn = $(mode === 'HOT_COLD' ? 'modeHotCold' : mode === 'SCAN_360' ? 'modeScan360' : 'modeAuto');
+    if (activeBtn) activeBtn.classList.add('on');
+  };
+
+  LN.toggleLayer = function(layer) {
+    if (layer === 'trail') {
+      LN._layerTrail = !LN._layerTrail;
+      var btn = $('btnLayerTrail');
+      if (btn) {
+        btn.classList.toggle('on', LN._layerTrail);
+        btn.textContent = LN._layerTrail ? 'ТРЕК: ВКЛ' : 'ТРЕК: ВЫКЛ';
+      }
+    } else if (layer === 'region') {
+      LN._layerRegion = !LN._layerRegion;
+      var btn = $('btnLayerRegion');
+      if (btn) {
+        btn.classList.toggle('on', LN._layerRegion);
+        btn.textContent = LN._layerRegion ? 'ЗОНА SPATIAL: ВКЛ' : 'ЗОНА SPATIAL: ВЫКЛ';
+      }
+    } else if (layer === 'rays') {
+      LN._layerRays = !LN._layerRays;
+      var btn = $('btnLayerRays');
+      if (btn) {
+        btn.classList.toggle('on', LN._layerRays);
+        btn.textContent = LN._layerRays ? 'ЛУЧИ: ВКЛ' : 'ЛУЧИ: ВЫКЛ';
+      }
+    }
+  };
+
   /* 🔴 В WebView прячем браузерные кнопки, которые в рантайме не работают:
      «Датчик компаса» (азимут даёт нативный ROTATION_VECTOR), «Авто» и «ДЕМО»
      (симулятор движения/цели в браузере). Делается ЗДЕСЬ, а не в HTML: флаг
@@ -305,6 +372,24 @@
       'letter-spacing:.04em;margin-top:4px;padding:6px 8px;color:#2de05f;' +
       'border:1px solid #2a4a2a;background:#0a140a;white-space:pre-line';
     row.parentNode.insertBefore(scanHint, row.nextSibling);
+
+    /* Block C: переключатели слоёв карты — Тепловой трек / Зона Spatial / Лучи.
+       Флаги живут в LN._layer* (их читает drawMap в lora-navigator.html);
+       состояние перерисовки — за rAF-циклом карты, отдельный invalidate не
+       нужен. Лучи по умолчанию ВЫКЛЮЧЕНЫ (см. LN._layerRays выше). */
+    (function wireLayerToggles() {
+      var map = { lyTrail: '_layerTrail', lyRegion: '_layerRegion', lyRays: '_layerRays' };
+      Object.keys(map).forEach(function (id) {
+        var el = $(id);
+        if (!el) return;
+        el.checked = !!LN[map[id]];
+        el.onchange = function () {
+          LN[map[id]] = !!el.checked;
+          LN.status('СЛОЙ КАРТЫ: ' + el.parentNode.textContent.trim() + ' — ' +
+            (el.checked ? 'ВКЛ' : 'ВЫКЛ'));
+        };
+      });
+    })();
 
     /* «ПОИСК БЕЗ КООРДИНАТ» → слепой режим нативного движка (азимут по сигналу/
        сканам, GPS маяка игнорируется). Браузерный blind-симулятор отключён. */
@@ -500,6 +585,7 @@
 
   LN.onState = function (s) {
     if (!s) return;
+    var nav = s.nav;
     /* Статус линка — только при изменении: иначе он затирает сообщение
        «МАЯК: … — иду по пеленгу» каждую секунду (tick приходит часто). */
     if (s.connection && s.connection !== lastConn) {
@@ -613,6 +699,38 @@
     var fix = s.ownPos;
     if (fix && fix.lat != null) { LN.setOwn(fix.lat, fix.lon); LN._ownPos = { lat: fix.lat, lon: fix.lon }; }
 
+    /* Block C: бейдж режима — крупно и отдельно от advice. Режим FSM ключевой:
+       на ходу простыню advice не читают, а «БЛИЖНЯЯ ЗОНА» против «ГРАДИЕНТ»
+       меняет действие пользователя принципиально. */
+    (function updateModeBadge() {
+      var b = $('modebadge');
+      if (!b) return;
+      var names = {
+        COLD: 'ХОЛОДНО · КООРДИНАТ НЕТ', GO_TO: 'ИДТИ К GPS-ТОЧКЕ',
+        GRADIENT: 'ГРАДИЕНТ', CLOSE: 'БЛИЖНЯЯ ЗОНА', FOUND: 'ЦЕЛЬ РЯДОМ'
+      };
+      b.textContent = 'РЕЖИМ: ' + (names[nav.mode] || nav.mode);
+    })();
+
+    /* Block C: ТЕПЛОВОЙ ТРЕК — точка трека пишется СМЕСТНО с уровнем S этого
+       пакета: цвет сегмента — именно «сколько было В ЭТОЙ точке», а не
+       «сколько сейчас». Поэтому трек ведётся отсюда: LN.setOwn в
+       lora-navigator.html пишет точку без уровня (красилась бы нейтральным),
+       а свежий пакет маяка (rawSAge < 20 с) — это замер здесь и сейчас. */
+    var trailS = nav.rssiFast != null ? nav.rssiFast
+      : (nav.rawS != null ? nav.rawS : null);
+    LN._lastS = trailS;
+    if (LN.pushTrailPoint != null && nav.rawSAge != null && nav.rawSAge < 20000) {
+      LN.pushTrailPoint(trailS);
+    }
+
+    /* Block C: слой «Лучи» — снимок RayFix + точка пересечения (LN._rayFixPt).
+       drawMap рисует их только при LN._layerRays (по умолчанию выключено). */
+    if (nav.rays) LN._rays = nav.rays;
+    if (nav.rayLat != null && nav.rayLon != null) {
+      LN._rayFixPt = { lat: nav.rayLat, lon: nav.rayLon };
+    }
+
     /* H: диагностика GPS-подписки — «нет разрешения» / «геолокация выключена» /
        «подписка ok, фиксов нет N с» / «фиксы приходят». По полевому тесту
        провал GNSS был невидим: стрелка прыгала, а в UI не было ни причины,
@@ -656,7 +774,6 @@
       renderNodes();
     }
 
-    var nav = s.nav;
     /* T2.5: нативная цель исчезла («✕ сбросить маяк» → nav.targetLat=null) —
        сбрасываем только НАТИВНУЮ цель (LN._tgtNative): иначе старая цель
        вечно держит камеру и блокирует карту вокруг пеленгатора.
@@ -670,8 +787,13 @@
     LN.setBearing(nav.bearing != null ? nav.bearing : null);
 
     /* Все показания компаса — ТОЛЬКО из нативного NavState (единый писатель #dbm).
-       null → «—»: иначе старое значение зависало бы в DOM после потери сигнала. */
-    $('dbm').textContent = nav.rssi != null ? String(Math.round(nav.rssi)) : '—';
+       null → «—»: иначе старое значение зависало бы в DOM после потери сигнала.
+       Block B: ПЕРВИЧНОЕ число — быстрый уровень (медиана 5 пакетов, rssiFast):
+       сглаженное живёт минуты (EMA по времени) и на подходе к цели систематически
+       отстаёт, из-за чего CLOSE/FOUND не приходили вовремя. Сглаженное уходит
+       вторым числом в строку sigTxt (ниже). */
+    var dbmPrimary = nav.rssiFast != null ? nav.rssiFast : nav.rssi;
+    $('dbm').textContent = dbmPrimary != null ? String(Math.round(dbmPrimary)) : '—';
     var dist = nav.dist != null ? nav.dist : null;
     var est = nav.rssiEst != null ? nav.rssiEst : null;
     $('dist').textContent = dist != null ? (dist < 15 ? '0' : String(Math.round(dist))) : '—';
@@ -709,6 +831,31 @@
         b.style.display = 'none';
       }
     })();
+    /* Block C: баннер горячо/холодно — ТЕПЛЕЕ/ХОЛОДНЕЕ/РОВНО + Δ дБ.
+       ЕДИНСТВЕННЫЙ источник — нативный NavState (nav.hotColdState /
+       hotColdDeltaDb): движок сам решает, когда hot/cold ведёт стрелку.
+       Цвет: Approach — зелёный (идите прямо), Recede — красный (развернитесь),
+       Flat — нейтральный. */
+    (function updateHotCold() {
+      var b = $('hotcoldbadge');
+      if (!b) return;
+      var st = nav.hotColdState;
+      if (!st || nav.mode === 'FOUND') { b.style.display = 'none'; return; }
+      var d = nav.hotColdDeltaDb;
+      var dTxt = d != null ? ' Δ' + (d >= 0 ? '+' : '') + d.toFixed(1) + ' дБ' : '';
+      if (st === 'APPROACH') {
+        b.textContent = 'ТЕПЛЕЕ' + dTxt + ' — идите прямо';
+        b.style.borderColor = '#2de05f'; b.style.color = '#2de05f';
+      } else if (st === 'RECEDE') {
+        b.textContent = 'ХОЛОДНЕЕ' + dTxt + ' — развернитесь';
+        b.style.borderColor = '#ff2a2a'; b.style.color = '#ff2a2a';
+      } else {
+        b.textContent = 'РОВНО' + dTxt + ' — пройдите 25 м прямо или СКАН 360°';
+        b.style.borderColor = '#ffb020'; b.style.color = '#ffb020';
+      }
+      b.style.display = 'block';
+    })();
+
     /* Задача A: подсветка трека на карте при linkLost (drawMap читает флаг).
        НЕ стрелка: возврат — по треку на карте. */
     LN.linkLost = !!nav.linkLost;

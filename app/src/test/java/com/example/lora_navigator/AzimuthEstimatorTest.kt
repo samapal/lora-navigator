@@ -2,6 +2,7 @@ package com.example.lora_navigator
 
 import com.example.loranav.core.AzimuthEstimator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -294,19 +295,60 @@ class AzimuthEstimatorTest {
     }
 
     /**
-     * AH5: smoothAzimuth с emaTauMs > 0 — slew-limit отклоняет скачок >90°.
+     * AH5 (B6): одиночный скачок >75° НЕ принимается сразу — требуется
+     * подтверждение вторым кадром. Первый кадр скачка держит прежнее
+     * сглаженное значение и запоминает pendingJump.
      */
     @Test
-    fun smoothAzimuthSlewLimitRejectsLargeJump() {
+    fun smoothAzimuthSingleLargeJumpIsHeld() {
         val hold = AzimuthEstimator.AxisHold()
-        // Первый кадр: 0°
-        AzimuthEstimator.smoothAzimuth(0.0, hold, 0L, 300.0)
-        // Второй кадр через 1 с: 95° — скачок >90°
-        // При dtMs=1000, emaTauMs=300: alpha ≈ 0.96
-        // circularDelta(0, 95) = 95 > MAX_JUMP_DEG(90) → принимаем сразу
-        val r2 = AzimuthEstimator.smoothAzimuth(95.0, hold, 1_000L, 300.0)
-        // Скачок >90° принимается без сглаживания — результат близок к 95
-        assertEquals("скачок >90° принят", 95.0, r2, 0.01)
+        // Разогрев: стабильные 10°.
+        AzimuthEstimator.smoothAzimuth(10.0, hold, 0L, 300.0)
+        AzimuthEstimator.smoothAzimuth(10.0, hold, 66L, 300.0)
+        // Кадр-кандидат на скачок +100°: медиана ещё не согласована (буфер
+        // [10,10,110] → медиана 10), но проверяем именно pending-механику:
+        // подаём явный rawMedian-скачок через два подряд одинаковых значения.
+        val r1 = AzimuthEstimator.smoothAzimuth(110.0, hold, 132L, 300.0)
+        // Буфер [10,110] size<3 → rawMedian=110 → скачок 100° → pending, держим 10.
+        assertEquals("одиночный скачок удержан", 10.0, r1, 0.5)
+        assertNotNull("pendingJump установлен", hold.pendingJumpDeg)
+    }
+
+    /**
+     * AH5b (B6): два согласованных кадра скачка в пределах окна подтверждения
+     * (≤1000 мс, ≤30° между ними) — поворот принимается.
+     */
+    @Test
+    fun smoothAzimuthTwoAgreeingFramesAcceptJump() {
+        val hold = AzimuthEstimator.AxisHold()
+        repeat(3) { AzimuthEstimator.smoothAzimuth(10.0, hold, it * 66L, 300.0) }
+        // Первый кадр скачка → pending (буфер заполнен, медиана скавёт).
+        AzimuthEstimator.smoothAzimuth(110.0, hold, 198L, 300.0)
+        // Второй согласованный кадр в окне → accept.
+        val r2 = AzimuthEstimator.smoothAzimuth(112.0, hold, 264L, 300.0)
+        assertEquals("согласованные кадры приняли поворот", 112.0, r2, 1.0)
+        assertNull("pendingJump очищен после приёма", hold.pendingJumpDeg)
+    }
+
+    /**
+     * AH5c (B6): pendingJump очищается при нормальном (малом) шаге и в reset().
+     */
+    @Test
+    fun smoothAzimuthPendingJumpClearedOnNormalStepAndReset() {
+        val hold = AzimuthEstimator.AxisHold()
+        repeat(3) { AzimuthEstimator.smoothAzimuth(10.0, hold, it * 66L, 300.0) }
+        AzimuthEstimator.smoothAzimuth(110.0, hold, 198L, 300.0)
+        assertNotNull("pending установлен", hold.pendingJumpDeg)
+        // Малый шаг → pending сброшен, обычное EMA.
+        AzimuthEstimator.smoothAzimuth(11.0, hold, 264L, 300.0)
+        assertNull("pending сброшен нормальным шагом", hold.pendingJumpDeg)
+        // Снова установим и сбросим через reset().
+        repeat(3) { AzimuthEstimator.smoothAzimuth(10.0, hold, 1_000L + it * 66L, 300.0) }
+        AzimuthEstimator.smoothAzimuth(110.0, hold, 1_198L, 300.0)
+        assertNotNull("pending установлен повторно", hold.pendingJumpDeg)
+        hold.reset()
+        assertNull("pending сброшен в reset()", hold.pendingJumpDeg)
+        assertEquals(0L, hold.pendingJumpMs)
     }
 
     /**
@@ -330,7 +372,16 @@ class AzimuthEstimatorTest {
         assertEquals(1.3, AzimuthEstimator.STRONG_AXIS_RATIO, 1e-9)
         assertEquals(1.15, AzimuthEstimator.PROJECTION_HYSTERESIS, 1e-9)
         assertEquals(600L, AzimuthEstimator.MIN_AXIS_HOLD_MS)
-        assertEquals(90.0, AzimuthEstimator.MAX_JUMP_DEG, 1e-9)
         assertEquals(1_500L, AzimuthEstimator.RESET_GAP_MS)
+        // B6: константы подтверждения скачка и порогов решения.
+        assertEquals(75.0, AzimuthEstimator.JUMP_CONFIRM_DEG, 1e-9)
+        assertEquals(1_000L, AzimuthEstimator.JUMP_CONFIRM_WINDOW_MS)
+        assertEquals(30.0, AzimuthEstimator.JUMP_CONFIRM_TOLERANCE_DEG, 1e-9)
+        assertEquals(60.0, AzimuthEstimator.TILT_UNTRUSTED_ENTER_DEG, 1e-9)
+        assertEquals(50.0, AzimuthEstimator.TILT_UNTRUSTED_EXIT_DEG, 1e-9)
+        assertEquals(30.0, AzimuthEstimator.RV_AM_DISAGREE_DEG, 1e-9)
+        assertEquals(2_000L, AzimuthEstimator.RV_AM_DISAGREE_MS)
+        assertEquals(15.0, AzimuthEstimator.RV_AM_AGREE_DEG, 1e-9)
+        assertEquals(3_000L, AzimuthEstimator.RV_AM_AGREE_MS)
     }
 }
