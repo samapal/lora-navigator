@@ -9,7 +9,6 @@ import com.example.loranav.core.RssiCalibration
 import com.example.loranav.core.SpatialLog
 import com.example.loranav.core.SpatialLocator
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -137,6 +136,7 @@ class BlindArbitrationTest {
         // Пользователь СТОИТ на месте: одометрия не растёт → градиент молчит.
         e.onOwnFix(ownFix(originLat, originLon, t0))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         e.onSample(beaconSample(rssi = rssi150, packetId = 1), nowMs = t0 + 1_000L)
 
         // Журнал ходьбы вокруг цели — через публичный вызов оценщика.
@@ -201,16 +201,16 @@ class BlindArbitrationTest {
         e.setBlindMode(true)
         e.onSample(beaconSample(rssi = rssi1400, packetId = 1), nowMs = t0 + 1_000L)
 
-        // Журнал с большой базой (ходьба) — но цель далеко:SpatialLocator при
-        // rssiEstM=1400 дастσ_физ ≈ 1400·ln10·6/(10·3) ≈ 608 м ≥ 0.75·R →
-        // informative=false (Commit spatial-phys). Проверяем арбитраж: даже
-        // если бы σ прошла, кросс-проверка 2× отклонила бы spatial.
-        val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 1400.0, baseM = 300.0)
+        // Журнал ходьбы вокруг цели на 1400 м: радиусы спирали 160…800 м
+        // дают ≥ 12 дБ пространственного контраста (гейт dynamic-range
+        // SpatialLocator), но σ_физ при d_best ≈ 450 м ≈ 415 м доминирует —
+        // оценка неинформативна, стрелку ведёт живой градиент, а не фантом
+        // у ног. Кросс-проверка 2× против estM — второй рубеж вето.
+        val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 1400.0, baseM = 800.0)
         val fix = SpatialLocator.estimate(log, n = 3.0, sigmaR = 6.0, rssiEstM = 1400.0)
         assertNotNull("оценка есть (гейт не null)", fix)
-        // PHYS-гейт: на 1400 м с базой 300 м параллакс fails (300 < 0.15·1400=210? нет,
-        // 300 > 210) — ноσ_физ = 608 м ≥ 0.75·R(2800)=2100? нет. Проверяем, что
-        // если fix информативен — его σ не может быть 24 м (ложная уверенность).
+        // PHYS-гейт: если fix информативен — его σ не может быть 24 м
+        // (ложная уверенность): σ ≥ σ_физ.
         if (fix != null && fix.informative) {
             assertTrue(
                 "σ не может быть фантомной (≥σ_физ=${fix.sigmaPhysM} м): ${fix.sigmaM}",
@@ -257,14 +257,12 @@ class BlindArbitrationTest {
     // ═══════════════════════════════════════════════════════════════════════
 
     /**
-     * Полевой кейс: цель в 1500 м, база журнала 100 м. Параллаксный гейт:
-     * база < 0.15·d (≈200 < 225) → данные не локализуют цель →
-     * informative=false, σ = UNINFORMATIVE_SIGMA_M. До spatial-phys (740ee9c)
+     * Полевой кейс: цель в 1500 м, база журнала 100 м. Динамический диапазон
+     * сигнала на журнале < 12 дБ (дистанции до цели различаются менее чем
+     * в 2.5×) → SpatialLocator отклоняет журнал как недоопределённый
+     * (estimate → null): без пространственного контраста log-distance модель
+     * не отличает «маяк впереди» от «маяка позади». До spatial-phys (740ee9c)
      * ложный минимум в коробке 400 м давал σ=24 м и zone у ног.
-     *
-     * baseM=100 (а не 150): спиральный разнос 1.5 оборота даёт
-     * baseSpread ≈ 2·baseM ≈ 200 м, что за порог 0.15·1500 = 225 м.
-     * С baseM=150 база ≈ 300 м и гейт НЕ срабатывал.
      */
     @Test
     fun distantTargetWithSmallBaseIsNotInformative() {
@@ -274,17 +272,13 @@ class BlindArbitrationTest {
         val targetLon = originLon
         val log = logAroundTarget(originLat, originLon, targetLat, targetLon, dM = 1500.0, baseM = 100.0)
         // Радиус как в движке: recomputeSpatial передаёт clamp(2·max(estM,400),400,2000).
-        // Без него дефолт 400 м доматывает d_best, и тест проверял бы размер коробки,
-        // а не гейт parallax-on-d_best.
         val fix = SpatialLocator.estimate(
             log, n = 3.0, sigmaR = 6.0, rssiEstM = 1500.0, searchRadiusM = 2000.0,
         )
-        assertNotNull("оценка есть (гейт минимальный пройден)", fix)
-        assertFalse(
-            "цель в 1500 м при базе 100 м не локалізуема: informative=${fix!!.informative}",
-            fix.informative,
+        assertNull(
+            "цель в 1500 м при базе 100 м: контраст сигнала < 12 дБ → оценка отклонена",
+            fix,
         )
-        assertEquals("σ = UNINFORMATIVE", SpatialLocator.UNINFORMATIVE_SIGMA_M, fix.sigmaM, 0.01)
     }
 
     /**

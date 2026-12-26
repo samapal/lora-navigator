@@ -135,6 +135,7 @@ class LinkLostAndRegionTest {
     fun lostForbidsGradientBearing() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         val t = realNowMs()
         // Physically realistic scenario:
         // - 12–15 samples, straight-line legs of ~10 m (odometer steps via onOwnFix)
@@ -225,6 +226,7 @@ class LinkLostAndRegionTest {
     fun lostKeepsRayFixBearing() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         val t = realNowMs()
         e.onOwnFix(ownFix(45.0, 35.0, t - 60_000))
         e.onSample(beaconSample(), nowMs = t)
@@ -289,6 +291,7 @@ class LinkLostAndRegionTest {
     fun rayRegionWhenNoBeaconGps() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         val t = realNowMs()
         e.onOwnFix(ownFix(45.0, 35.0, t - 60_000))
         e.onSample(beaconSample(), nowMs = t)
@@ -330,6 +333,7 @@ class LinkLostAndRegionTest {
     fun spatialRegionWithMirrorAndAge() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         val t = realNowMs()
         e.onOwnFix(ownFix(45.0, 35.0, t - 120_000))
         e.onSample(beaconSample(), nowMs = t)
@@ -368,6 +372,7 @@ class LinkLostAndRegionTest {
     fun spatialGateNotPassedMeansNoRegion() {
         val e = NavigatorEngine()
         e.selectedNode = NODE
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         val t = realNowMs()
         e.onOwnFix(ownFix(45.0, 35.0, t - 60_000))
         e.onSample(beaconSample(), nowMs = t)

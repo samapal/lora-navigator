@@ -81,7 +81,7 @@
      (scanAbortReason при scanPhase!=RUNNING) показываем явно — раньше режим
      выглядел включённым, стрелка не вела, и причина терялась в advice. */
   function syncScanUi(nav) {
-    var b = $('scan360Btn');
+    var b = $('modeScan360');
     var scanning = nav.scanPhase === 'RUNNING';
     if (scanning) {
       scanStartPending = false;
@@ -91,8 +91,7 @@
       scanStartPending = false;
     }
     if (b) {
-      b.classList.toggle('on', scanning);
-      b.textContent = scanning ? 'СТОП 360°' : 'Скан 360°';
+      b.classList.toggle('scanning', scanning);
     }
     return scanning;
   }
@@ -155,6 +154,13 @@
     });
     var activeBtn = $(mode === 'HOT_COLD' ? 'modeHotCold' : mode === 'SCAN_360' ? 'modeScan360' : 'modeAuto');
     if (activeBtn) activeBtn.classList.add('on');
+    // When switching to SCAN_360, auto-start scan if not already scanning
+    if (mode === 'SCAN_360') {
+      var s360Btn = $('modeScan360');
+      if (s360Btn && !s360Btn.classList.contains('scanning')) {
+        cmd('scan360Start');
+      }
+    }
   };
 
   LN.toggleLayer = function(layer) {
@@ -313,6 +319,12 @@
     ser.style.display = 'none';
   }
 
+  /* Симуляторный браузерный движок ИИ отключён: нативный движок ведёт навигацию. */
+  ['cmp', 'auto', 'demo', 'ai'].forEach(function(id) {
+    var btn = $(id);
+    if (btn) btn.style.display = 'none';
+  });
+
   var row = ser && ser.parentNode;
   /* Кнопка BLE: подсвечивается классом .on, пока линк до станции установлен */
   var bleBtn = null;
@@ -337,32 +349,8 @@
     };
     row.appendChild(refresh);
 
-    var s360 = document.createElement('button');
-    s360.id = 'scan360Btn';
-    s360.textContent = 'Скан 360°';
-    s360.onclick = function () {
-      /* Toggle: во время скана кнопка становится «СТОП 360°» и гасит режим.
-         Стрелку ведёт нативный Scan360 (nav.scanTargetBearing); подсказка
-         темпа приходит динамически в #scanHint (см. onState). */
-      if (s360.classList.contains('on')) {
-        cmd('scan360Stop');
-        s360.classList.remove('on');
-        s360.textContent = 'Скан 360°';
-        setScanHint('');
-        LN.status('СКАН 360° ОСТАНОВЛЕН');
-        return;
-      }
-      /* Полевое: движок может ОТКЛОНИТЬ старт (недостоверный магнитометр,
-         насыщение) — native ставит scanAbortReason и шлёт status-причину.
-         Кнопку и подсказку теперь синхронизирует onState по scanPhase
-         (см. syncScanUi): раньше кнопка подсвечивалась и статус «повернитесь
-         по стрелке» печатались сразу — при отказе режим выглядел включённым,
-         а стрелка не вела (целевой бин не приходил). */
-      scanStartPending = true;
-      cmd('scan360Start');
-      LN.status('ЗАПУСК СКАН 360°…');
-    };
-    row.appendChild(s360);
+    /* СКАН 360° кнопка — единственный экземпляр в #modeScan360 (Panel 02 mode bar).
+         Транспортный дубликат удалён: синхронизация — через syncScanUi(nav). */
 
     /* Подсказки режима 360° — отдельной выделенной строкой под панелью 02,
        чтобы не сливались с «НАВИГАТОР · …» в блоке компаса. */
@@ -710,6 +698,19 @@
         GRADIENT: 'ГРАДИЕНТ', CLOSE: 'БЛИЖНЯЯ ЗОНА', FOUND: 'ЦЕЛЬ РЯДОМ'
       };
       b.textContent = 'РЕЖИМ: ' + (names[nav.mode] || nav.mode);
+    })();
+
+    /* Sync arrow mode buttons from native state. */
+    (function syncArrowMode() {
+      var mode = nav.arrowMode;
+      if (!mode) return;
+      var modes = ['modeHotCold', 'modeScan360', 'modeAuto'];
+      modes.forEach(function(id) {
+        var btn = $(id);
+        if (btn) btn.classList.remove('on');
+      });
+      var activeBtn = $(mode === 'HOT_COLD' ? 'modeHotCold' : mode === 'SCAN_360' ? 'modeScan360' : 'modeAuto');
+      if (activeBtn) activeBtn.classList.add('on');
     })();
 
     /* Block C: ТЕПЛОВОЙ ТРЕК — точка трека пишется СМЕСТНО с уровнем S этого

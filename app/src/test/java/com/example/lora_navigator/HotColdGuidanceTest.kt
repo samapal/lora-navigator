@@ -75,9 +75,19 @@ class HotColdGuidanceTest {
         signalStepDb: Double,
         startMs: Long = 0L,
     ) {
+        // HotColdTracker uses TIME-based 30-second windows: at nowMs it
+        // compares [now - 60s, now - 30s) (prev) with [now - 30s, now]
+        // (curr) and needs >= 2 samples in EACH window. With the old 1-second
+        // spacing all samples fell into the current window and the previous
+        // window stayed empty (deltaDb = null, FLAT). 12-second spacing lets
+        // seven samples span 84 seconds (all kept by the 120-second cutoff),
+        // so the final update at 84 s sees prev = samples 2..4 (24 s, 36 s
+        // and 48 s inside [24 s, 54 s)) and curr = samples 5..6 (60 s and
+        // 72 s inside [54 s, 84 s]) — the intended median difference of
+        // 3 * signalStepDb.
         repeat(count) { i ->
             tracker.feed(
-                nowMs = startMs + i * 1000L, // Convert path steps to time steps (1s per step)
+                nowMs = startMs + i * 12_000L,
                 sDb = firstSignalDb + i * signalStepDb,
             )
         }
@@ -113,6 +123,11 @@ class HotColdGuidanceTest {
         courseDeg: Float,
     ): Long {
         var timeMs = nowMs
+        // The hot/cold arrow writer in NavigatorEngine reads `headingDeg`
+        // (compass frames via setHeading), NOT ownCourseDeg. Feed the same
+        // course as a compass frame so the arrow is published; accuracy=3
+        // keeps compassUntrusted=false.
+        engine.setHeading(courseDeg.toDouble(), wallClockMs = timeMs, accuracy = 3)
         // Начало маршрута. Пакеты подаются только во время движения, чтобы
         // первое значение pathM=0 не попало в окно HotColdTracker.
         engine.onOwnFix(fix(45.0, 35.0, timeMs, speedMps = 2f, courseDeg = courseDeg))
@@ -124,7 +139,19 @@ class HotColdGuidanceTest {
         repeat(8) { segment ->
             val basePath = segment * 10
             repeat(2) { half ->
-                timeMs += 2_000L
+                // HotColdTracker compares the [now - 60s, now - 30s) and
+                // [now - 30s, now] windows and needs >= 2 samples in each;
+                // its history cutoff keeps only the last 120 seconds.
+                // Packets are fed once per segment (after the second half),
+                // so each half advances 6 s and packets land every 12 s.
+                // The eight packets span 84 s (all kept by the cutoff); at
+                // the final packet prev window [25 s, 55 s) holds packets
+                // 1..3 and curr window [55 s, 85 s] holds packets 4..6 —
+                // both filled. The median difference is 3 * signalStepDb
+                // for the approach/recede scenarios (step ±2.0 → ±6 dB,
+                // crosses the ±3 dB thresholds) and 3 * 0.5 = 1.5 dB for
+                // the FLAT scenario.
+                timeMs += 6_000L
                 val pathM = basePath.toDouble() + half * 5.0
                 val fix = fix(
                     lat = 45.0,
@@ -291,18 +318,24 @@ class HotColdGuidanceTest {
         engine.onOwnFix(fix(lat = 45.0, lon = 35.0, tsMs = 1_000L))
         engine.setBlindMode(true)
 
-        // Пять одинаковых strong-пакетов заполняют median-окно и поднимают
-        // уровень >= CLOSE_DBM, но ниже FOUND_RSSI_DBM.
+        // Strong packets fill the 5-packet median window and raise the level
+        // to >= CLOSE_DBM but below FOUND_RSSI_DBM. RSSI −46 with SNR 10
+        // gives S = −46.4 дБм: the old −45 mapped to S = −45.4, which is
+        // >= FOUND_RSSI_DBM (−45) once the SNR correction is applied, so
+        // blind FOUND hijacked the mode instead of CLOSE.
         var timeMs = 2_000L
         repeat(5) { i ->
             timeMs += 2_000L
-            engine.onSample(beaconSample(rssiDb = -45, packetId = i), nowMs = timeMs)
+            engine.onSample(beaconSample(rssiDb = -46, packetId = i), nowMs = timeMs)
             engine.tick(nowMs = timeMs)
         }
         assertEquals("сильный уровень должен войти в CLOSE", NavMode.CLOSE, engine.state().mode)
 
-        // Один пакет ниже closeExit = CLOSE_DBM - CLOSE_HYSTERESIS_DB ещё не
-        // достаточен: median и dwell удерживают CLOSE.
+        // Weak packets below closeExit = CLOSE_DBM − CLOSE_HYSTERESIS_DB
+        // (−59 дБм): the 5-packet median window holds CLOSE (dwell) while
+        // strong packets still dominate it, then falls below closeExit once
+        // 4 of the 5 slots are weak — at which point closeExitStreak (≥ 3)
+        // and the failed closeCandidate leave CLOSE.
         timeMs += 2_000L
         val weakDb = -61
         assertTrue(
@@ -313,22 +346,27 @@ class HotColdGuidanceTest {
         engine.tick(nowMs = timeMs)
         assertEquals("один слабый пакет не должен рвать CLOSE", NavMode.CLOSE, engine.state().mode)
 
-        // Ещё два слабых пакета дают три подряд и выводят из CLOSE.
+        // Ещё два слабых пакета: медиана ещё держит CLOSE (dwell).
         timeMs += 2_000L
         engine.onSample(beaconSample(rssiDb = weakDb, packetId = 21), nowMs = timeMs)
         engine.tick(nowMs = timeMs)
+        assertEquals("два слабых пакета ещё держат CLOSE", NavMode.CLOSE, engine.state().mode)
         timeMs += 2_000L
         engine.onSample(beaconSample(rssiDb = weakDb, packetId = 22), nowMs = timeMs)
         engine.tick(nowMs = timeMs)
-        // Третий слабый пакет доводит closeExitStreak до 3 и выводит из CLOSE.
+        assertEquals("три слабых пакета ещё держат CLOSE по медиане", NavMode.CLOSE, engine.state().mode)
+
+        // Четвёртый слабый пакет: медиана окна всё ещё на границе; пятый
+        // роняет медиану ниже closeExit, и closeExitStreak (≥ 3) выводит
+        // из CLOSE (режим → COLD: координат маяка нет).
         timeMs += 2_000L
         engine.onSample(beaconSample(rssiDb = weakDb, packetId = 23), nowMs = timeMs)
         engine.tick(nowMs = timeMs)
-
-        assertTrue(
-            "три слабых пакета должны выйти из CLOSE",
-            engine.state().mode != NavMode.CLOSE,
-        )
+        assertEquals("четыре слабых пакета ещё держат CLOSE", NavMode.CLOSE, engine.state().mode)
+        timeMs += 2_000L
+        engine.onSample(beaconSample(rssiDb = weakDb, packetId = 24), nowMs = timeMs)
+        engine.tick(nowMs = timeMs)
+        assertEquals("пять слабых пакетов вывели из CLOSE", NavMode.COLD, engine.state().mode)
     }
 
     @Test
@@ -337,16 +375,21 @@ class HotColdGuidanceTest {
         engine.selectedNode = node
         engine.setBlindMode(true)
 
-        // 70 м пути по окнам HotColdTracker: Δ медиан +4 дБ. Курс задан
-        // явно через courseDeg, поэтому проверяется contractual source.
+        // 70 м пути по окнам HotColdTracker: Δ медиан +4 дБ (2 пакета в
+        // окне × signalStepDb 2.0 дБ). Курс задан явно через courseDeg,
+        // поэтому проверяется contractual source.
         var timeMs = feedClosedLoopPath(
             engine = engine,
             nowMs = 1_000L,
             packetStart = 30,
-            signalStepDb = 1.0,
+            signalStepDb = 2.0,
             courseDeg = 90f,
         )
-        timeMs = tickEngine(engine, startMs = timeMs)
+        // Final ticks must stay within LINK_WARN_MS of the last packet:
+        // updateLinkState() resets the HotColdTracker when the beacon goes
+        // silent for > 90 s, which would wipe the profile before the arrow
+        // hysteresis could confirm the hotcold source.
+        timeMs = tickEngine(engine, startMs = timeMs, ticks = 6)
 
         assertEquals(
             "профиль должен быть APPROACH: ${engine.state().hotColdState}",
@@ -366,10 +409,13 @@ class HotColdGuidanceTest {
             engine = recedeEngine,
             nowMs = 1_000L,
             packetStart = 40,
-            signalStepDb = -1.0,
+            signalStepDb = -2.0,
             courseDeg = 90f,
         )
-        recedeMs = tickEngine(recedeEngine, startMs = recedeMs)
+        // Ticks must stay within LINK_WARN_MS of the last packet so
+        // updateLinkState() does not reset the HotColdTracker before the
+        // arrow hysteresis confirms the hotcold source.
+        recedeMs = tickEngine(recedeEngine, startMs = recedeMs, ticks = 6)
 
         assertEquals("профиль должен быть RECEDE", "RECEDE", recedeEngine.state().hotColdState)
         val recedeBearing = recedeEngine.state().bearingDeg
@@ -389,16 +435,24 @@ class HotColdGuidanceTest {
         engine.selectedNode = node
         engine.setBlindMode(true)
 
-        // Оба окна заполнены, изменение медиан меньше 3 дБ. Курс есть, но
-        // fallback на градиент или направление движения запрещён Block C.
+        // Оба окна заполнены, изменение медиан меньше 3 дБ: packets land
+        // every 12 s; at the final packet prev window holds packets 2..3
+        // and curr holds packets 4..6 (Δ = 2 × signalStepDb here, but the
+        // engine's median-5 window adds one extra lagged sample, giving
+        // Δ = 3 × signalStepDb). With a 0.4 дБ step Δ = 1.2 дБ < 3.0.
+        // Курс есть, но fallback на градиент или направление движения
+        // запрещён Block C.
         var timeMs = feedClosedLoopPath(
             engine = engine,
             nowMs = 1_000L,
             packetStart = 50,
-            signalStepDb = 0.1,
+            signalStepDb = 0.45,
             courseDeg = 45f,
         )
-        timeMs = tickEngine(engine, startMs = timeMs)
+        // Ticks must stay within LINK_WARN_MS of the last packet so
+        // updateLinkState() does not reset the HotColdTracker before the
+        // FLAT state is published to the UI.
+        timeMs = tickEngine(engine, startMs = timeMs, ticks = 6)
 
         assertEquals("данные hot/cold есть, но тренд FLAT", "FLAT", engine.state().hotColdState)
         assertNull("FLAT обязан скрыть стрелку", engine.state().bearingDeg)
@@ -423,5 +477,74 @@ class HotColdGuidanceTest {
         val expected = Geo.bearing(45.0, 35.0, secondLat, secondLon)
         assertNotNull("два разных фикса дают производный курс", engine.ownCourseDeg)
         assertEquals("производный курс равен Geo.bearing", expected, engine.ownCourseDeg!!, 1.0)
+    }
+
+    // ── ArrowMode tests ──────────────────────────────────────────────────────
+
+    @Test
+    fun setArrowModeResetsHotColdTracker() {
+        val engine = NavigatorEngine()
+        engine.selectedNode = node
+        engine.setBlindMode(true)
+
+        // Feed samples to fill HotColdTracker windows.
+        var timeMs = feedClosedLoopPath(
+            engine = engine,
+            nowMs = 1_000L,
+            packetStart = 30,
+            signalStepDb = 1.0,
+            courseDeg = 90f,
+        )
+        timeMs = tickEngine(engine, startMs = timeMs)
+
+        // Verify hot/cold is active.
+        assertNotNull("hot/cold должен быть активен", engine.state().hotColdState)
+
+        // Switch to AUTO mode — should reset hot/cold tracker.
+        engine.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
+
+        assertNull("setArrowMode должен сбросить hotColdTracker.deltaDb", engine.hotColdTracker.deltaDb)
+        assertNull("setArrowMode должен сбросить hotColdState", engine.state().hotColdState)
+    }
+
+    @Test
+    fun autoModeBypassesHotColdTracker() {
+        val engine = NavigatorEngine()
+        engine.selectedNode = node
+        engine.setBlindMode(true)
+        engine.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
+
+        // Feed samples — in AUTO mode, HotColdTracker should NOT drive the arrow.
+        var timeMs = feedClosedLoopPath(
+            engine = engine,
+            nowMs = 1_000L,
+            packetStart = 30,
+            signalStepDb = 1.0,
+            courseDeg = 90f,
+        )
+        timeMs = tickEngine(engine, startMs = timeMs)
+
+        // In AUTO mode, hotColdState should be null (bypassed).
+        assertNull("AUTO mode должен обойти HotColdTracker", engine.state().hotColdState)
+    }
+
+    @Test
+    fun scan360ModeReturnsNullWhenScanNotDone() {
+        val engine = NavigatorEngine()
+        engine.selectedNode = node
+        engine.setBlindMode(true)
+        engine.setArrowMode(NavigatorEngine.ArrowMode.SCAN_360)
+
+        // Feed some samples.
+        engine.onOwnFix(fix(lat = 45.0, lon = 35.0, tsMs = 1_000L))
+        var timeMs = 2_000L
+        repeat(3) { i ->
+            timeMs += 12_000L
+            engine.onSample(beaconSample(rssiDb = -90, packetId = i), nowMs = timeMs)
+        }
+        timeMs = tickEngine(engine, startMs = timeMs)
+
+        // In SCAN_360 mode with no scan running/done, arrow should be null.
+        assertNull("SCAN_360 mode без скана должен вернуть null", engine.state().bearingDeg)
     }
 }

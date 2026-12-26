@@ -148,6 +148,7 @@ class NavigatorEngineTest {
         // «ПОИСК БЕЗ КООРДИНАТ» доступна уже после первого фикса).
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
 
         // Оборот вокруг точки A: 8 пакетов на 8 курсах (каждый бин 45°).
         var t = e.rotateFullCircle(2_000L)
@@ -205,6 +206,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
 
         // Вырожденный rayFix: 2 луча с разносом 2° — estimate → null.
         e.addDebugRay(RayFix.Ray(45.0000, 35.0000, 90.0, 0.8, 1_000L))
@@ -245,6 +247,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
 
         // Лучи «от разных точек К ОБЩЕЙ ЦЕЛИ» — как два-три скана с разных
         // позиций на одну цель: прямые пересекаются в цели, база ≠ 0.
@@ -350,6 +353,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
 
         // Пассивная модель: уровни убывают по курсу — фит даёт контраст выше
         // порога gate (confidence ≥ MEDIUM > 0.3), blind-арбитр ведёт стрелку.
@@ -1010,6 +1014,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
 
         e.startDebugScan(2_000L)
         var t = e.rotateFullCircle(2_000L, rssiBase = -95, decreasing = true)
@@ -1194,6 +1199,7 @@ class NavigatorEngineTest {
         e.selectedNode = NODE
         e.onOwnFix(fix(45.0000, 35.0000, 1_000L))
         e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
         var t = e.rotateFullCircle(2_000L, decreasing = true)
         e.tick(nowMs = t)
         // Дождёмся публикации стрелки (гистерезис источника SOURCE_SWITCH_STREAK=5).

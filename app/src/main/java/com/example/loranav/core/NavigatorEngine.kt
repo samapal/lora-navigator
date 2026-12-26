@@ -2320,66 +2320,89 @@ class NavigatorEngine {
         // Не затираем честный «passive reset» нотис общей фразой recommend.
         if (!blindNote.startsWith("модель круга сброшена")) blindNote = rec.note
 
-        /* Block C: Hot/Cold guidance — ЕДИНСТВЕННЫЙ писатель стрелки в blind-режиме:
-           ни SpatialLocator, ни GradientTracker, ни RayFix, ни пассивный Scan360
-           её НЕ подменяют. Стрелка идёт строго от HotColdTracker + headingDeg:
-             APPROACH → headingDeg; RECEDE → headingDeg + 180°; FLAT (или headingDeg == null) →
-             стрелки нет вовсе (recompute() не даёт фолбэка на градиент). */
+        /* Block C: Hot/Cold guidance + ArrowMode branching.
+           HOT_COLD: drive arrow from HotColdTracker + headingDeg (only when blindMode is explicitly set).
+           SCAN_360: arrow follows scan prompt/result; no HotColdTracker.
+           AUTO: bypass HotColdTracker, use multi-source arbitration below. */
         hotColdArrowActive = false
-        /* Гейт «данные ЕСТЬ»: HotColdTracker считает Δ только по ДВУМЯ
-           заполненным окнам по 25 м (≥2 замера в каждом). До этого deltaDb = null
-           и состояние — дефолтный FLAT, который НЕ означает «уровень ровный»:
-           это «данных ещё нет». Прерогатива «vedёт hot/cold» без данных бы
-           потухла в первые ~50 м ходьбы и убила бы все остальные источники
-           стрелки (скан/лучи/градиент) ровно на старте поиска. */
-        val hotColdHasData = hotColdTracker.deltaDb != null
-        if (blindActive && mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING &&
-            hotColdHasData
-        ) {
-            val hcState = hotColdTracker.state
-            val hcDelta = hotColdTracker.deltaDb
-            val heading = headingDeg
-            hotColdStateForUi = hcState.name
-            hotColdDeltaForUi = hcDelta
-
-            when (hcState) {
-                HotColdTracker.State.APPROACH -> {
-                    if (heading != null && !compassUntrusted) {
-                        blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — идите прямо"
-                        blindArrowActive = true
+        when (arrowMode) {
+            ArrowMode.HOT_COLD -> {
+                if (blindActive && mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING) {
+                    if (hotColdTracker.deltaDb == null) {
+                        // First ~60 s before both 30 s windows fill.
+                        blindNote = "СБОР БАЗЫ ТЕПЛО/ХОЛОД (~60 с) — идите прямо"
+                        blindArrowActive = false
                         hotColdArrowActive = true
-                        lastRealBlindMs = nowMs
-                        return heading
+                        return null
                     }
-                    /* Курса нет — стрелку не ведём. */
-                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
-                    blindArrowActive = false
-                    hotColdArrowActive = true
-                    return null
-                }
-                HotColdTracker.State.RECEDE -> {
-                    if (heading != null && !compassUntrusted) {
-                        blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — развернитесь"
-                        blindArrowActive = true
-                        hotColdArrowActive = true
-                        lastRealBlindMs = nowMs
-                        return (heading + 180.0) % 360.0
+                    val hcState = hotColdTracker.state
+                    val hcDelta = hotColdTracker.deltaDb
+                    val heading = headingDeg
+                    hotColdStateForUi = hcState.name
+                    hotColdDeltaForUi = hcDelta
+                    when (hcState) {
+                        HotColdTracker.State.APPROACH -> {
+                            if (heading != null && !compassUntrusted) {
+                                blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — идите прямо"
+                                blindArrowActive = true
+                                hotColdArrowActive = true
+                                lastRealBlindMs = nowMs
+                                return heading
+                            }
+                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            blindArrowActive = false
+                            hotColdArrowActive = true
+                            return null
+                        }
+                        HotColdTracker.State.RECEDE -> {
+                            if (heading != null && !compassUntrusted) {
+                                blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — развернитесь"
+                                blindArrowActive = true
+                                hotColdArrowActive = true
+                                lastRealBlindMs = nowMs
+                                return (heading + 180.0) % 360.0
+                            }
+                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            blindArrowActive = false
+                            hotColdArrowActive = true
+                            return null
+                        }
+                        HotColdTracker.State.FLAT -> {
+                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            blindArrowActive = false
+                            hotColdArrowActive = true
+                            return null
+                        }
                     }
-                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
-                    blindArrowActive = false
-                    hotColdArrowActive = true
-                    return null
-                }
-                HotColdTracker.State.FLAT -> {
-                    blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
-                    blindArrowActive = false
-                    hotColdArrowActive = true
-                    return null
+                } else {
+                    hotColdStateForUi = null
+                    hotColdDeltaForUi = null
                 }
             }
-        } else {
-            hotColdStateForUi = null
-            hotColdDeltaForUi = null
+            ArrowMode.SCAN_360 -> {
+                hotColdStateForUi = null
+                hotColdDeltaForUi = null
+                if (scan.phase == Scan360.Phase.RUNNING) {
+                    blindArrowActive = false
+                    return null
+                }
+                if (scan.phase == Scan360.Phase.DONE) {
+                    val scanRes = scan.result
+                    if (scanRes != null && scanRes.gate != Scan360.Gate.LOW && !compassUntrusted) {
+                        blindNote = "СКАН 360° завершён — φ=${"%.0f".format(scanRes.bearingDeg)}°"
+                        blindArrowActive = true
+                        return scanRes.bearingDeg
+                    }
+                    blindArrowActive = false
+                    return null
+                }
+                blindArrowActive = false
+                return null
+            }
+            ArrowMode.AUTO -> {
+                hotColdStateForUi = null
+                hotColdDeltaForUi = null
+            }
         }
 
         // Приоритет слепых направлений: живой пик/модель скана > оценка
@@ -2839,9 +2862,13 @@ class NavigatorEngine {
                 "${"%.0f".format(GO_TO_SIGMA_M)} м — мало спутников/маскировка приватности; " +
                 "стрелка ведёт по сигналу, не по координатам]"
         } ?: ""
+        /* ownFrozen: GNSS coordinates frozen — surface in advice. */
+        val frozenNote = if (ownFrozen) {
+            " [GNSS ЗАМОРОЖЕН — координаты не обновляются, идите по ТЕПЛО/ХОЛОД]"
+        } else ""
         if (mode == NavMode.FOUND) {
             val sf = fastSignalDb()
-            return "ЦЕЛЬ РЯДОМ (S≈${sf?.let { "%.0f".format(it) } ?: "—"} дБм) — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote"
+            return "ЦЕЛЬ РЯДОМ (S≈${sf?.let { "%.0f".format(it) } ?: "—"} дБм) — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote$frozenNote"
         }
         /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
            GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
@@ -2866,7 +2893,7 @@ class NavigatorEngine {
             /* G8: sigmaNote вынесен НАПЕРЁД buildAdvice (до всех ранних return) —
                при σ ≤ GO_TO_SIGMA_M, которое всегда супутствует GO_TO, он пуст. */
             return "ИДИТЕ К ТОЧКЕ GPS маяка (сигма$sig).$distNote$ageNote RSSI — валидатор." +
-                "$coarseNote$abortNote$ownNote"
+                "$coarseNote$abortNote$ownNote$frozenNote"
         }
         if (mode == NavMode.CLOSE) {
             val sb = when (scan.phase) {
@@ -2878,14 +2905,14 @@ class NavigatorEngine {
                         (scanPrompt?.note ?: "Сделайте свободный оборот.")
                 else -> ""
             }
-            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$mountNoteUi$sigmaNote$ownNote"
+            return "БЛИЖНЯЯ ЗОНА — змейка ±2 м, «шаг-и-сравнение».$sb$abortNote$divergenceNote$mountNoteUi$sigmaNote$ownNote$frozenNote"
         }
         // Слепой поиск по сигналу — главный сценарий, когда координат маяка нет.
         // Пошаговый совет важнее прочего: говорим пользователю, ЧТО ДЕЛАТЬ СЕЙЧАС.
         if (blindActive() && mode != NavMode.FOUND) {
             /* sigmaNote — до ownNote: ownNote заканчивается на ']', хвост в квадратных
                скобках должен читаться как отдельная сноска, а не слипаться с ней. */
-            return blindAdviceText(ownNote) + sigmaNote + abortNote + compassNote + divergenceNote + mountNoteUi
+            return blindAdviceText(ownNote) + sigmaNote + abortNote + compassNote + divergenceNote + mountNoteUi + frozenNote
         }
         /* G2: «ОЖИДАНИЕ ПАКЕТОВ…» — только когда пакетов нет И РЕЖИМА нет.
            Выше GO_TO: валидный фикс при пакете без rx_rssi больше не глушится. */
