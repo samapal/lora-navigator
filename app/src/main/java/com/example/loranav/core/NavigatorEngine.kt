@@ -421,8 +421,34 @@ class NavigatorEngine {
     /** Block B: серия пакетов ≥ FOUND_RSSI_DBM подряд — «blind FOUND» без GPS. */
     private var foundRssiStreak = 0
 
+    /**
+     * Section 1 (Mode Hysteresis): серия DIRECT (hops==0) пакетов ниже порога
+     * CLOSE/FOUND для подтверждения понижения режима. Ретранслированные
+     * (hops > 0) и burst_fade пакеты игнорируются.
+     */
+    private var downgradeStreak = 0
+
+    /**
+     * Section 1: момент входа в FOUND или CLOSE (мс) — для dwell-гейта.
+     * Понижение разрешено только после [MODE_DOWNGRADE_DWELL_MS] в режиме.
+     */
+    private var foundCloseEnteredMs = 0L
+
     /** Block B: момент смены режима (wall-clock мс) — для лога «mode: …». */
     private var modeSinceMs = 0L
+
+    /**
+     * Section 1 (FOUND latch): последний валидный bearing перед входом в FOUND.
+     * При FOUND стрелка ведёт на этот bearing (если есть), а не на null/0°.
+     * Приоритет: spatialFix > scan.result > last latched.
+     */
+    private var lastValidFoundBearing: Double? = null
+
+    /**
+     * Section 1 (FOUND latch): момент фиксации lastValidFoundBearing.
+     * Если слишком старый — не латчим (bearing устарел).
+     */
+    private var lastValidFoundBearingMs: Long = 0L
 
     /**
      * Block C: Hot/Cold-арбитраж ведёт стрелку в этом тике (blind-режим, не
@@ -1891,6 +1917,7 @@ class NavigatorEngine {
         // дёргает advice и режим туда-сюда каждые пару пакетов.
         val prevMode = mode
         val inClose = prevMode == NavMode.CLOSE || prevMode == NavMode.FOUND
+        val inFoundOrClose = prevMode == NavMode.FOUND || prevMode == NavMode.CLOSE
         val closeEnter = RssiCalibration.CLOSE_DBM
         val closeExit = RssiCalibration.CLOSE_DBM - CLOSE_HYSTERESIS_DB
         val sFast = fastSignalDb()
@@ -1898,14 +1925,33 @@ class NavigatorEngine {
             (sFast ?: Double.NEGATIVE_INFINITY) >= RssiCalibration.SATURATION_DBM - 5.0
         // Per-packet streak logic
         val isNewPacket = rawSAtMs > 0L && rawSAtMs != lastStreakSampleMs
+        /* Section 1 (Mode Hysteresis): учитываем только DIRECT (hops==0) пакеты.
+           Ретранслированные (hops > 0) не считаются для понижения режима —
+           relayed-пакеты могут не отражать локальный уровень сигнала. */
+        val isDirectPacket = lastHopCount == 0
         if (isNewPacket) {
             lastStreakSampleMs = rawSAtMs
             if (sFast != null && sFast >= FOUND_RSSI_DBM) foundRssiStreak++ else foundRssiStreak = 0
             if (inClose && sFast != null && sFast < closeExit) closeExitStreak++ else closeExitStreak = 0
+            // Section 1: downgrade streak — только direct-пакеты ниже exit-порога
+            if (isDirectPacket && inFoundOrClose && sFast != null && sFast < closeExit) {
+                downgradeStreak++
+            } else if (isDirectPacket) {
+                downgradeStreak = 0
+            }
+            // Ретранслированные и burst_fade пакеты — не трогаем downgradeStreak
         }
         val blindFound = foundRssiStreak >= FOUND_RSSI_STREAK
         val closeCandidate = sFast != null && sFast >= (if (inClose) closeExit else closeEnter)
         val leaveClose = inClose && closeExitStreak >= CLOSE_EXIT_STREAK
+        /* Section 1: dwell-гейт понижения из FOUND/CLOSE.
+           Требования для downgrading:
+           1. ≥ MODE_DOWNGRADE_DWELL_MS (15 с) в режиме
+           2. ≥ MODE_DOWNGRADE_STREAK (6) consecutive DIRECT (hops==0) пакетов ниже порога */
+        val dwellSatisfied = foundCloseEnteredMs > 0 &&
+            (nowMs - foundCloseEnteredMs) >= MODE_DOWNGRADE_DWELL_MS
+        val streakSatisfied = downgradeStreak >= MODE_DOWNGRADE_STREAK
+        val downgradeAllowed = !inFoundOrClose || dwellSatisfied || streakSatisfied
         /* G2/G4/T3.3/R3: блокировка GO_TO.
            - FIELD_FIT: Δ-серия × DELTA_FAIL_MAX при ЛЮБОМ age (H1-фикс: убран
              age>60 гейт — он вечно обходил last-known координаты маяка без
@@ -1921,13 +1967,25 @@ class NavigatorEngine {
             gpsFound || blindFound -> NavMode.FOUND
             fix != null && fix.sigmaM <= GO_TO_SIGMA_M && !goToBlocked -> NavMode.GO_TO
             closeCandidate && !leaveClose -> NavMode.CLOSE
-            inClose && !leaveClose -> NavMode.CLOSE
+            inClose && !leaveClose && downgradeAllowed -> NavMode.CLOSE
+            /* Section 1: без dwell-гейта CLOSE/FOUND держится принудительно,
+               пока не выполнены условия понижения. */
+            inClose && !downgradeAllowed -> NavMode.CLOSE
             fix != null && fix.sigmaM <= 400.0 -> NavMode.GRADIENT
             else -> NavMode.COLD
         }
         if (mode != prevMode) {
+            // Section 1: при входе в FOUND/CLOSE — фиксируем момент для dwell-гейта
+            if (mode == NavMode.FOUND || mode == NavMode.CLOSE) {
+                foundCloseEnteredMs = nowMs
+                downgradeStreak = 0
+            } else {
+                foundCloseEnteredMs = 0L
+            }
+            /* Section 1: при FOUND↔CLOSE↔COLD переходах НЕ сбрасываем
+               HotColdTracker, SpatialLocator — они живут между режимами. */
             modeSinceMs = nowMs
-            Log.w(TAG, "mode: $prevMode→$mode sFast=$sFast sm=$sm dist=$dist foundStreak=$foundRssiStreak closeExit=$closeExitStreak")
+            Log.w(TAG, "mode: $prevMode→$mode sFast=$sFast sm=$sm dist=$dist foundStreak=$foundRssiStreak closeExit=$closeExitStreak downgrade=$downgradeStreak")
         }
 
         // Пеленг: сырое направление от текущего источника — единый писатель
@@ -2112,11 +2170,11 @@ class NavigatorEngine {
      */
     private fun publishBearing(raw: Double?, nowMs: Long, sourceOverride: String? = null) {
         if (scan.phase == Scan360.Phase.RUNNING) {
-            bearing = scanPrompt?.targetDeg
-            bearingSmooth = bearing
-            bearingSmoothMs = nowMs
-            bearingSource = if (bearing != null) "scan-target" else null
-            sourceStreak = 0
+            /* Hotfix 0.3: скан RUNNING больше НЕ пишет bearing.
+               scanPrompt.targetDeg уходит в NavState.scanTargetBearingDeg
+               (UI-кольцо секторов), но стрелка ведёт прежним источником.
+               Return early — bearing остаётся тем, что вычислил
+               computeBearing/updateBlind в этом же тике. */
             return
         }
         if (raw == null) {
@@ -2354,32 +2412,22 @@ class NavigatorEngine {
                     }
                     val hcState = hotColdTracker.state
                     val hcDelta = hotColdTracker.deltaDb
-                    val heading = headingDeg
                     hotColdStateForUi = hcState.name
                     hotColdDeltaForUi = hcDelta
                     when (hcState) {
                         HotColdTracker.State.APPROACH -> {
-                            if (heading != null && !compassUntrusted) {
-                                blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — идите прямо"
-                                blindArrowActive = true
-                                hotColdArrowActive = true
-                                lastRealBlindMs = nowMs
-                                return heading
-                            }
-                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            /* BUG-5 fix: NEVER set bearing = compassHeading.
+                               HotCold даёт только текстовую подсказку; стрелка —
+                               скан/градиент/RayFix, не курс компаса. */
+                            blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — держите направление"
                             blindArrowActive = false
                             hotColdArrowActive = true
                             return null
                         }
                         HotColdTracker.State.RECEDE -> {
-                            if (heading != null && !compassUntrusted) {
-                                blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — развернитесь"
-                                blindArrowActive = true
-                                hotColdArrowActive = true
-                                lastRealBlindMs = nowMs
-                                return (heading + 180.0) % 360.0
-                            }
-                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            /* BUG-5 fix: NEVER set bearing = compassHeading + 180°.
+                               HotCold даёт только текстовую подсказку. */
+                            blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — ищите источник сигнала"
                             blindArrowActive = false
                             hotColdArrowActive = true
                             return null
@@ -2601,13 +2649,10 @@ class NavigatorEngine {
         grad: GradientTracker.Gradient?,
         estM: Double?,
     ): Double? {
-        /* «Стоп-и-смотри» Скан-360°: пока скан идёт, стрелка ведёт НЕ на маяк,
-           а на центр ближайшего незаполненного бина — пользователь поворачивается
-           вместе с телефоном/пеленгатором и замирает, когда стрелка встанет.
-           Авто-отключение режима — при полном покрытии (Scan360.finish). */
-        if (scan.phase == Scan360.Phase.RUNNING && !linkLost) {
-            return scanPrompt?.targetDeg
-        }
+        /* Hotfix 0.3: Scan RUNNING target больше НЕ ведёт стрелку.
+           scanPrompt.targetDeg уходит в NavState.scanTargetBearingDeg (UI-кольцо),
+           но стрелка ведёт преждним источником (градиент/RayFix/скан-DONE).
+           */
         /* G0: ownCoarseUsed — стрелка идёт от грубого own или от хорошего own.
            Показывается в advice (G6/G8) и в NavState. */
         bearingOwnCoarseUsed = own == null && ownCoarse != null
@@ -2617,8 +2662,29 @@ class NavigatorEngine {
            градиент/RayFix/пассивные бины по-прежнему питаются хорошим фиксом. */
         val oNav = own ?: ownCoarse.takeIf { mode == NavMode.GO_TO } ?: return null
         when {
-            mode == NavMode.FOUND -> return null
-            mode == NavMode.GO_TO && fix != null ->
+            /* Section 1 (FOUND latch priority chain):
+               a) spatialFix (если own есть и dist ≤ 20 м) → bearing к spatialFix
+               b) последний валидный spatial/scan bearing → latch
+               c) иначе: null (НИКОГДА не 0°) */
+            mode == NavMode.FOUND -> {
+                val oFound = own ?: return null
+                // a) Пространственная оценка — самый точный источник в FOUND
+                val sf = spatialFix
+                if (sf != null && sf.sigmaM <= SPATIAL_ARROW_SIGMA_M && !sf.bimodal) {
+                    val brg = Geo.bearing(oFound.lat, oFound.lon, sf.lat, sf.lon)
+                    lastValidFoundBearing = brg
+                    lastValidFoundBearingMs = System.currentTimeMillis()
+                    return brg
+                }
+                // b) Последний latch-azimut (spatial или scan)
+                if (lastValidFoundBearing != null) return lastValidFoundBearing
+                // c) Ничего нет — null, НЕ 0°
+                return null
+            }
+            /* Addendum v5.2: GO_TO (Beacon GPS Fix) — Priority #2 (после LINK_LOST, перед blind-приоритетами).
+               Freshness gate: fix age <= 90s (строже, чем MAX_USABLE_AGE_S=300s в BeaconTracker).
+               Δ-test: deltaFailStreak < DELTA_FAIL_MAX (блокировка GO_TO при расхождении GPS ↔ RSSI). */
+            mode == NavMode.GO_TO && fix != null && fix.ageS <= 90.0 && deltaFailStreak < DELTA_FAIL_MAX ->
                 return Geo.bearing(oNav.lat, oNav.lon, fix.lat, fix.lon)
             // 2. RayFix дал координаты цели (из сканов ИЛИ градиент-лучей) —
             //    идём к точке пересечения. ownCoarse здесь НЕ используется:
@@ -3208,6 +3274,19 @@ class NavigatorEngine {
 
         /** Block B: серия пакетов ≥ FOUND_RSSI_DBM для blind FOUND. */
         const val FOUND_RSSI_STREAK = 3
+
+        /**
+         * Section 1 (Mode Hysteresis): минимальное время (мс) в FOUND/CLOSE
+         * перед допустимым понижением. Предотвращает мгновенный downgrading
+         * при одиночном всплеске /падения RSSI.
+         */
+        const val MODE_DOWNGRADE_DWELL_MS = 15_000L
+
+        /**
+         * Section 1: серия DIRECT (hops==0) пакетов ниже exit-порога
+         * для подтверждения понижения из FOUND/CLOSE.
+         */
+        const val MODE_DOWNGRADE_STREAK = 6
 
         /** G2: порог σ координат маяка для GO_TO, м. */
         const val GO_TO_SIGMA_M = 100.0

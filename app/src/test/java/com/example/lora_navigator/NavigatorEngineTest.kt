@@ -331,12 +331,10 @@ class NavigatorEngineTest {
         e.onSample(beaconSample(rssi = -95, snr = 10.0), nowMs = t)
         t += 500L
         e.tick(nowMs = t)
-        val target = e.scanPromptDebug?.targetDeg
-        if (target != null) {
-            assertEquals("стрелка = целевой бин без задержки", target, e.state().bearingDeg!!, 0.001)
-            assertEquals("scan-target", e.bearingSourceDebug)
-        }
-        // Если prompt ещё bootstrap (target=null) — стрелка null, тоже честно.
+        // Hotfix 0.3: scan RUNNING no longer writes scanPrompt.targetDeg to bearing.
+        // publishBearing() returns early during RUNNING; bearing stays null (or
+        // whatever computeBearing/updateBlind computed in this tick).
+        assertNull("bearing не пишется из scanPrompt во время RUNNING", e.state().bearingDeg)
     }
 
     /**

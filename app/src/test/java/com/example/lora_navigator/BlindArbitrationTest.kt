@@ -340,4 +340,88 @@ class BlindArbitrationTest {
             region == null || region.source != "gps",
         )
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Addendum v5.2: GO_TO (Beacon GPS Fix) — Priority #2
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * Addendum v5.2 test: fresh beaconFix passing Δ-test takes priority over
+     * SpatialLocator and HotCold. Verifies that GO_TO mode is preserved and
+     * bearing points directly to the beacon GPS fix.
+     */
+    @Test
+    fun goToPriority_overridesSpatialAndHotCold() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val originLat = 45.0
+        val originLon = 35.0
+        val t0 = 1_700_000_000_000L  // Consistent with pos.timeSec = 1_700_000_000 (BeaconTracker clock-skew check)
+        // Цель в 200 м на северо-востоке.
+        val targetLat = originLat + 140.0 / 110540.0  // ~140 м север
+        val targetLon = originLon + 140.0 / (111320.0 * cos(Math.toRadians(originLat)))  // ~140 м восток
+        // Сигнал на 200 м: S = −30 − 30·log10(200) ≈ −93 дБм.
+        val rssi200 = (-30.0 - 30.0 * log10(200.0)).toInt()
+
+        // Пользователь на месте.
+        e.onOwnFix(ownFix(originLat, originLon, t0))
+        e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
+
+        // Пакет с POSITION_APP (fresh GPS fix, age=0s).
+        val nowSec = 1_700_000_000L
+        val pos = beaconPos(targetLat, targetLon, nowSec, sats = 8)
+        e.onSample(beaconSample(rssi = rssi200, pos = pos, packetId = 1), nowMs = t0 + 1_000L)
+
+        //_ticks_чтобы режим установился (GO_TO требует фикс + consistency).
+        for (i in 0 until 5) {
+            e.tick(nowMs = t0 + 1_000L + i * 1_000L)
+        }
+
+        val state = e.state()
+        // GO_TO должен быть активен (fix свежий, Δ-test не провален).
+        assertEquals("режим GO_TO при свежем beaconFix", com.example.loranav.core.NavMode.GO_TO, state.mode)
+        // Bearing должен указывать на beacon GPS fix (не на spatial/HotCold).
+        val bearing = state.bearingDeg
+        assertNotNull("bearing установлен в GO_TO", bearing)
+        // Проверим направление: цель на северо-востоке (~45°).
+        val expectedBrg = Geo.bearing(originLat, originLon, targetLat, targetLon)
+        assertEquals("bearing указывает на beaconFix", expectedBrg, bearing!!, 5.0)
+    }
+
+    /**
+     * Addendum v5.2 test: stale beaconFix (> 90s) falls back to blind priorities.
+     */
+    @Test
+    fun goToPriority_staleBeaconFix_fallsBackToBlind() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val originLat = 45.0
+        val originLon = 35.0
+        val t0 = 2_000_000L
+        val targetLat = originLat + 0.001
+        val targetLon = originLon
+        val rssi100 = (-30.0 - 30.0 * log10(100.0)).toInt()
+
+        e.onOwnFix(ownFix(originLat, originLon, t0))
+        e.setBlindMode(true)
+        e.setArrowMode(NavigatorEngine.ArrowMode.AUTO)
+
+        // Пакет со СТАРЫМ beaconFix (age = 100s > 90s gate).
+        val nowSec = 1_700_000_000L
+        val oldTimeSec = nowSec - 100  // fix возраст 100 секунд
+        val pos = beaconPos(targetLat, targetLon, oldTimeSec, sats = 6)
+        e.onSample(beaconSample(rssi = rssi100, pos = pos, packetId = 1), nowMs = t0 + 1_000L)
+
+        for (i in 0 until 5) {
+            e.tick(nowMs = t0 + 1_000L + i * 1_000L)
+        }
+
+        val state = e.state()
+        // Режим НЕ должен быть GO_TO (fix слишком старый).
+        assertTrue(
+            "режим не GO_TO при stale fix: ${state.mode}",
+            state.mode != com.example.loranav.core.NavMode.GO_TO
+        )
+    }
 }

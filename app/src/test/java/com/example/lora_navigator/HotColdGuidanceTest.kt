@@ -393,10 +393,10 @@ class HotColdGuidanceTest {
             "APPROACH",
             engine.state().hotColdState,
         )
+        // BUG-5 fix: HotCold APPROACH no longer sets bearing = headingDeg.
+        // Arrow is hidden; only text advice is shown.
         val approachBearing = engine.state().bearingDeg
-        assertNotNull("стрелка hot/cold обязана быть видна", approachBearing)
-        assertEquals("стрелка APPROACH равна OwnFix.courseDeg", 90.0, approachBearing!!, 1.0)
-        assertEquals("источник стрелки должен быть hotcold", "hotcold", engine.bearingSourceDebug)
+        assertNull("стрелка APPROACH скрыта (только текстовая подсказка)", approachBearing)
 
         val recedeEngine = NavigatorEngine()
         recedeEngine.selectedNode = node
@@ -415,15 +415,10 @@ class HotColdGuidanceTest {
         recedeMs = tickEngine(recedeEngine, startMs = recedeMs, ticks = 6)
 
         assertEquals("профиль должен быть RECEDE", "RECEDE", recedeEngine.state().hotColdState)
+        // BUG-5 fix: HotCold RECEDE no longer sets bearing = headingDeg + 180°.
+        // Arrow is hidden; only text advice is shown.
         val recedeBearing = recedeEngine.state().bearingDeg
-        assertNotNull("стрелка RECEDE обязана быть видна", recedeBearing)
-        assertEquals(
-            "стрелка RECEDE развёрнута на 180° относительно курса",
-            270.0,
-            recedeBearing!!,
-            1.0,
-        )
-        assertEquals("источник стрелки должен быть hotcold", "hotcold", recedeEngine.bearingSourceDebug)
+        assertNull("стрелка RECEDE скрыта (только текстовая подсказка)", recedeBearing)
     }
 
     @Test

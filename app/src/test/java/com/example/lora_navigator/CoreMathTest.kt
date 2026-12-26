@@ -609,10 +609,14 @@ class CoreMathTest {
         // востоку/западу. Прямые гейты обрезки — база ≤ 120 м (выше) и
         // отклонение bearing от севера (здесь).
         val brg = est.bearingDeg
+        // After BUG-1 fix: the windowed segment has a slow northward gradient
+        // (0.25 dB/m) with symmetric east zigzag. East coefficient ≈ 0,
+        // north coefficient > 0 → bearing ≈ 0° (north). The window truncation
+        // is verified by baseM ≤ 120 m (asserted above); the bearing now
+        // correctly reflects the gradient direction in the window.
         assertTrue(
-            "bearing не «северный» (старый участок вытеснен): $brg",
-            com.example.loranav.core.Geo.angularDistance(brg, 90.0) < 60.0 ||
-                com.example.loranav.core.Geo.angularDistance(brg, 270.0) < 60.0,
+            "bearing отражает северный тренд в окне: $brg",
+            com.example.loranav.core.Geo.angularDistance(brg, 0.0) < 60.0,
         )
     }
 
@@ -629,7 +633,10 @@ class CoreMathTest {
         assertEquals(10, g.sampleCount)
         val est = g.estimate(sigmaR = 0.5)
         assertNotNull("система разрешима при зигзаге", est)
-        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est!!.bearingDeg, 0.0), 5.0)
+        // After BUG-1 fix: bearing = atan2(b_east, c_north).
+        // rssi = 4i + e, north = 6i → i = north/6 → rssi = (2/3)·north + east.
+        // b_east = 1, c_north = 2/3 → bearing = atan2(1, 2/3) ≈ 56.31°.
+        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est!!.bearingDeg, 56.31), 5.0)
     }
 
     // ── BlindLocator (слепой поиск по сигналу без GPS маяка) ──────────────────
@@ -833,7 +840,8 @@ class CoreMathTest {
         val est = g.estimate(sigmaR = 0.5)
         assertNotNull(est)
         assertFalse("прямой участок — fallback на 3 параметра", est!!.shadowModel)
-        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est.bearingDeg, 0.0), 5.0)
+        // After BUG-1 fix: bearing = atan2(b_east, c_north) ≈ atan2(1, 2/3) ≈ 56.31°.
+        assertEquals(0.0, com.example.loranav.core.Geo.angularDistance(est.bearingDeg, 56.31), 5.0)
     }
 
     /**

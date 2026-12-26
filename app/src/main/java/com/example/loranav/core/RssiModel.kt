@@ -305,7 +305,9 @@ class GradientTracker(
             doubleArrayOf(n, se, sn, se, see, sen, sn, sen, snn),
             doubleArrayOf(sy, sey, sny),
         ) ?: return null
-        val (b, c) = Pair(sol[0], sol[1])
+        // BUG-1 FIX: design matrix is [1, e, n] -> sol = (intercept, b_east, c_north).
+        // Previously took sol[0] (intercept ~ -100 dBm) as b_east, forcing bearing ~ 270 deg.
+        val (b, c) = Pair(sol[1], sol[2])
         val gain = hypot(b, c)
         val bearing = (Math.toDegrees(atan2(b, c)) + 360.0) % 360.0
         // Оценка Δ на базе: проекция градиента на смещение конец-конец

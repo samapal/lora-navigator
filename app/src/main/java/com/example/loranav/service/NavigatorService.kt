@@ -540,6 +540,15 @@ class NavigatorService : Service() {
             engine.selectedNode = nodeNum
             engine.resetForNode()
             link.stopPings()
+            
+            // Addendum v5.2: Clean search finish on beacon deselect.
+            if (nodeNum == null) {
+                // 1. Flush session log to disk (don't close — session may resume).
+                flushSessionLogFile()
+                // 2. Stop high-frequency GPS tracking (return to idle/standby).
+                stopGps()
+            }
+            
             // T2.1: смена маяка — пинг-петля стартует с текущего решения о темпе
             // (скан не идёт → консервативные 12 с; LinkManager гейтит ускорение).
             currentPingPeriodMs = engine.desiredPingPeriodMs()
@@ -1189,6 +1198,15 @@ class NavigatorService : Service() {
         runCatching { logFile?.flush() }
         runCatching { logFile?.close() }
         logFile = null
+    }
+
+    /** Addendum v5.2: Flush buffered session log to disk without closing (for clean-finish on deselect).
+     *  Session may resume if a new beacon is selected later. */
+    private fun flushSessionLogFile() {
+        scope.launch(logDispatcher) {
+            runCatching { logFile?.flush() }
+                .onFailure { Log.w(TAG, "sessionLog: flush не удался: ${it.message}") }
+        }
     }
 
     /**

@@ -554,9 +554,15 @@ function drawCompass(){
   /* A3: кратчайшая дуга через angDiff (определён ниже в loop): прежняя
      формула ломалась при (tg-arrow)<−540 (JS % со знаком) — стрелка
      уводила в другую сторону. arrow нормализуется после каждого кадра. */
-  var tg=lastAb!=null?angDiff(lastAb,heading):(Date.now()/8)%360;
+  /* BUG-4 FIX: при lastAb == null (bearing не определён) стрелка НЕ рисуется.
+     Раньше fallback вёл на (Date.now()/8)%360 — декоративное вращение, которое
+     пользователь мог принять за «север» (0°). Теперь стрелка скрыта (opacity 0).
+     Текст #brg обновляется отдельно: 'НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО'. */
+  var hasBearing=lastAb!=null;
+  if(hasBearing){
+  var tg=angDiff(lastAb,heading);
   arrow=(arrow+angDiff(tg,arrow)*.2+360)%360;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.shadowColor='#f22';cx.shadowBlur=14*d;
-  cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();
+  cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();}else{cx.globalAlpha=0.15;arrow=0;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();cx.globalAlpha=1;}
   cx.shadowBlur=0;cx.fillStyle='#050505';cx.beginPath();cx.arc(0,0,Rr*.05,0,TAU);cx.fill();cx.strokeStyle='#ff2a2a';cx.lineWidth=2*d;cx.stroke();
   /* ARROW_TRACE (полевая отладка 24.12): при длинном тапе на компас —
      последние 10 строк трейса писателя стрелки поверх розы (без adb).
@@ -999,7 +1005,7 @@ function frame(t){requestAnimationFrame(frame);
      цель/трек/эллипс/линия «ИДИТЕ» рисуются всегда. Хук оставлен для
      совместимости: bridge.js больше не экспортирует renderFrame. */drawMap()}}
 requestAnimationFrame(frame);
-setInterval(function(){$('clk').textContent=new Date().toLocaleTimeString('ru-RU');$('hd').textContent=String(Math.round(heading)%360).padStart(3,'0')+'°';$('brg').textContent=lastAb==null?'---':String(Math.round((lastAb+360)%360)%360).padStart(3,'0')+'°'},500);
+setInterval(function(){$('clk').textContent=new Date().toLocaleTimeString('ru-RU');$('hd').textContent=String(Math.round(heading)%360).padStart(3,'0')+'°';var brgEl=$('brg');if(lastAb==null){brgEl.textContent='НЕ ОПРЕДЕЛЕНО';brgEl.style.color='#ff6b6b'}else{brgEl.textContent=String(Math.round((lastAb+360)%360)%360).padStart(3,'0')+'°';brgEl.style.color=''}},500);
 
 /* ---------- нативный мост (Android WebView + NavigatorService) ---------- */
 window.LN={
