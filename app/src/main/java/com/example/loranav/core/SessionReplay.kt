@@ -99,6 +99,22 @@ object SessionReplay {
         val sourceSwitchesPerMin: Double? = null,
         /** Regime changes per minute on the walking segment. */
         val zoneSwitchesPerMin: Double? = null,
+        /**
+         * §9: source changes per minute STRICTLY INSIDE ZONE_GUIDE (target ≤ 2.0).
+         *
+         * Отличается от [sourceSwitchesPerMin] знаменателем и числителем:
+         *  - знаменатель — минуты, ПРОВЕДЁННЫЕ В ZONE_GUIDE (а не весь сеанс),
+         *    иначе режим, занятый 2 минуты из 34, размазал бы 4 смены по
+         *    всему сеансу и метрика выглядела бы приемлемой;
+         *  - числитель — смены источника, у которых ОБА конца в ZONE_GUIDE
+         *    (переход BOOTSTRAP → ZONE_GUIDE сам по себе не «дрожание» в зоне).
+         * null — ZONE_GUIDE в прогоне не встречался.
+         */
+        val zoneSourceSwitchesPerMin: Double? = null,
+        /** Minutes spent in ZONE_GUIDE during the run (denominator of the above). */
+        val zoneMinutes: Double? = null,
+        /** Source changes counted strictly inside ZONE_GUIDE (numerator). */
+        val zoneSourceSwitches: Int = 0,
         /** Bearing jumps > [BEARING_JUMP_DEG] between neighbouring usable packets. */
         val bearingJumps120: Int = 0,
         /** Share of ZONE_GUIDE events within [ZONE_DEV_THRESHOLD_DEG] of the zone centre. */
@@ -427,6 +443,16 @@ object SessionReplay {
         var zoneEvents = 0
         var zoneWithin = 0
 
+        /* §9: метрика «смен источника/мин строго внутри ZONE_GUIDE».
+           Знаменатель — минуты, проведённые в ZONE_GUIDE; числитель — смены,
+           у которых ОБА конца в ZONE_GUIDE. prevZone нужен, чтобы не засчитать
+           сам вход в зону как дрожание источника. */
+        var zoneSpanMs = 0L
+        var zoneLastMs: Long? = null
+        var zoneSourceSwitches = 0
+        var prevZone = false
+        var prevZoneSource: String? = null
+
         for (ev in events) {
             if (ev.snapshot) {
                 // Map-snapshot: the log's own position record. Feed it as a fix so
@@ -561,9 +587,31 @@ object SessionReplay {
             }
             if (lastSource != null && decision.source != lastSource) regimeSwitches++
 
+            /* §9: ZONE-only смена источника. Считаем только переходы, целиком
+               лежащие в ZONE_GUIDE: вход в зону (prevZone == false) — это не
+               дрожание внутри зоны, а смена режима. */
+            val inZone = regime == Regime.ZONE_GUIDE
+            if (inZone) {
+                if (zoneLastMs == null) {
+                    zoneLastMs = ev.t
+                } else {
+                    zoneSpanMs += (ev.t - zoneLastMs).coerceAtLeast(0L)
+                }
+                zoneLastMs = ev.t
+                if (prevZone && prevZoneSource != null && decision.source != prevZoneSource) {
+                    zoneSourceSwitches++
+                }
+                prevZoneSource = decision.source
+            }
+            prevZone = inZone
+
             lastSource = decision.source
             lastBearing = decision.bearing
         }
+
+        /* Хвостовая секция: ZONE_GUIDE мог закончиться не на последнем пакете —
+           интервал от последнего zone-события до конца сеанса в зону не входит. */
+        val zoneMin = if (zoneSpanMs > 0) zoneSpanMs / 60_000.0 else null
 
         val spanMin = if (base.firstPacketMs != null && base.lastPacketMs != null) {
             ((base.lastPacketMs - base.firstPacketMs) / 60_000.0)
@@ -577,6 +625,10 @@ object SessionReplay {
             nullArrowCloseFound = nullCloseFound,
             sourceSwitchesPerMin = if (spanMin != null && spanMin > 0) srcSwitches / spanMin else null,
             zoneSwitchesPerMin = if (spanMin != null && spanMin > 0) regimeSwitches / spanMin else null,
+            zoneSourceSwitchesPerMin =
+                if (zoneMin != null && zoneMin > 0) zoneSourceSwitches / zoneMin else null,
+            zoneMinutes = zoneMin,
+            zoneSourceSwitches = zoneSourceSwitches,
             bearingJumps120 = jumps,
             zoneDeviationOver30Share =
                 if (zoneEvents > 0) zoneWithin.toDouble() / zoneEvents else null,
@@ -705,6 +757,8 @@ object SessionReplay {
             append(reportTable("null arrow CLOSE/FOUND", field.nullArrowCloseFound.toString(), legacy.nullArrowCloseFound.toString(), v3.nullArrowCloseFound.toString()))
             append(reportTable("source switches/min", num(field.sourceSwitchesPerMin), num(legacy.sourceSwitchesPerMin), num(v3.sourceSwitchesPerMin)))
             append(reportTable("regime switches/min", "n/a", num(legacy.zoneSwitchesPerMin), num(v3.zoneSwitchesPerMin)))
+            append(reportTable("ZONE-only source switches/min (≤2.0)", "n/a", num(legacy.zoneSourceSwitchesPerMin), num(v3.zoneSourceSwitchesPerMin)))
+            append(reportTable("ZONE minutes", "n/a", num(legacy.zoneMinutes), num(v3.zoneMinutes)))
             append(reportTable("bearing jumps >120°", field.bearingJumps120.toString(), legacy.bearingJumps120.toString(), v3.bearingJumps120.toString()))
             append(reportTable("ZONE ≤30° share", "n/a", pct(legacy.zoneDeviationOver30Share), pct(v3.zoneDeviationOver30Share)))
             append("\nAssumptions:\n")

@@ -1113,6 +1113,11 @@ class NavigatorEngine {
         regimeRecedeStreak = 0
         regimeJustChanged = false
         regimeSnapped = null
+        /* Счётчики snap — диагностика сеанса, но смена маяка обнуляет и их:
+           иначе счётчик нового сеанса включал бы пропуски старого и «snap ≤ 1
+           тик» стало бы невозможно проверить по живому движку. */
+        regimeSnapCount = 0
+        regimeSnapArmedCount = 0
         lastValidArrowBearing = null
         lastValidArrowMs = 0L
         arrowHold = ArrowHold.NONE
@@ -2416,6 +2421,44 @@ class NavigatorEngine {
     private var regimeJustChanged: Boolean = false
 
     /**
+     * v5 P1: число раз, когда regime-snap ДЕЙСТВИТЕЛЬНО пропустил источник —
+     * то есть [regimeJustChanged] был поднят и [publishBearing] применил новый
+     * источник в этом же тике, минуя [SOURCE_SWITCH_STREAK].
+     *
+     * Чисто диагностический счётчик: на поведение не влияет. Нужен, потому что
+     * [regimeJustChanged] потребляется внутри тика и извне его неobserv­ируемо —
+     * без счётчика «snap ≤ 1 тик» (§9) проверялось бы только косвенно.
+     * Растёт ТОЛЬКО при фактическом пропуске: первичная инициализация
+     * (regimeSnapped == null) и смена источника внутри одного режима его не
+     * увеличивают.
+     *
+     * ВАЖНО: этот счётчик меряет ПРИМЕНЕНИЕ, а не решение. Если в тике смены
+     * режима источник не сменился ([publishBearing] вошёл в ветку `else`),
+     * флаг гасится, но пропускать было нечего — счётчик не растёт. Поэтому
+     * «snap ≤ 1 тик» по нему проверяется только на сценарии со СМЕНОЙ
+     * источника; для самого РЕШЕНИЯ см. [regimeSnapArmedCount].
+     */
+    var regimeSnapCount: Int = 0
+        private set
+
+    /**
+     * v5 P1: число раз, когда regime-snap был РАЗРЕШЁН — то есть [updateRegime]
+     * поднял [regimeJustChanged] при фактическом переходе между РАЗНЫМИ
+     * режимами после первичной инициализации.
+     *
+     * Отличается от [regimeSnapCount] тем, что меряет РЕШЕНИЕ, а не
+     * применение: растёт в тике самой смены режима, независимо от того,
+     * сменился ли в этом тике источник стрелки. Именно это и есть контракт §9
+     * («задержка передачи при смене Regime ≤ 1 тик»): решение принимается в
+     * тике смены, а не откладывается на [SOURCE_SWITCH_STREAK] тиков.
+     *
+     * Инвариант: [regimeSnapCount] ≤ [regimeSnapArmedCount] — пропустить
+     * источник можно только тогда, когда это было разрешено.
+     */
+    var regimeSnapArmedCount: Int = 0
+        private set
+
+    /**
      * v5 P1: разрешён ли regime-snap в этом тике — только при ФАКТИЧЕСКОМ
      * переходе между РАЗНЫМИ режимами после первичной инициализации.
      *
@@ -2519,6 +2562,10 @@ class NavigatorEngine {
                гистерезис SOURCE_SWITCH_STREAK. */
             if (regimeSnapped != null) {
                 regimeJustChanged = true
+                // §9: решение о немедленном применении источника принято в тике
+                // самой смены режима — независимо от того, сменился ли там
+                // источник стрелки (см. KDoc regimeSnapArmedCount).
+                regimeSnapArmedCount++
             }
             regimeSnapped = regime
             /* Смена Regime инвалидирует hold — КРОМЕ входа в PROXIMITY:
@@ -2776,6 +2823,8 @@ class NavigatorEngine {
             }
             if (regimeJustChanged) {
                 regimeJustChanged = false
+                // §9: источник применён в тике смены режима — snap засчитан.
+                regimeSnapCount++
             }
         } else {
             sourceStreak = 0
