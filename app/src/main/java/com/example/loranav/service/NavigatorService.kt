@@ -533,27 +533,42 @@ class NavigatorService : Service() {
        гонки состояния. Чтение StateFlow (link.allNodes.value и т.п.)
        thread-safe и остаётся как есть. */
 
-    /** Выбрать маяк; запускает авто-пинги (want_response). */
+    /**
+     * Выбрать маяк; запускает авто-пинги (want_response).
+     *
+     * v5.3: GPS lifecycle fix — GPS stops ONLY in onDestroy(), never here.
+     * Previously, stopGps() in the deselect branch killed the subscription
+     * and the reselect path never restarted it, so own_fix_max_gap_s reached
+     * 3623s in session-20261226-190542. Now:
+     *  - selectNode(nodeNum != null): if (!gpsStarted) startGps() BEFORE startPingLoop.
+     *  - selectNode(null): keep resetForNode(), stopPings(), flushSessionLogFile() —
+     *    but DO NOT stop GPS.
+     *  - Ticker self-heal: if engine.selectedNode != null && !gpsStarted && currentLocOk()
+     *    → startGps() (rate-limited Log.w "gps: self-heal").
+     */
     fun selectNode(nodeNum: Long?) {
         scope.launch {
-            Log.d(TAG, "🎯 selectNode: $nodeNum")
+            Log.d(TAG, "selectNode: nodeNum=$nodeNum gpsStarted=$gpsStarted")
             engine.selectedNode = nodeNum
             engine.resetForNode()
             link.stopPings()
             
-            // Addendum v5.2: Clean search finish on beacon deselect.
+            // v5.3: On deselect, flush log but DO NOT stop GPS.
             if (nodeNum == null) {
-                // 1. Flush session log to disk (don't close — session may resume).
                 flushSessionLogFile()
-                // 2. Stop high-frequency GPS tracking (return to idle/standby).
-                stopGps()
+            } else {
+                // v5.3: Ensure GPS is running before starting ping loop.
+                if (!gpsStarted) {
+                    Log.w(TAG, "selectNode: GPS not started, starting now")
+                    startGps()
+                }
             }
             
             // T2.1: смена маяка — пинг-петля стартует с текущего решения о темпе
             // (скан не идёт → консервативные 12 с; LinkManager гейтит ускорение).
             currentPingPeriodMs = engine.desiredPingPeriodMs()
             if (nodeNum != null) link.startPingLoop(nodeNum)
-            Log.d(TAG, "🎯 selectedNode set to: ${engine.selectedNode}")
+            Log.d(TAG, "selectedNode set to: ${engine.selectedNode}")
         }
     }
 
@@ -1380,6 +1395,29 @@ class NavigatorService : Service() {
                    disconnect) автоматический: фаза скана перестаёт быть
                    RUNNING → следующий тик перезапускает петлю с 12 с. */
                 applyPingCadence(sel)
+                /* v5.3: GPS self-heal — if beacon selected and GPS subscription died
+                   (e.g. provider toggle, FGS type downgrade), restart it. Rate-limited
+                   via gpsSelfHealLogMs to avoid log spam. This was the root cause of
+                   session-20261226-190542: GPS stopped on deselect and never restarted. */
+                if (sel != null && !gpsStarted && currentLocOk()) {
+                    val now = System.currentTimeMillis()
+                    if (now - gpsSelfHealLogMs > GPS_SELF_HEAL_LOG_INTERVAL_MS) {
+                        gpsSelfHealLogMs = now
+                        Log.w(TAG, "gps: self-heal — beacon selected but GPS not running, restarting")
+                    }
+                    startGps()
+                }
+                /* v5.3: GPS STALE_FIX transition — if subscription is alive but no fix
+                   for >45s, transition to STALE_FIX. Back to OK on any new fix (handled
+                   in the LocationListener). This gives the user honest feedback when
+                   GPS stops working (e.g. indoors, tunnel, device throttled). */
+                if (gpsState == GpsState.OK && engine.lastOwnFixMs > 0) {
+                    val ageMs = System.currentTimeMillis() - engine.lastOwnFixMs
+                    if (ageMs > OWN_FIX_MAX_AGE_MS) {
+                        gpsState = GpsState.STALE_FIX
+                        Log.w(TAG, "gps: state OK -> STALE_FIX (age=${ageMs / 1000}s)")
+                    }
+                }
                 /* T3.3.3: сонификация — дёргаем из ТЕМ ЖЕ тика 1 Гц (второй
                    таймер не заводим): выбор паттерна и частоты — чистый
                    core/Sonifier, здесь только исполнение. */
@@ -1612,6 +1650,10 @@ class NavigatorService : Service() {
     /** GPS-листENER уже зарегистрирован — повторные попытки не нужны. */
     private var gpsStarted = false
 
+    /** v5.3: Rate-limit for GPS self-heal log in ticker (avoid spam). */
+    @Volatile
+    private var gpsSelfHealLogMs = 0L
+
     /** Повторная попытка GPS, пока разрешение не выдано (см. startGps). */
     private var gpsRetryJob: Job? = null
 
@@ -1632,6 +1674,9 @@ class NavigatorService : Service() {
 
         /** Фиксы приходят (хотя бы один за сеанс). */
         OK,
+        
+        /** v5.3: Subscription alive but no fix for >45s (stale own). Back to OK on new fix. */
+        STALE_FIX,
     }
 
     /** Текущее состояние GPS-подписки — читается тикером и пушится в UI. */
@@ -1805,6 +1850,12 @@ class NavigatorService : Service() {
             "GPS: подписка ok, фиксов нет" + (ageS?.let { " (последний $it с назад)" } ?: "")
         }
         GpsState.OK -> "GPS: фиксы приходят"
+        GpsState.STALE_FIX -> {
+            val ageS = (System.currentTimeMillis() - engine.lastOwnFixMs) / 1000
+            val acc = engine.own?.accuracyM?.let { "${"%.0f".format(it)} м" } ?: "—"
+            val ptsBlocked = if (engine.spatialLogSize == 0) " (точки не копятся: acc=$acc)" else ""
+            "GPS: фиксы устарели ${ageS} с — подписка жива? выйдите на открытое место$ptsBlocked"
+        }
     }
 
     private fun stopGps() {
@@ -1890,6 +1941,12 @@ class NavigatorService : Service() {
 
         /** Пауза повторной попытки GPS до выдачи разрешения. */
         private const val GPS_RETRY_MS = 5_000L
+
+        /** v5.3: Rate-limit for GPS self-heal log (one per 30s to avoid spam). */
+        private const val GPS_SELF_HEAL_LOG_INTERVAL_MS = 30_000L
+
+        /** v5.3: Own-fix expiry threshold — GPS subscription alive but no fix for >45s → STALE_FIX. */
+        private const val OWN_FIX_MAX_AGE_MS = 45_000L
 
         /** G7: позиция маяка молчит дольше — перезапуск пинг-петли. */
         private const val POSITION_WATCHDOG_MS = 45_000L

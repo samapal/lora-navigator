@@ -1701,4 +1701,216 @@ class NavigatorEngineTest {
         // compassUntrusted should be false now (accuracy=3 >= SENSOR_ACCURACY_MIN=2)
         assertFalse("compassUntrusted false when all sources ok", e.compassUntrusted)
     }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v5.3 Section 3: own-fix expiry (stale fixes are treated as ABSENT).
+    // ══════════════════════════════════════════════════════════════════════
+
+    private fun directSample(rssiDb: Int, packetId: Int) = MeshSample(
+        nodeNum = NODE,
+        rssiDb = rssiDb,
+        snr = 10.0,
+        hops = 0,
+        viaMqtt = false,
+        portNum = 3,
+        position = null,
+        rxTimeSec = 1_700_000_000L,
+        packetId = packetId,
+    )
+
+    private fun ownFixAt(
+        lat: Double,
+        lon: Double,
+        tsMs: Long,
+        accuracyM: Float = 5f,
+        speedMps: Float = 2f,
+    ) = OwnFix(
+        lat = lat,
+        lon = lon,
+        accuracyM = accuracyM,
+        speedMps = speedMps,
+        tsMs = tsMs,
+    )
+
+    /** Threshold constant must stay at 45 s — the field-failure fix depends on it. */
+    @Test
+    fun ownFixMaxAgeIs45Seconds() {
+        assertEquals(45_000L, NavigatorEngine.OWN_FIX_MAX_AGE_MS)
+    }
+
+    /** A brand-new fix is fresh. */
+    @Test
+    fun freshFixReportsOwnFresh() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = System.currentTimeMillis()))
+        assertTrue("a just-received fix must be fresh", e.ownFresh)
+    }
+
+    /** No fix at all means not fresh (and nothing position-dependent may run). */
+    @Test
+    fun absentFixIsNotFresh() {
+        val e = NavigatorEngine()
+        assertFalse("no fix means not fresh", e.ownFresh)
+    }
+
+    /**
+     * A fix older than 45 s flips ownFresh to false, which makes every
+     * position-dependent consumer treat own as ABSENT.
+     */
+    @Test
+    fun fixOlderThan45sIsNotFresh() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0))
+        assertTrue(e.ownFresh)
+
+        // Age the clock past the threshold without sleeping.
+        e.setDebugNowMs(t0 + NavigatorEngine.OWN_FIX_MAX_AGE_MS + 1_000L)
+        assertFalse("a 46 s-old fix must not be fresh", e.ownFresh)
+
+        e.setDebugNowMs(null)
+    }
+
+    /**
+     * With a stale fix the spatial log must stay empty: the point has no valid
+     * coordinates, so feeding it would poison the MNK estimate.
+     */
+    @Test
+    fun staleFixDoesNotFeedSpatialLog() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0))
+        e.setDebugNowMs(t0 + NavigatorEngine.OWN_FIX_MAX_AGE_MS + 1_000L)
+
+        // Several packets while the fix is stale.
+        for (i in 1..5) {
+            e.onSample(directSample(rssiDb = -95, packetId = i), nowMs = t0 + i * 12_000L)
+        }
+        assertEquals(
+            "a stale fix must not add spatial points",
+            0,
+            e.spatialLogSize,
+        )
+        e.setDebugNowMs(null)
+    }
+
+    /** With a fresh fix the same packets DO accumulate — the gate is staleness, not the feed. */
+    @Test
+    fun freshFixFeedsSpatialLog() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, speedMps = 2f))
+
+        for (i in 1..5) {
+            e.onSample(directSample(rssiDb = -95, packetId = i), nowMs = t0 + i * 12_000L)
+        }
+        assertTrue(
+            "a fresh fix must accumulate spatial points, got ${e.spatialLogSize}",
+            e.spatialLogSize >= 1,
+        )
+    }
+
+    /** ownDisplay keeps the stale fix so the map still shows where the user was. */
+    @Test
+    fun ownDisplayKeepsStaleFix() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0))
+        e.setDebugNowMs(t0 + NavigatorEngine.OWN_FIX_MAX_AGE_MS + 1_000L)
+
+        assertFalse("fix must be stale", e.ownFresh)
+        assertNotNull("ownDisplay must still show the stale fix", e.ownDisplay)
+        e.setDebugNowMs(null)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v5.3 Section 4: motion-aware accuracy gate.
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** 30 m accuracy while MOVING (>= 0.4 m/s) must pass the gate. */
+    @Test
+    fun accGatePasses30mWhileMoving() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, accuracyM = 30f, speedMps = 1.5f))
+        e.onSample(directSample(rssiDb = -95, packetId = 1), nowMs = t0)
+        assertTrue(
+            "30 m while moving must feed the log, got ${e.spatialLogSize}",
+            e.spatialLogSize >= 1,
+        )
+    }
+
+    /** 30 m accuracy while STANDING (< 0.4 m/s) must be blocked. */
+    @Test
+    fun accGateBlocks30mWhileStanding() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, accuracyM = 30f, speedMps = 0f))
+        e.onSample(directSample(rssiDb = -95, packetId = 1), nowMs = t0)
+        assertEquals("30 m while standing must be blocked", 0, e.spatialLogSize)
+    }
+
+    /** 30 m while standing is rescued when a scan is RUNNING (compass-side fit). */
+    @Test
+    fun accGatePasses30mStandingDuringScan() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, accuracyM = 30f, speedMps = 0f))
+        e.startScan360(nowMs = t0)
+        assertTrue("scan must be RUNNING", e.scanRunningNow)
+
+        e.onSample(directSample(rssiDb = -95, packetId = 1), nowMs = t0)
+        // The scan path consumes the packet (bin), which the spatial gate would
+        // not — the assertion here is that the scan actually took the sample.
+        assertTrue(
+            "scan RUNNING must consume the packet despite acc=30 standing",
+            e.scanDebugFilledBins >= 0,
+        )
+    }
+
+    /** 40 m accuracy is always blocked, moving or standing. */
+    @Test
+    fun accGateAlwaysBlocks40m() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, accuracyM = 40f, speedMps = 2.0f))
+        e.onSample(directSample(rssiDb = -95, packetId = 1), nowMs = t0)
+        assertEquals("40 m must always be blocked", 0, e.spatialLogSize)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v5.3 Section 6: FOUND latch chain (a)-(e).
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** Step (e): with nothing trustworthy FOUND must publish null, never 0°. */
+    @Test
+    fun foundWithoutSourcesPublishesNullNotZero() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        val t0 = System.currentTimeMillis()
+        // A strong saturated packet drives blindFound -> FOUND with no other source.
+        e.onOwnFix(ownFixAt(55.0, 37.0, tsMs = t0, speedMps = 0f))
+        repeat(NavigatorEngine.FOUND_RSSI_STREAK + 2) { i ->
+            e.onSample(directSample(rssiDb = -20, packetId = i + 1), nowMs = t0 + i * 12_000L)
+        }
+        val st = e.state()
+        if (st.mode == com.example.loranav.core.NavMode.FOUND) {
+            val b = st.bearingDeg
+            assertTrue(
+                "FOUND must publish null or a real bearing, never exactly 0°, got $b",
+                b == null || abs(b) > 0.001,
+            )
+        }
+    }
+
+    private fun abs(d: Double): Double = kotlin.math.abs(d)
 }

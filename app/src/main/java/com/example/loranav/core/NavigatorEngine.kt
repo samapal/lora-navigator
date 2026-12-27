@@ -79,6 +79,30 @@ class NavigatorEngine {
     var lastOwnFixMs: Long = 0L
         private set
 
+    /**
+     * v5.3: Wall-clock reference used by [ownFresh] and the stale-fix advice.
+     * Defaults to [System.currentTimeMillis]; unit tests override it to age a
+     * fix without sleeping (see [setDebugNowMs]).
+     */
+    private var debugNowMs: Long? = null
+
+    /**
+     * v5.3: Override the wall clock for own-fix freshness (unit tests only).
+     * Passing null restores [System.currentTimeMillis].
+     */
+    fun setDebugNowMs(ms: Long?) {
+        debugNowMs = ms
+    }
+
+    /**
+     * v5.3: True if own fix is fresh (received within OWN_FIX_MAX_AGE_MS).
+     * When false, own is treated as ABSENT for spatial/gradient/scan/odometer/acc-gate/bearing.
+     * This prevents stale GPS from poisoning navigation when subscription dies silently.
+     */
+    val ownFresh: Boolean
+        get() = own != null &&
+            ((debugNowMs ?: System.currentTimeMillis()) - lastOwnFixMs <= OWN_FIX_MAX_AGE_MS)
+
     var headingDeg: Double? = null
         private set
 
@@ -489,6 +513,9 @@ class NavigatorEngine {
 
     /** Момент последнего реального blind-bearing (для stale-arrow guard), мс. */
     private var lastRealBlindMs: Long = 0L
+
+    /** v5.3 Section 8: rate-limit for the compass-block diagnostics log, ms. */
+    private var lastCompassDiagMs: Long = 0L
 
     /** Fix 5: rate-limit flag for acc-gate Log.w (one per episode). */
     private var accGateLogged = false
@@ -1309,15 +1336,41 @@ class NavigatorEngine {
            применяется сама. */
         if (oneTapCalibrating) offerOneTapSample(sTrue)
 
-        /* Fix 5: GNSS accuracy gate — skip gradient/spatial/scan when
-           own.accuracyM > 35.0 (field evidence: acc=76.1 m with frozen
-           coordinates and speed=3.56 m/s). Position packets and logging
-           still pass. Rate-limit one Log.w per episode. */
-        val accGateBlocked = own != null && own!!.accuracyM > 35.0f
+        /* v5.3 Section 3: own fix freshness. A fix older than OWN_FIX_MAX_AGE_MS is
+           treated as ABSENT for every position-dependent consumer (spatialLog,
+           gradient, scan passive, odometer, acc gate, bearing origins). ownDisplay
+           keeps the stale fix for the UI, marked with "[фикс устарел]".
+           Root cause of session-20261226-190542: the dead GPS kept feeding a
+           3623 s-old fix into the geometry, so points never accumulated and no
+           arrow was ever published (even at S=-24 dBm). */
+        val ownForNav = own?.takeIf { ownFresh }
+
+        /* v5.3 Section 4: MOTION-AWARE accuracy gate. A flat "acc > 35 m" rule
+           blocked everything while standing still in an urban canyon — exactly
+           when the user needs the arrow. New matrix:
+             acc > 35 m                      -> always blocked (geometry is noise)
+             scan RUNNING                    -> never blocked (compass-side fit, GNSS is optional)
+             speed < 0.4 m/s (standing)      -> blocked above 25 m (strict: no parallax)
+             moving                          -> never blocked (odometry gives the baseline)
+           Rate-limited Log.w with the acc/speed/phase reason. */
+        val scanRunningNowGate = scan.phase == Scan360.Phase.RUNNING
+        val of = ownForNav
+        val accGateBlocked = of != null && when {
+            of.accuracyM > 35.0f -> true
+            scanRunningNowGate -> false
+            of.speedMps < 0.4f -> of.accuracyM > 25.0f
+            else -> false
+        }
         if (accGateBlocked && !accGateLogged) {
-            Log.w(TAG, "acc-gate: own.accuracyM=${own!!.accuracyM} м > 35 м — " +
-                "градиент/журнал/скан пропущены")
             accGateLogged = true
+            Log.w(
+                TAG,
+                "acc-gate: blocked (acc=${"%.0f".format(of!!.accuracyM)} м " +
+                    "speed=${"%.1f".format(of.speedMps)} м/с " +
+                    "phase=${scan.phase.name}) — градиент/журнал/скан пропущены",
+            )
+        } else if (!accGateBlocked) {
+            accGateLogged = false
         }
 
         /* T8: журнал пространственных замеров — «когда, где, курс, S».
@@ -1327,7 +1380,9 @@ class NavigatorEngine {
            децимирует по ключу (клетка × сектор курса) и оставляет в нём
            ЛУЧШИЕ записи, а SpatialLocator строит из них веса 1/σ². */
         if (sampleRejectReason == null && !accGateBlocked && !ownFrozen) {
-            own?.let { o3 ->
+            /* v5.3 Section 3: ownForNav (null when the fix is stale) — a stale
+               point has no valid coordinates, so it must not enter the MNK log. */
+            ownForNav?.let { o3 ->
                 spatialLog.add(
                     SpatialLog.Entry(
                         tMs = nowMs,
@@ -1399,7 +1454,7 @@ class NavigatorEngine {
                             "бины=${scan.filledBins()}/${scan.binCount} rej=${scan.rejectedCount} sat=${scan.saturatedCount}",
                     )
                 }
-            } else if (scan.collecting && own != null && !accGateBlocked) {
+            } else if (scan.collecting && ownForNav != null && !accGateBlocked) {
                 /* Пассивный сбор «живой модели круга» (ПОИСК БЕЗ КООРДИНАТ):
                    каждый пакет маяка — замер в бин по курсу, привязанный к
                    текущему GNSS-фиксу телефона (own != null: без спутниковой
@@ -1423,7 +1478,9 @@ class NavigatorEngine {
         }
 
         // Сэмпл градиента — по метрам пути, не по времени
-        val o = own
+        /* v5.3 Section 3: ownForNav — a stale fix has no valid coordinates,
+           so the gradient ray would be anchored at the wrong place. */
+        val o = ownForNav
         val oLat = originLat
         val oLon = originLon
         if (o != null && oLat != null && oLon != null) {
@@ -1499,9 +1556,29 @@ class NavigatorEngine {
             }
         }
 
-        // Block C: feed HotColdTracker when hops == 0, sample accepted, !accGateBlocked.
-        if (s.hops == 0 && sampleRejectReason == null && !accGateBlocked) {
-            val validPathM = if (own != null && !ownFrozen && !accGateBlocked) odometer.totalM else null
+        /* Block C: feed HotColdTracker when hops == 0, sample accepted, !accGateBlocked.
+           v5.3 Section 5: cell-based feed — every accepted direct packet updates
+           the 10 m grid cell statistics (median sDb / n / lastUpdatedMs) even
+           when the odometer baseline is unavailable, so HOT_COLD keeps working
+           without GNSS (cells do not depend on pathM at all).
+           v5.3 Section 3 FALLBACK: when own is stale/absent or the acc gate
+           blocks cells, pathM == null puts the tracker into TIME mode windows;
+           it must NOT be reset on turns or stops. */
+        if (s.hops == 0 && sampleRejectReason == null) {
+            val fresh = ownForNav
+            // Cells are fed regardless of the acc gate (RSSI is GNSS-independent).
+            hotColdTracker.feedCell(
+                nowMs = nowMs,
+                lat = fresh?.lat,
+                lon = fresh?.lon,
+                sDb = sTrue,
+            )
+            // Distance-mode windows require a live odometer baseline.
+            val validPathM = if (fresh != null && !ownFrozen && !accGateBlocked) {
+                odometer.totalM
+            } else {
+                null
+            }
             hotColdTracker.feed(nowMs, validPathM, sTrue)
         }
 
@@ -1815,12 +1892,26 @@ class NavigatorEngine {
     private fun rssiTrend(): String {
         if (rssiHistory.size < 3) return "STEADY"
         val delta = rssiHistory.last() - rssiHistory.first()
+        /* v5.3 Section 7: |Δ| >= 3.0 dB or the change is inside measurement noise.
+           The old 1.0 dB threshold made the label flicker APPROACH/RECEDE on pure
+           noise, which read as "the beacon direction changes every packet". */
         return when {
-            delta > 1.0 -> "APPROACH"
-            delta < -1.0 -> "RECEDE"
+            delta >= TREND_MIN_DELTA_DB -> "APPROACH"
+            delta <= -TREND_MIN_DELTA_DB -> "RECEDE"
             else -> "STEADY"
         }
     }
+
+    /**
+     * v5.3 Section 7: true when the RSSI window is full but the trend did not clear
+     * [TREND_MIN_DELTA_DB] — the UI shows "НЕЗНАЧИМО (|Δ| < 3 дБ)" instead of a
+     * misleading STEADY/APPROACH/RECEDE label.
+     */
+    private val trendWindowFull: Boolean get() = rssiHistory.size >= TREND_WINDOW
+
+    /** v5.3 Section 7: raw |Δ| of the current RSSI trend window, dB (null if too short). */
+    private val trendRawDeltaDb: Double?
+        get() = if (rssiHistory.size < 3) null else rssiHistory.last() - rssiHistory.first()
 
     /**
      * Задача A: warn/lost-состояние линка по последнему ПРЯМОМУ пакету маяка
@@ -1871,6 +1962,19 @@ class NavigatorEngine {
 
     private fun recompute(nowMs: Long) {
         updateLinkState(nowMs)
+        /* v5.3 Section 8: when compassUntrusted suppresses the blind bearing
+           priorities (gradient veto + scan gate), log WHICH condition tripped.
+           Field logs showed "no arrow" with no way to tell an uncalibrated
+           compass from a genuinely empty signal map. Rate-limited to 30 s. */
+        if (compassUntrusted && nowMs - lastCompassDiagMs > COMPASS_DIAG_INTERVAL_MS) {
+            lastCompassDiagMs = nowMs
+            Log.w(
+                TAG,
+                "compass-block: fusion=$headingFusionUnreliable acc=${headingAccuracy ?: "n/a"} " +
+                    "mag=$magneticUnreliable frozen=$matrixFrozen axisUntrusted=$axisUntrusted " +
+                    "mode=$mode — blind-приоритеты (градиент/скан) подавлены",
+            )
+        }
         val sm = smoothedRssi
         /* G6: для GO_TO дистанция считается от ownDisplay (включая грубый фикс):
            раньше при accuracy > 150 м dist = null и стрелки/дистанции не было. */
@@ -2271,6 +2375,13 @@ class NavigatorEngine {
         bearingSmooth = smoothed
         bearingSmoothMs = nowMs
         bearing = smoothed
+        /* v5.3 Section 6: latch the smoothed bearing whenever it is published
+           outside FOUND, so the FOUND chain step (c) always has a recent,
+           already-smoothed direction to fall back on. */
+        if (mode != NavMode.FOUND) {
+            lastValidFoundBearing = smoothed
+            lastValidFoundBearingMs = nowMs
+        }
         traceArrow(nowMs, source, prev, switching)
     }
 
@@ -2401,41 +2512,87 @@ class NavigatorEngine {
            AUTO: bypass HotColdTracker, use multi-source arbitration below. */
         hotColdArrowActive = false
         when (arrowMode) {
+            /* v5.3 Section 5: HOT_COLD arrow. Text states (hotColdStateForUi /
+               hotColdDeltaForUi / blindNote) are computed in ALL cases; the arrow
+               itself is only driven by two GNSS-backed sources, and in every other
+               case hotColdArrowActive stays FALSE so publishBearing falls back to
+               spatial/scan/gradient (the arrow hides only when ALL are null).
+               Field failure 20261226: the old branch claimed hotColdArrowActive=true
+               on FLAT/stationary and returned null, which suppressed the arrow even
+               at S=-24 dBm. */
             ArrowMode.HOT_COLD -> {
                 if (blindActive && mode != NavMode.FOUND && scan.phase != Scan360.Phase.RUNNING) {
+                    val best = hotColdTracker.bestCell(nowMs)
                     if (hotColdTracker.deltaDb == null) {
-                        // First ~60 s before both 30 s windows fill.
+                        // First ~60 s before both windows fill.
                         blindNote = "СБОР БАЗЫ ТЕПЛО/ХОЛОД (пройдите ~40 м) — идите прямо"
-                        blindArrowActive = false
-                        hotColdArrowActive = true
+                        hotColdArrowActive = false
                         return null
                     }
                     val hcState = hotColdTracker.state
-                    val hcDelta = hotColdTracker.deltaDb
+                    val hcDelta = hotColdTracker.deltaDb!!
                     hotColdStateForUi = hcState.name
                     hotColdDeltaForUi = hcDelta
+
+                    /* Saturation: the target is within a few metres — the diagram is
+                       flat by physics, so the only useful action is to pivot in place
+                       and look for the peak. Never advise "РОВНО — смените направление". */
+                    val saturated = mode == NavMode.FOUND ||
+                        (hotColdTracker.currMedianDb ?: Double.NEGATIVE_INFINITY) >= SATURATION_ADVICE_DBM
+                    if (saturated) {
+                        blindNote = "МАЯК РЯДОМ (~5-15 м, насыщение) — повернитесь на месте, ищите пик"
+                        hotColdArrowActive = false
+                        return null
+                    }
+
                     when (hcState) {
-                        HotColdTracker.State.APPROACH -> {
-                            /* BUG-5 fix: NEVER set bearing = compassHeading.
-                               HotCold даёт только текстовую подсказку; стрелка —
-                               скан/градиент/RayFix, не курс компаса. */
-                            blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — держите направление"
-                            blindArrowActive = false
-                            hotColdArrowActive = true
+                        /* RECEDE + a bestCell further than 15 m: the grid says where the
+                           stronger signal was — walk back to it. */
+                        HotColdTracker.State.RECEDE -> {
+                            val brg = o?.let { ob ->
+                                best?.takeIf { best.distanceM(ob.lat, ob.lon) > BEST_CELL_MIN_DIST_M }?.let {
+                                    Geo.bearing(ob.lat, ob.lon, it.latCenter, it.lonCenter)
+                                }
+                            }
+                            if (brg != null) {
+                                blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — возврат к точке пика " +
+                                    "(~${"%.0f".format(best!!.distanceM(o!!.lat, o!!.lon))} м)"
+                                blindArrowActive = true
+                                hotColdArrowActive = true
+                                lastRealBlindMs = nowMs
+                                return brg
+                            }
+                            blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — вернитесь по своему следу"
+                            hotColdArrowActive = false
                             return null
                         }
-                        HotColdTracker.State.RECEDE -> {
-                            /* BUG-5 fix: NEVER set bearing = compassHeading + 180°.
-                               HotCold даёт только текстовую подсказку. */
-                            blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — ищите источник сигнала"
-                            blindArrowActive = false
-                            hotColdArrowActive = true
+                        /* APPROACH while moving with a reliable course: keep the
+                           current course — the grid already says we are closing in. */
+                        HotColdTracker.State.APPROACH -> {
+                            val spd = own?.speedMps ?: 0f
+                            val course = ownCourseDeg
+                            if (spd >= 0.6f && course != null && !compassUntrusted) {
+                                blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — держите направление"
+                                blindArrowActive = true
+                                hotColdArrowActive = true
+                                lastRealBlindMs = nowMs
+                                return course
+                            }
+                            blindNote = "ТЕПЛЕЕ (+${"%.1f".format(hcDelta)} дБ) — держите направление"
+                            hotColdArrowActive = false
                             return null
                         }
                         HotColdTracker.State.FLAT -> {
-                            blindNote = "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
-                            blindArrowActive = false
-                            hotColdArrowActive = true
+                            /* v5.3: never claim the arrow here — let spatial/scan/gradient
+                               drive it (no bearing returned). Wording depends on whether
+                               both windows are actually populated. */
+                            val windowsReady = hotColdTracker.lastModeUsed != "NONE"
+                            blindNote = if (windowsReady) {
+                                "РОВНО — пройдите 25 м прямо или сделайте СКАН 360°"
+                            } else {
+                                "СБОР БАЗЫ ТЕПЛО/ХОЛОД (пройдите ~40 м) — идите прямо"
+                            }
+                            hotColdArrowActive = false
                             return null
                         }
                     }
@@ -2648,6 +2805,7 @@ class NavigatorEngine {
         dist: Double?,
         grad: GradientTracker.Gradient?,
         estM: Double?,
+        nowMs: Long = System.currentTimeMillis(),
     ): Double? {
         /* Hotfix 0.3: Scan RUNNING target больше НЕ ведёт стрелку.
            scanPrompt.targetDeg уходит в NavState.scanTargetBearingDeg (UI-кольцо),
@@ -2666,19 +2824,45 @@ class NavigatorEngine {
                a) spatialFix (если own есть и dist ≤ 20 м) → bearing к spatialFix
                b) последний валидный spatial/scan bearing → latch
                c) иначе: null (НИКОГДА не 0°) */
+            /* v5.3 Section 6: FOUND chain, strict priority order:
+               a) bestCell age <= 10 min && dist(own, bestCell) <= 20 m -> bearing to it
+               b) spatialFix sigma <= 120 && !bimodal -> bearing to spatialFix
+               c) latch age <= 60 s -> latched bearing
+               d) scan.result gate != LOW && !compassUntrusted && !shadowSuspect && !stale
+               e) null (NEVER 0 degrees) */
             mode == NavMode.FOUND -> {
                 val oFound = own ?: return null
-                // a) Пространственная оценка — самый точный источник в FOUND
-                val sf = spatialFix
-                if (sf != null && sf.sigmaM <= SPATIAL_ARROW_SIGMA_M && !sf.bimodal) {
-                    val brg = Geo.bearing(oFound.lat, oFound.lon, sf.lat, sf.lon)
-                    lastValidFoundBearing = brg
-                    lastValidFoundBearingMs = System.currentTimeMillis()
-                    return brg
+                // a)bestCell — the grid remembers where the signal peaked.
+                val bc = hotColdTracker.bestCell(nowMs)
+                if (bc != null &&
+                    nowMs - bc.lastUpdatedMs <= FOUND_BEST_CELL_MAX_AGE_MS &&
+                    bc.distanceM(oFound.lat, oFound.lon) <= FOUND_BEST_CELL_MAX_DIST_M
+                ) {
+                    return Geo.bearing(oFound.lat, oFound.lon, bc.latCenter, bc.lonCenter)
                 }
-                // b) Последний latch-azimut (spatial или scan)
-                if (lastValidFoundBearing != null) return lastValidFoundBearing
-                // c) Ничего нет — null, НЕ 0°
+                // b) spatialFix — coordinate estimate from the walk log.
+                val sf = spatialFix
+                if (sf != null && sf.sigmaM <= FOUND_SPATIAL_SIGMA_M && !sf.bimodal) {
+                    return Geo.bearing(oFound.lat, oFound.lon, sf.lat, sf.lon)
+                }
+                // c) Latch: last valid bearing published outside FOUND, max 60 s old.
+                val latch = lastValidFoundBearing
+                if (latch != null &&
+                    nowMs - lastValidFoundBearingMs <= FOUND_LATCH_MAX_AGE_MS
+                ) {
+                    return latch
+                }
+                // d) Scan result — last resort, only when trustworthy and fresh.
+                val sr = scan.result
+                if (sr != null &&
+                    sr.gate != Scan360.Gate.LOW &&
+                    !compassUntrusted &&
+                    !sr.shadowSuspect &&
+                    !scanManualResultStale(estM)
+                ) {
+                    return sr.bearingDeg
+                }
+                // e) Nothing trustworthy — null, NEVER 0°.
                 return null
             }
             /* Addendum v5.2: GO_TO (Beacon GPS Fix) — Priority #2 (после LINK_LOST, перед blind-приоритетами).
@@ -2887,6 +3071,13 @@ class NavigatorEngine {
                 " [СВОЯ ПОЗИЦИЯ ГРУБАЯ (±${"%.0f".format(ownCoarse!!.accuracyM)} м): нет GNSS-фиксации — " +
                     "включите ТОЧНОЕ местоположение (не «Приблизительное»); " +
                     "точки для вычисления направления не копятся]"
+            /* v5.3 Section 3: the fix exists but is older than OWN_FIX_MAX_AGE_MS —
+               it is treated as ABSENT for all geometry, and the user must know why
+               the point counter stopped growing. */
+            own != null && !ownFresh ->
+                " [ФИКС УСТАРЕЛ ${(System.currentTimeMillis() - lastOwnFixMs) / 1000} с: " +
+                    "подписка жива, но координаты не обновляются — выйдите на открытое место; " +
+                    "точки для вычисления направления не копятся]"
             else -> ""
         }
         /* Компас: раньше о недостоверном курсе пользователь не узнавал вообще —
@@ -2949,9 +3140,14 @@ class NavigatorEngine {
         val frozenNote = if (ownFrozen) {
             " [GNSS ЗАМОРОЖЕН — координаты не обновляются, идите по ТЕПЛО/ХОЛОД]"
         } else ""
+        /* v5.3 Section 6: FOUND/CLOSE with no bearing published — tell the user
+           exactly what to do, instead of leaving a blank arrow. */
+        val noArrowNote = if ((mode == NavMode.FOUND || mode == NavMode.CLOSE) && bearing == null) {
+            " — СТРЕЛКИ НЕТ: сделайте СКАН 360° НА МЕСТЕ или шаг-и-сравнение ±2 м"
+        } else ""
         if (mode == NavMode.FOUND) {
             val sf = fastSignalDb()
-            return "ЦЕЛЬ РЯДОМ (S≈${sf?.let { "%.0f".format(it) } ?: "—"} дБм) — осматривайтесь визуально$divergenceNote$mountNoteUi$ownNote$frozenNote"
+            return "ЦЕЛЬ РЯДОМ (S≈${sf?.let { "%.0f".format(it) } ?: "—"} дБм) — осматривайтесь визуально$noArrowNote$divergenceNote$mountNoteUi$ownNote$frozenNote"
         }
         /* G8: приоритет advice FOUND → GO_TO → abort скана → blind → CLOSE/GRADIENT/COLD.
            GO_TO вынесен выше CLOSE и blind: валидный фикс важнее ближней зоны
@@ -3108,11 +3304,13 @@ class NavigatorEngine {
         val dist = if (fix != null && o != null) Geo.distance(o.lat, o.lon, fix.lat, fix.lon) else null
         val estM = sm?.let { if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it) }
         val grad = gradient.estimate(calibration.sigmaR, System.currentTimeMillis())
-        // Тренд по тренду RSSI за последние сэмплы (как в HTML: сравнение конца и начала окна)
+        /* v5.3 Section 7: gradient trend uses the same 3.0 dB significance floor as
+           rssiTrend(); below it the label is meaningless noise. */
+        val gradDelta = grad?.deltaDb
         val trend = when {
             grad == null || grad.baseM < 10.0 -> "STEADY"
-            grad.deltaDb > 1.0 -> "APPROACH"
-            grad.deltaDb < -1.0 -> "RECEDE"
+            gradDelta!! >= TREND_MIN_DELTA_DB -> "APPROACH"
+            gradDelta <= -TREND_MIN_DELTA_DB -> "RECEDE"
             else -> "STEADY"
         }
         val qs = sm?.let { ((it + 120.0) / 70.0).coerceIn(0.0, 1.0) } ?: 0.0
@@ -3129,18 +3327,35 @@ class NavigatorEngine {
         else if (mode == NavMode.FOUND) 1.0 else (qs + qd) / 2.0 * divergencePenalty
         // Тренд: если градиента нет, но есть хотя бы два замера — сравниваем их между собой
         val trend2 = if (grad == null || grad.baseM < 10.0) rssiTrend() else trend
+        /* v5.3 Section 7: when the window is full but |Δ| stayed below the 3 dB
+           significance floor, say so explicitly instead of implying a direction. */
+        val trendFinal = when {
+            linkLost -> "STEADY"
+            trend2 == "STEADY" && trendWindowFull &&
+                (trendRawDeltaDb?.let { abs(it) } ?: 0.0) < TREND_MIN_DELTA_DB ->
+                "НЕЗНАЧИМО (|Δ| < ${"%.0f".format(TREND_MIN_DELTA_DB)} дБ)"
+            else -> trend2
+        }
+        /* v5.3 Section 7: clamp the RSSI distance estimate. Under the noise floor
+           (< -140 dBm) or beyond 3 km the log-distance model is pure extrapolation —
+           a 3000 m+ figure reads as "the beacon is hopeless" and destroys trust. */
+        val estMClamped = if (sm == null || sm < RSSI_EST_FLOOR_DBM) {
+            null
+        } else {
+            estM?.takeIf { it <= RSSI_EST_MAX_M }
+        }
 
         return NavState(
             mode = mode,
             targetLat = fix?.lat,
             targetLon = fix?.lon,
             distanceM = dist,
-            rssiEstM = if (linkLost) null else estM,
+            rssiEstM = if (linkLost) null else estMClamped,
             bearingDeg = bearing,
             rssiDb = if (linkLost) null else sm,
             snr = if (linkLost) null else lastSnr,
             quality = quality,
-            trend = if (linkLost) "STEADY" else trend2,
+            trend = trendFinal,
             deltaDb = deltaDb,
             gradientReliable = grad?.reliable == true,
             beaconSigmaM = fix?.sigmaM,
@@ -3465,6 +3680,49 @@ class NavigatorEngine {
          * типичной скорости поворота пользователя.
          */
         const val BEARING_MAX_SLEW_DPS = 30.0
+
+        /** v5.3: Own-fix expiry threshold — fixes older than 45s are treated as ABSENT. */
+        const val OWN_FIX_MAX_AGE_MS = 45_000L
+
+        /**
+         * v5.3 Section 5: current-cell median at/above this level means the receiver
+         * is saturating (target ~5–15 m). The advice becomes "pivot in place, look for
+         * the peak" — never "РОВНО — смените направление".
+         */
+        const val SATURATION_ADVICE_DBM = -35.0
+
+        /**
+         * v5.3 Section 5: minimum own→bestCell distance for the RECEDE arrow to be
+         * worth drawing (closer than this the target is effectively at your feet).
+         */
+        const val BEST_CELL_MIN_DIST_M = 15.0
+
+        /** v5.3 Section 6: FOUND latch — spatialFix sigma gate for chain step (b). */
+        const val FOUND_SPATIAL_SIGMA_M = 120.0
+
+        /** v5.3 Section 6: FOUND latch — own→bestCell radius for chain step (a). */
+        const val FOUND_BEST_CELL_MAX_DIST_M = 20.0
+
+        /** v5.3 Section 6: FOUND latch — bestCell hard age (10 min). */
+        const val FOUND_BEST_CELL_MAX_AGE_MS = 600_000L
+
+        /** v5.3 Section 6: FOUND latch — latched bearing freshness (60 s). */
+        const val FOUND_LATCH_MAX_AGE_MS = 60_000L
+
+        /**
+         * v5.3 Section 7: minimum |Δ| (dB) for a trend to be reported. Below it the
+         * change is inside measurement noise, and the UI shows "НЕЗНАЧИМО".
+         */
+        const val TREND_MIN_DELTA_DB = 3.0
+
+        /** v5.3 Section 7: RSSI below this is under the noise floor — estM is meaningless. */
+        const val RSSI_EST_FLOOR_DBM = -140.0
+
+        /** v5.3 Section 7: clamp for rssiEstM — anything beyond is a calibration artifact. */
+        const val RSSI_EST_MAX_M = 3000.0
+
+        /** v5.3 Section 8: rate limit for the compass-block diagnostics log. */
+        const val COMPASS_DIAG_INTERVAL_MS = 30_000L
     }
 }
 
