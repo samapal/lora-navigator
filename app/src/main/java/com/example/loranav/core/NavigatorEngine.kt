@@ -1074,6 +1074,20 @@ class NavigatorEngine {
         hotColdStateForUi = null
         scanJustFinished = false
         hotColdDeltaForUi = null
+        /* v5 P0: regime-слой — другой маяк, другой сеанс пеленга.
+           Сбрасываем ВСЁ, включая PROXIMITY-латч: [invalidateArrowHold]
+           латч намеренно не трогает, но смена маяка — единственное правило,
+           которое обязано его убить (азимут старого маяка к новому не имеет
+           отношения). */
+        regime = Regime.BOOTSTRAP
+        regimeSinceMs = 0L
+        regimeProxEnterStreak = 0
+        regimeProxExitStreak = 0
+        regimeNearRssiStreak = 0
+        regimeRecedeStreak = 0
+        lastValidArrowBearing = null
+        lastValidArrowMs = 0L
+        arrowHold = ArrowHold.NONE
         // G8: счётчик пакетов маяка без decoded сбрасывается сменой маяка.
         encryptedFromTarget = 0
         // Смена маяка = другая картина круга: пассивное окно чистое.
@@ -1185,6 +1199,11 @@ class NavigatorEngine {
             Log.w(TAG, "scan: пакет MQTT — в скан не идёт")
             return
         }
+        /* v5 P0: прямой ли ЭТОТ пакет — для regime-счётчиков (§3). Ставится в
+           false на каждом вызове onSample и поднимается в true только в ветке
+           «hops == 0 && замер принят»: ретранслированный пакет уровня локальной
+           зоны не отражает, а burst_fade отбракован. */
+        lastSampleDirect = false
 
         /* G1: координаты НЕ зависят от числа хопов и наличия rx_rssi. Позиция,
            пришедшая через ретранслятор (обычное дело на дистанции), валидна:
@@ -1566,6 +1585,7 @@ class NavigatorEngine {
            blocks cells, pathM == null puts the tracker into TIME mode windows;
            it must NOT be reset on turns or stops. */
         if (s.hops == 0 && sampleRejectReason == null) {
+            lastSampleDirect = true
             val fresh = ownForNav
             // Cells are fed regardless of the acc gate (RSSI is GNSS-independent).
             hotColdTracker.feedCell(
@@ -2046,6 +2066,13 @@ class NavigatorEngine {
             }
             // Ретранслированные и burst_fade пакеты — не трогаем downgradeStreak
         }
+        /* v5 P0: regime-счётчики — СВОИ (§1: FSM-счётчики foundRssiStreak /
+           closeExitStreak / downgradeStreak не читаются и не пишутся).
+           Только прямой принятый пакет. RECEDE-счётчик — для инвалидации hold. */
+        if (isNewPacket && lastSampleDirect) {
+            updateRegimeStreaks(sFast, nowMs)
+            if (rssiTrend() == "RECEDE") regimeRecedeStreak++ else regimeRecedeStreak = 0
+        }
         val blindFound = foundRssiStreak >= FOUND_RSSI_STREAK
         val closeCandidate = sFast != null && sFast >= (if (inClose) closeExit else closeEnter)
         val leaveClose = inClose && closeExitStreak >= CLOSE_EXIT_STREAK
@@ -2092,6 +2119,8 @@ class NavigatorEngine {
             modeSinceMs = nowMs
             Log.w(TAG, "mode: $prevMode→$mode sFast=$sFast sm=$sm dist=$dist foundStreak=$foundRssiStreak closeExit=$closeExitStreak downgrade=$downgradeStreak")
         }
+        /* v5 P0: regime-слой поверх FSM. [mode] только ЧИТАЕТСЯ, не пишется (§1). */
+        if (ZONED_ARBITER) updateRegime(nowMs)
 
         // Пеленг: сырое направление от текущего источника — единый писатель
         // [publishBearing] в конце recompute применяет гистерезис источника
@@ -2107,7 +2136,13 @@ class NavigatorEngine {
             wedgeBearingAtMs = 0L
         }
 
-        val rawBearing = computeBearing(mode, fix, dist, grad, estM)
+        /* v5 P0: [nowMs] ОБЯЗАН передаваться явно. У [computeBearing] он есть
+           параметром с дефолтом System.currentTimeMillis(), и на проде это
+           эквивалентно — но FOUND-цепочка старит bestCell/latch по этому
+           значению, поэтому без явной передачи офлайн-реплей (и любой тест на
+           синтетических часах) получал «bestCell в 0 м, но шаг (a) не проходит»:
+           nowMs − lastUpdatedMs считалось от реального wall-clock. */
+        val rawBearing = computeBearing(mode, fix, dist, grad, estM, nowMs)
         // Слепой поиск по сигналу: фаза/azo/note для UI и подсказок. Активен,
         // когда включён blindMode ИЛИ у маяка нет достоверного GPS-фикса.
         // Возвращает сырой переопределённый азимут blind-арбитром (или null).
@@ -2128,10 +2163,33 @@ class NavigatorEngine {
            источника "hotcold", БЕЗ фолбэка на rawBearing (computeBearing):
            иначе FLAT (blindRaw = null) тихо откатывался бы на градиент и
            «РОВНО» рисовало бы стрелку, противореча advice. */
-        if (hotColdArrowActive) {
-            publishBearing(blindRaw, nowMs, sourceOverride = "hotcold")
-        } else {
-            publishBearing(blindRaw ?: rawBearing, nowMs)
+        /* v5 P0: regime-удержание — ЕДИНСТВЕННАЯ точка, где живёт якорь
+           [lastValidArrowMs]. RUNNING-ветка не тронута (§1): [publishBearing]
+           при Scan360.Phase.RUNNING делает early-return, поэтому regime-hold на
+           поведение RUNNING не влияет (RunningArrowCharacterizationTest). */
+        val liveArrow = if (hotColdArrowActive) blindRaw else (blindRaw ?: rawBearing)
+        /* Инвалидация hold (BOOT/NEAR/ZONE): RECEDE ≥ 2 прямых пакетов.
+           PROXIMITY-латч эти правила НЕ инвалидирует (§3) — иначе стрелка
+           умрёт у цели, что и есть чинимый дефект. */
+        if (regimeRecedeStreak >= REGIME_RECEDE_INVALIDATE_STREAK) {
+            invalidateArrowHold("recede")
+            regimeRecedeStreak = 0
+        }
+        /* §3: linkLost → null + «вернитесь по треку». Писатель обнуляет bearing,
+           но regime-слой об этом не знает — без явной инвалидации бейдж
+           «удержание» остался бы при мёртвой стрелке (и PROXIMITY-латч,
+           единственное исключение из инвалидации, здесь обязано уступить:
+           RF-источник больше не отражает реальность). */
+        if (linkLost) invalidateArrowHold("link-lost")
+        val heldArrow = if (ZONED_ARBITER) regimeArrow(liveArrow, nowMs) else liveArrow
+        /* Держим — источник этого тика НЕ живой, поэтому hotcold-путь
+           «немедленно скрыть при null» к удержанию не применяется: иначе
+           FLAT/насыщение гасили бы стрелку ровно там, где она нужнее всего. */
+        val holding = ZONED_ARBITER && arrowHold != ArrowHold.NONE
+        when {
+            holding -> publishBearing(heldArrow, nowMs)
+            hotColdArrowActive -> publishBearing(heldArrow, nowMs, sourceOverride = "hotcold")
+            else -> publishBearing(heldArrow, nowMs)
         }
 
         adviceText = buildAdvice(mode, prevMode, fix, dist, estM, sm, grad)
@@ -2263,6 +2321,202 @@ class NavigatorEngine {
 
     /** Момент последнего применения сглаживания, мс (для slew-limit). */
     private var bearingSmoothMs = 0L
+
+    // ── v5 P0: regime-слой — непрерывность стрелки ───────────────────────────
+    //
+    // Инвариант §3: в PROXIMITY стрелка НЕ гаснет никогда. FSM FOUND живёт
+    // 60 с (FOUND_LATCH_MAX_AGE_MS), а полевой лог session-20261227-123436
+    // показал: на FOUND последний опубликованный азимут был ~52 с назад, то есть
+    // латч уже мёртв — и все 10 usable-пакетов CLOSE/FOUND ушли в null.
+    //
+    // Единый якорь [lastValidArrowMs] — момент последнего СВЕЖЕГО (не-hold)
+    // азимута. Бюджет удержания per-regime: BOOT/NEAR/ZONE = REGIME_HOLD_TTL_MS,
+    // PROXIMITY = PROXIMITY_LATCH_TTL_MS. Таймеры НЕ стекают: regime-hold
+    // возвращает hold-азимут, пока age ≤ бюджет; [publishBearing] применяет
+    // NULL_HOLD_MAX_MS только как под-лимит транзиентного null активного
+    // источника и не добавляет удержание поверх regime-hold.
+
+    /**
+     * v5 P0: якорь удержания — момент последнего СВЕЖЕГО, не-hold азимута, мс.
+     * 0 — ни одного валидного азимута за сеанс (hold не из чего брать).
+     */
+    private var lastValidArrowMs: Long = 0L
+
+    /** v5 P0: азимут, зафиксированный в [lastValidArrowMs] (hold-кандидат). */
+    private var lastValidArrowBearing: Double? = null
+
+    /** v5 P0: текущий Regime (BOOTSTRAP до первого пересчёта). */
+    private var regime: Regime = Regime.BOOTSTRAP
+
+    /** v5 P0: чем именно держим стрелку сейчас (NONE — держим не чем). */
+    private var arrowHold: ArrowHold = ArrowHold.NONE
+
+    /** v5 P0: серия прямых пакетов ≥ −45 дБм подряд (вход PROXIMITY). */
+    private var regimeProxEnterStreak = 0
+
+    /** v5 P0: серия прямых пакетов < −60 дБм подряд (выход из PROXIMITY). */
+    private var regimeProxExitStreak = 0
+
+    /** v5 P0: серия прямых пакетов ≥ −60 дБм подряд (вход NEAR по уровню). */
+    private var regimeNearRssiStreak = 0
+
+    /** v5 P0: серия прямых пакетов RECEDE подряд (инвалидация hold). */
+    private var regimeRecedeStreak = 0
+
+    /** v5 P0: момент входа в текущий Regime, мс (regime-snap, диагностика). */
+    private var regimeSinceMs: Long = 0L
+
+    /** v5 P0: последний Regime, для которого уже сделали snap (детект смены). */
+    private var regimeSnapped: Regime? = null
+
+    /**
+     * v5 P0: прямой ли ТЕКУЩИЙ пакет (hops == 0, замер принят) — ставится в
+     * [onSample]. Нужен, потому что [recompute] вызывается и с тика 1 Гц, и из
+     * [acceptBeaconPosition], где «текущего пакета» в принципе нет.
+     */
+    private var lastSampleDirect: Boolean = false
+
+    /**
+     * v5 P0: текущий Regime — для UI/тестов/SessionLog. Пишется только
+     * [updateRegime]; FSM [mode] при этом не читается и не мутируется.
+     */
+    val currentRegime: Regime get() = regime
+
+    /** v5 P0: чем держится стрелка сейчас — для UI (NONE|LAST|COURSE|PEAK). */
+    val currentArrowHold: ArrowHold get() = arrowHold
+
+    /**
+     * v5 P0: возраст удержания, мс (0 — удержания нет). Считается от якоря
+     * [lastValidArrowMs], а не от момента входа в hold: бюджет меряется от
+     * последнего СВЕЖЕГО азимута, иначе hold продлевался бы сам собой.
+     */
+    val holdAgeMs: Long
+        get() = if (lastValidArrowMs <= 0L) 0L
+        else ((debugNowMs ?: System.currentTimeMillis()) - lastValidArrowMs).coerceAtLeast(0L)
+
+    /**
+     * v5 P0: бюджет удержания для текущего Regime, мс.
+     * PROXIMITY — [PROXIMITY_LATCH_TTL_MS] (у цели стрелка обязана жить),
+     * остальные — [REGIME_HOLD_TTL_MS].
+     */
+    private fun holdBudgetMs(): Long =
+        if (regime == Regime.PROXIMITY) PROXIMITY_LATCH_TTL_MS else REGIME_HOLD_TTL_MS
+
+    /**
+     * v5 P0: обновить серию прямых пакетов для regime-гейтов.
+     *
+     * Вызывается ТОЛЬКО на прямом пакете (hops == 0) с принятым замером —
+     * ретранслированные пакеты уровня локальной зоны не отражают. Счётчики
+     * свои: FSM-счётчики (foundRssiStreak/closeExitStreak/downgradeStreak)
+     * не читаются и не пишутся (инвариант §1).
+     */
+    private fun updateRegimeStreaks(sFast: Double?, nowMs: Long) {
+        if (sFast == null) return
+        // Вход PROXIMITY: прямые пакеты ≥ FOUND_RSSI_DBM (−45) подряд.
+        if (sFast >= FOUND_RSSI_DBM) regimeProxEnterStreak++ else regimeProxEnterStreak = 0
+        // Выход PROXIMITY: прямые пакеты < PROXIMITY_EXIT_DBM (−60) подряд.
+        if (sFast < PROXIMITY_EXIT_DBM) regimeProxExitStreak++ else regimeProxExitStreak = 0
+        // Вход NEAR по уровню: прямые пакеты ≥ REGIME_NEAR_RSSI_ENTER (−60).
+        if (sFast >= REGIME_NEAR_RSSI_ENTER) regimeNearRssiStreak++ else regimeNearRssiStreak = 0
+    }
+
+    /**
+     * v5 P0: пересчитать Regime и применить его правила удержания.
+     *
+     * Порядок решения — PROXIMITY → NEAR → ZONE → BOOTSTRAP (§4.1).
+     * Вход/выход PROXIMITY — по своим счётчикам и FSM-состоянию, которое
+     * только ЧИТАЕТСЯ (mode), не пишется.
+     *
+     * Инвалидация hold (BOOT/NEAR/ZONE): RECEDE ≥ 2 прямых пакетов, смена
+     * Regime, завершение ручного скана, [resetForNode]. PROXIMITY-латч этими
+     * правилами НЕ инвалидируется — иначе стрелка умрёт у цели.
+     */
+    private fun updateRegime(nowMs: Long) {
+        val prev = regime
+        val sFast = fastSignalDb()
+        val inFoundOrClose = mode == NavMode.FOUND || mode == NavMode.CLOSE
+        val proxEnter = mode == NavMode.FOUND ||
+            (mode == NavMode.CLOSE && (sFast ?: Double.NEGATIVE_INFINITY) >= PROXIMITY_CLOSE_DBM) ||
+            regimeProxEnterStreak >= REGIME_PROX_ENTER_STREAK
+        val proxExit = mode != NavMode.FOUND &&
+            (!inFoundOrClose || regimeProxExitStreak >= REGIME_PROX_EXIT_STREAK)
+        regime = when {
+            regime == Regime.PROXIMITY -> if (proxExit) Regime.NEAR_ZONE else Regime.PROXIMITY
+            proxEnter -> Regime.PROXIMITY
+            else -> Regime.BOOTSTRAP
+        }
+        if (regime != prev) {
+            regimeSinceMs = nowMs
+            /* Смена Regime инвалидирует hold — КРОМЕ входа в PROXIMITY:
+               латч при входе обязан пережить смену режима (это и есть
+               «стрелка не гаснет у цели»). */
+            if (regime != Regime.PROXIMITY) invalidateArrowHold("regime-change")
+            Log.w(TAG, "regime: $prev→$regime sFast=$sFast proxEnter=$regimeProxEnterStreak " +
+                "proxExit=$regimeProxExitStreak mode=$mode")
+        }
+    }
+
+    /**
+     * v5 P0: сбросить hold (BOOT/NEAR/ZONE). PROXIMITY-латч не трогает.
+     *
+     * @param reason причина — для лога (регресс-диагностика «почему стрелка
+     *   пропала»: без причины это неотличимо от «истёк бюджет»).
+     */
+    private fun invalidateArrowHold(reason: String) {
+        if (regime == Regime.PROXIMITY && reason != "link-lost") return
+        if (lastValidArrowBearing == null) return
+        lastValidArrowBearing = null
+        lastValidArrowMs = 0L
+        arrowHold = ArrowHold.NONE
+        Log.w(TAG, "arrow-hold: инвалидирован ($reason)")
+    }
+
+    /**
+     * v5 P0: значение стрелки с учётом regime-удержания — ЕДИНСТВЕННАЯ точка,
+     * где живёт якорь [lastValidArrowMs].
+     *
+     * @param live   сырой азимут активного источника этого тика (null — источника нет)
+     * @param nowMs  «сейчас» (детерминированно в реплее через [debugTick])
+     * @return азимут к публикации; null — стрелки нет (бюджет истёк или латча не было)
+     *
+     * Правила (§3):
+     *  - живой источник есть → якорь обновляется, удержания нет ([ArrowHold.NONE]);
+     *  - источника нет → держим [lastValidArrowBearing], пока
+     *    `nowMs − lastValidArrowMs ≤ [holdBudgetMs]()`;
+     *  - бюджет истёк → якорь обнуляется, [ArrowHold.NONE], стрелки нет.
+     *
+     * Таймеры НЕ стекают: якорь двигается ТОЛЬКО свежим источником, поэтому
+     * возврат hold-азимута сам по себе не продлевает удержание. В PROXIMITY
+     * бюджет — [PROXIMITY_LATCH_TTL_MS] (5 мин), поэтому стрелка у цели не
+     * гаснет; в BOOT/NEAR/ZONE — [REGIME_HOLD_TTL_MS] (20 с).
+     */
+    private fun regimeArrow(live: Double?, nowMs: Long): Double? {
+        if (live != null) {
+            lastValidArrowBearing = live
+            lastValidArrowMs = nowMs
+            arrowHold = ArrowHold.NONE
+            return live
+        }
+        val hold = lastValidArrowBearing
+        if (hold == null) {
+            arrowHold = ArrowHold.NONE
+            return null
+        }
+        if (nowMs - lastValidArrowMs > holdBudgetMs()) {
+            /* Бюджет истёк: bearing = null, arrowHold = NONE, бейдж «НЕТ ПЕЛЕНГА».
+               Писатель удержание поверх regime-hold НЕ добавляет. */
+            lastValidArrowBearing = null
+            lastValidArrowMs = 0L
+            arrowHold = ArrowHold.NONE
+            Log.w(TAG, "arrow-hold: бюджет истёк (regime=$regime)")
+            return null
+        }
+        arrowHold = ArrowHold.LAST
+        return hold
+    }
+
+    /** v5 P0: момент входа в текущий Regime, мс — тесты regime-snap и диагностика. */
+    val regimeSinceDebug: Long get() = regimeSinceMs
 
     /**
      * Применить bearing ОДИН раз в конце recompute:
@@ -2931,9 +3185,20 @@ class NavigatorEngine {
                 val oFound = own ?: return null
                 // a)bestCell — the grid remembers where the signal peaked.
                 val bc = hotColdTracker.bestCell(nowMs)
+                /* v5 P0: НИЖНЯЯ граница дистанции обязательна. bestCell — это
+                   клетка 10 м, где уровень был максимален, и её центр лежит там,
+                   где СТОЯЛ ПОЛЬЗОВАТЕЛЬ в пике, а не где маяк. Пока own в этой
+                   же клетке, вектор own→bestCell вырожден: Geo.bearing(p, p) = 0°,
+                   то есть стрелка «укажет на север» без всякой причины — ровно тот
+                   дефект «FOUND никогда не 0°», который сторожит
+                   BlindSearchOverhaulTest.foundLatch_bearingIsNullWhenNoDirectionalFix.
+                   Порог §3 задан явно: стрелка на bestCell только при dist ≥ 5 м,
+                   иначе hold. Константа regime-слоя — FSM-константы не тронуты. */
+                val bcDistM = bc?.distanceM(oFound.lat, oFound.lon) ?: Double.NaN
                 if (bc != null &&
                     nowMs - bc.lastUpdatedMs <= FOUND_BEST_CELL_MAX_AGE_MS &&
-                    bc.distanceM(oFound.lat, oFound.lon) <= FOUND_BEST_CELL_MAX_DIST_M
+                    bcDistM <= FOUND_BEST_CELL_MAX_DIST_M &&
+                    bcDistM >= PROXIMITY_MIN_CELL_DIST_M
                 ) {
                     return Geo.bearing(oFound.lat, oFound.lon, bc.latCenter, bc.lonCenter)
                 }
@@ -3897,6 +4162,12 @@ class NavigatorEngine {
 
         /** v5 §7: TTL свежего ручного скана, мс (3 мин). */
         const val MANUAL_OVERRIDE_TTL_MS = 180_000L
+
+        /**
+         * v5 §3: прямых пакетов RECEDE подряд, после которых hold
+         * инвалидируется (BOOT/NEAR/ZONE). PROXIMITY-латч не инвалидируется.
+         */
+        const val REGIME_RECEDE_INVALIDATE_STREAK = 2
     }
 }
 
