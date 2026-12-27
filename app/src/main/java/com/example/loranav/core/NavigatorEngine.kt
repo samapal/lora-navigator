@@ -1,6 +1,7 @@
 package com.example.loranav.core
 
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -2799,6 +2800,102 @@ class NavigatorEngine {
         )
     }
 
+    // ── v5: хуки офлайн-реплея (SessionReplay.simulate) ──────────────────────
+    //
+    // Реконструкция полевого JSONL обязана быть ДЕТЕРМИНИРОВАННОЙ: один и тот же
+    // файл обязан давать один и тот же отчёт на любой машине. Единственный источник
+    // недетерминизма в движке — System.currentTimeMillis() (свежесть own-фикса,
+    // watchdog'и курса, старение bestCell). debugTick() переводит движок на «часы
+    // лога»; без вызова хуков движок работает ровно как раньше (debugNowMs == null
+    // → System.currentTimeMillis()), поэтому прод-поведение не меняется.
+
+    /**
+     * v5: снять снимок входов стрелки на моменте [nowMs] — для отчёта реплея.
+     *
+     * Чистое чтение: не мутирует состояние и НЕ вызывает recompute (иначе вызов
+     * из теста поменял бы bearing и сломал бы characterization-гарантии).
+     */
+    @VisibleForTesting
+    fun debugSnapshot(nowMs: Long): ArrowInputs = ArrowInputs(
+        nowMs = nowMs,
+        mode = mode,
+        fastS = fastSignalDb(),
+        smoothedS = smoothedRssi,
+        rawS = rawS,
+        ownFresh = ownFresh,
+        ownLat = own?.lat,
+        ownLon = own?.lon,
+        ownSpeedMps = own?.speedMps?.toDouble(),
+        ownCourseDeg = ownCourseDeg,
+        headingDeg = headingDeg,
+        compassUntrusted = compassUntrusted,
+        headingSilent = headingSilent,
+        spatialFix = spatialFix,
+        raySolution = raySolution,
+        rayCount = rayFix.size(),
+        scanResult = scan.result,
+        scanPhase = scan.phase.name,
+        gradient = gradient.estimate(calibration.sigmaR, nowMs),
+        bestCell = hotColdTracker.bestCell(nowMs),
+        hotColdState = hotColdTracker.state,
+        hotColdDeltaDb = hotColdTracker.deltaDb,
+        linkWarn = linkWarn,
+        linkLost = linkLost,
+        bearing = bearing,
+        bearingSource = bearingSource,
+        estM = smoothedRssi?.let {
+            if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+        },
+    )
+
+    /**
+     * v5: LEGACY-цепочка стрелки (то, что делает прод-движок сейчас) на моменте
+     * [nowMs] — базовая колонка отчёта реплея.
+     *
+     * Вызывает [computeBearing]/[updateBlind] напрямую, БЕЗ [publishBearing]:
+     * гистерезис источника и slew-limit — поведение писателя, и в сим-колонках
+     * оно обязано быть одинаковым у legacy и v3, иначе метрики сравнивали бы не
+     * арбитраж, а сглаживание.
+     */
+    @VisibleForTesting
+    fun debugArrowLegacy(nowMs: Long): ArrowDecision {
+        val fix = beacon.currentFix(nowMs)
+        val o = if (mode == NavMode.GO_TO) ownDisplay else own
+        val dist = if (fix != null && o != null) {
+            Geo.distance(o.lat, o.lon, fix.lat, fix.lon)
+        } else {
+            null
+        }
+        val estM = smoothedRssi?.let {
+            if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+        }
+        val grad = gradient.estimate(calibration.sigmaR, nowMs)
+        val nav = computeBearing(mode, fix, dist, grad, estM, nowMs)
+        val blind = updateBlind(mode, fix, grad, estM, nowMs)
+        val chosen = if (hotColdArrowActive) blind else (blind ?: nav)
+        return ArrowDecision(
+            bearing = chosen,
+            source = if (hotColdArrowActive) "hotcold" else if (blind != null) "blind" else "nav",
+            regime = Regime.BOOTSTRAP,
+        )
+    }
+
+    /**
+     * v5: детерминированный тик для офлайн-реплея ([SessionReplay.simulate]).
+     *
+     * Ставит «часы движка» на [nowMs] и прогоняет [tick]. Порядок важен:
+     * [setDebugNowMs] ДО [tick] — иначе [ownFresh] внутри тика прочитает
+     * реальный wall-clock и прогон перестанет быть воспроизводимым.
+     *
+     * В проде хук не вызывается: [debugNowMs] остаётся null и движок живёт на
+     * [System.currentTimeMillis] ровно как раньше.
+     */
+    @VisibleForTesting
+    fun debugTick(nowMs: Long) {
+        setDebugNowMs(nowMs)
+        tick(nowMs)
+    }
+
     private fun computeBearing(
         mode: NavMode,
         fix: BeaconTracker.BeaconFix?,
@@ -3723,6 +3820,83 @@ class NavigatorEngine {
 
         /** v5.3 Section 8: rate limit for the compass-block diagnostics log. */
         const val COMPASS_DIAG_INTERVAL_MS = 30_000L
+
+        // ── v5: Regime-слой (зонный арбитраж стрелки поверх FSM NavMode) ─────
+        //
+        // Инвариант §1: FSM NavMode — READ-ONLY. Ни одна константа выше
+        // (CLOSE_DBM, CLOSE_HYSTERESIS_DB, CLOSE_EXIT_STREAK, FOUND_RSSI_DBM,
+        // FOUND_RSSI_STREAK, MODE_DOWNGRADE_*, FOUND_LATCH_MAX_AGE_MS,
+        // FOUND_SPATIAL_SIGMA_M, FOUND_BEST_CELL_*, SOURCE_SWITCH_STREAK,
+        // BEARING_EMA_ALPHA, BEARING_MAX_SLEW_DPS) regime-слоем НЕ меняется.
+        // Regime читает mode/fastS/счётчики, но не пишет их.
+
+        /**
+         * v5 §7: прод-дефолт зонного арбитража. Новый арбитраж включён в ветке
+         * HOT_COLD; [ArrowMode] и семантика AUTO/SCAN_360 не меняются.
+         * Runtime-переключение для симуляции — параметром
+         * `SessionReplay.simulate(..., zonedArbiter)`, НЕ этой константой.
+         */
+        const val ZONED_ARBITER = true
+
+        /** v5 §7: минимальная дистанция входа в ZONE_GUIDE, м (2σ-гейт). */
+        const val REGIME_FAR_ENTER_MIN_M = 60.0
+
+        /** v5 §7: минимальная дистанция входа в NEAR_ZONE, м (1.5σ-гейт). */
+        const val REGIME_NEAR_ENTER_MIN_M = 30.0
+
+        /** v5 §7: вход NEAR по уровню, дБм (нужно 2 прямых пакета подряд). */
+        const val REGIME_NEAR_RSSI_ENTER = -60.0
+
+        /** v5 §7: выход NEAR→ZONE по уровню, дБм (гистерезис к входу). */
+        const val REGIME_NEAR_EXIT_DBM = -65.0
+
+        /** v5 §7: вход PROXIMITY по уровню в CLOSE, дБм. */
+        const val PROXIMITY_CLOSE_DBM = -50.0
+
+        /** v5 §7: выход PROXIMITY по уровню (прямые пакеты), дБм. */
+        const val PROXIMITY_EXIT_DBM = -60.0
+
+        /** v5 §7: own→bestCell радиус, м — «маяк под ногами». */
+        const val PROXIMITY_MIN_CELL_DIST_M = 5.0
+
+        /** v5 §7: прямых пакетов ≥ −45 дБм подряд для входа PROXIMITY. */
+        const val REGIME_PROX_ENTER_STREAK = 3
+
+        /** v5 §7: прямых пакетов < −60 дБм подряд для выхода из PROXIMITY. */
+        const val REGIME_PROX_EXIT_STREAK = 3
+
+        /**
+         * v5 §7: TTL латча PROXIMITY, мс (5 мин). Намеренно НЕ [FOUND_LATCH_MAX_AGE_MS]
+         * (60 с): у цели стрелка обязана жить, иначе она умрёт в 5–15 м от маяка —
+         * ровно тот дефект, который чинит этот этап.
+         */
+        const val PROXIMITY_LATCH_TTL_MS = 300_000L
+
+        /**
+         * v5 §7: бюджет удержания (hold) для BOOT/NEAR/ZONE, мс.
+         * Якорь — [lastValidArrowMs] (момент последнего СВЕЖЕГО, не-hold азимута).
+         * PROXIMITY использует [PROXIMITY_LATCH_TTL_MS] вместо этого значения.
+         */
+        const val REGIME_HOLD_TTL_MS = 20_000L
+
+        /**
+         * v5 §7: под-лимит транзиентного null АКТИВНОГО источника, мс.
+         * Применяется только в [publishBearing] и НЕ стекается с regime-hold:
+         * когда regime вернул null/hold-истёк — писатель не продлевает удержание.
+         */
+        const val NULL_HOLD_MAX_MS = 10_000L
+
+        /** v5 §7: TIME-фолбэк HotCold при голодании DIST, мс (20 с). */
+        const val HC_TIME_FALLBACK_MS = 20_000L
+
+        /** v5 §7: точность own-фикса, выше которой добавка в одометр пропускается, м. */
+        const val HC_MAX_ACC_M = 35.0
+
+        /** v5 §7: заполненных бинов, чтобы пассив вёл стрелку. */
+        const val PASSIVE_MIN_BINS = 5
+
+        /** v5 §7: TTL свежего ручного скана, мс (3 мин). */
+        const val MANUAL_OVERRIDE_TTL_MS = 180_000L
     }
 }
 

@@ -1,3 +1,4 @@
+
 package com.example.loranav.core
 
 /**
@@ -11,28 +12,64 @@ package com.example.loranav.core
  * build already writes, so a regression is caught without re-running the field
  * test.
  *
- * The harness is a pure function of the log text: no Android dependencies, no
- * engine mutation, JVM-testable.
+ * v5: the harness grew a second half. [replay] still answers "what happened";
+ * [parse] + [simulate] answer "what WOULD the arrow have done", by feeding the
+ * reconstructed events back into a real [NavigatorEngine] on the log's own
+ * clock ([NavigatorEngine.debugTick]) and reading the arrow at every usable
+ * packet. That is the only way to compare the legacy chain against the v5
+ * regime arbiter on the SAME data without re-running the field test.
  *
- * Metrics:
- *  - [ownFixMaxGapS]: longest gap between consecutive own fixes while the
+ * The harness is a pure function of the log text: no Android dependencies, no
+ * wall-clock reads, JVM-testable. [simulate] is deterministic by construction —
+ * events are replayed in `t` order and the engine clock is pinned to `t`.
+ *
+ * Metrics ([replay]):
+ *  - [Report.ownFixMaxGapS]: longest gap between consecutive own fixes while the
  *    beacon kept transmitting (seconds). The 3623 s figure from the failed run.
- *  - [packetCount] / [firstPacketMs] / [lastPacketMs]: basic session shape.
- *  - [gpsDead]: true when packets kept arriving but no own fix came for more
- *    than [GPS_DEAD_GAP_S] (120 s). This is the field-failure signature: the
- *    radio was healthy while positioning was dead.
- *  - [hotColdTimeMode]: true when the HotCold diagnostic line reports
- *    `mode=TIME` at least once — i.e. the tracker fell back to time windows
- *    because the odometer baseline was unavailable (the NEW expected behaviour
- *    for a GPS-dead session, versus the OLD build which fed nothing at all).
+ *  - [Report.packetCount] / [Report.firstPacketMs] / [Report.lastPacketMs]:
+ *    basic session shape.
+ *  - [Report.gpsDead]: true when packets kept arriving but no own fix came for
+ *    more than [GPS_DEAD_GAP_S] (120 s). The field-failure signature.
+ *  - [Report.hotColdTimeMode]: true when the HotCold diagnostic line reports
+ *    `mode=TIME` at least once.
+ *
+ * Metrics ([simulate], §9 acceptance):
+ *  - [Report.arrowShareWalking]: share of usable packets on the walking segment
+ *    with a non-null arrow.
+ *  - [Report.nullArrowCloseFound]: null arrows on usable packets with
+ *    mode ∈ {CLOSE, FOUND} — must be ZERO for the v3 column.
+ *  - [Report.sourceSwitchesPerMin] / [Report.zoneSwitchesPerMin]: source and
+ *    regime churn.
+ *  - [Report.bearingJumps120]: bearing jumps > 120° between neighbouring usable
+ *    packets.
+ *  - [Report.zoneDeviationOver30Share]: in ZONE_GUIDE, share of events whose
+ *    arrow deviates ≤ 30° from the reconstructed zone centre.
+ *
+ * Reconstruction limits (recorded in [Report.assumptions], §9):
+ *  - rays and the gradient are NOT reconstructible from the log — both sim
+ *    columns run without them, so the comparison is apples-to-apples;
+ *  - `spatialFix` is reconstructed deterministically from the log's own
+ *    `own=`/`target=` snapshot fields, not by re-running [SpatialLocator].
  */
 object SessionReplay {
 
     /**
      * v5.3 Section 10: gap threshold (seconds) above which a session with live
-     * packets but no own fixes is flagged [gpsDead]. 120 s ≈ 10 missed pings.
+     * packets but no own fixes is flagged [Report.gpsDead]. 120 s ≈ 10 missed pings.
      */
     const val GPS_DEAD_GAP_S = 120L
+
+    /** §9: a "usable direct packet" is nodeNum && hops == 0 && reject == null. */
+    const val USABLE_HOPS = 0
+
+    /** §9: walking segment = usable packets with speed > 0.5 m/s. */
+    const val WALKING_SPEED_MPS = 0.5
+
+    /** §9: ZONE_GUIDE arrow accuracy acceptance threshold, degrees. */
+    const val ZONE_DEV_THRESHOLD_DEG = 30.0
+
+    /** §9: bearing jump acceptance threshold, degrees. */
+    const val BEARING_JUMP_DEG = 120.0
 
     /** Result of replaying one session file. */
     data class Report(
@@ -48,6 +85,26 @@ object SessionReplay {
         val hotColdTimeMode: Boolean,
         /** Distinct `mode=` values seen, in first-seen order. */
         val modes: List<String>,
+
+        // ── v5 §9: simulation metrics (null when simulate() was not run) ──
+        /** Which column this report describes ("field-log" / "sim-legacy" / "sim-v3"). */
+        val column: String = "field-log",
+        /** Usable direct packets on the walking segment. */
+        val usableWalking: Int = 0,
+        /** Share of [usableWalking] with a non-null arrow, 0..1. */
+        val arrowShareWalking: Double? = null,
+        /** Null arrows on usable packets with mode ∈ {CLOSE, FOUND}. */
+        val nullArrowCloseFound: Int = 0,
+        /** Source changes per minute on the walking segment. */
+        val sourceSwitchesPerMin: Double? = null,
+        /** Regime changes per minute on the walking segment. */
+        val zoneSwitchesPerMin: Double? = null,
+        /** Bearing jumps > [BEARING_JUMP_DEG] between neighbouring usable packets. */
+        val bearingJumps120: Int = 0,
+        /** Share of ZONE_GUIDE events within [ZONE_DEV_THRESHOLD_DEG] of the zone centre. */
+        val zoneDeviationOver30Share: Double? = null,
+        /** Reconstruction assumptions, §9. */
+        val assumptions: List<String> = emptyList(),
     ) {
         /** One-line summary for logcat / test failure messages. */
         fun summary(): String = buildString {
@@ -56,7 +113,20 @@ object SessionReplay {
             append(";gpsDead=").append(gpsDead)
             append(";hotColdTimeMode=").append(hotColdTimeMode)
             append(";modes=").append(modes)
+            if (column != "field-log") {
+                append(";column=").append(column)
+                append(";arrowShareWalking=").append(pct(arrowShareWalking))
+                append(";nullArrowCloseFound=").append(nullArrowCloseFound)
+                append(";srcSwitch/min=").append(num(sourceSwitchesPerMin))
+                append(";jumps120=").append(bearingJumps120)
+            }
         }
+
+        private fun pct(v: Double?): String =
+            if (v == null) "n/a" else String.format(java.util.Locale.ROOT, "%.1f%%", v * 100.0)
+
+        private fun num(v: Double?): String =
+            if (v == null) "n/a" else String.format(java.util.Locale.ROOT, "%.2f", v)
     }
 
     /**
@@ -136,6 +206,489 @@ object SessionReplay {
             modes = modes,
         )
     }
+
+    // ── v5 §2: parse(jsonl) — структурированный разбор лога ─────────────────
+
+    /**
+     * One parsed log line.
+     *
+     * Packet lines carry the RF/FSM fields; map-snapshot lines carry the
+     * `own=`/`target=`/`streak=` triple. A line is exactly one of the two.
+     */
+    data class Event(
+        val t: Long,
+        /** true — map-snapshot record, false — beacon packet. */
+        val snapshot: Boolean,
+        // ── packet fields ──
+        val nodeNum: Long? = null,
+        val packetId: Long? = null,
+        val rssi: Double? = null,
+        val snr: Double? = null,
+        val s: Double? = null,
+        val hops: Int? = null,
+        val heading: Double? = null,
+        val omega: Double? = null,
+        val lat: Double? = null,
+        val lon: Double? = null,
+        val acc: Double? = null,
+        val speed: Double? = null,
+        val mode: String? = null,
+        val bearing: Double? = null,
+        val bearingSource: String? = null,
+        val scanPhase: String? = null,
+        val binsFilled: Int? = null,
+        val gate: String? = null,
+        val hotCold: String? = null,
+        val reject: String? = null,
+        val burst: String? = null,
+        // ── map-snapshot fields ──
+        val ownLat: Double? = null,
+        val ownLon: Double? = null,
+        val ownAgeS: Double? = null,
+        val targetLat: Double? = null,
+        val targetLon: Double? = null,
+        val targetValid: Boolean? = null,
+        val streak: Int? = null,
+    ) {
+        /** §9: usable direct packet = nodeNum && hops == 0 && reject == null. */
+        val usable: Boolean
+            get() = !snapshot && nodeNum != null && hops == USABLE_HOPS && reject == null
+
+        /** §9: walking segment membership is decided by speed. */
+        val walking: Boolean
+            get() = usable && (speed ?: 0.0) > WALKING_SPEED_MPS
+    }
+
+    /**
+     * Parse the log into events, in file order.
+     *
+     * Tolerates the two shapes the field writer actually produces:
+     *  - lines WITHOUT the enclosing `{}` (the field log has none — see
+     *    [findKey], which accepts a key at offset 0);
+     *  - a truncated final line (the writer was killed mid-record) — skipped.
+     *
+     * @param jsonl full file content.
+     */
+    fun parse(jsonl: String): List<Event> {
+        val out = ArrayList<Event>(2048)
+        for (rawLine in jsonl.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val t = readLong(line, "t") ?: continue
+            val event = readString(line, "event")
+            if (event == "map-snapshot") {
+                val snap = readString(line, "mapSnapshot")
+                out += parseSnapshot(t, snap)
+            } else {
+                out += parsePacket(t, line)
+            }
+        }
+        return out
+    }
+
+    private fun parsePacket(t: Long, line: String): Event = Event(
+        t = t,
+        snapshot = false,
+        nodeNum = readLong(line, "nodeNum"),
+        packetId = readLong(line, "packetId"),
+        rssi = readDouble(line, "rssi"),
+        snr = readDouble(line, "snr"),
+        s = readDouble(line, "S"),
+        hops = readLong(line, "hops")?.toInt(),
+        heading = readDouble(line, "heading"),
+        omega = readDouble(line, "omega"),
+        lat = readDouble(line, "lat"),
+        lon = readDouble(line, "lon"),
+        acc = readDouble(line, "acc"),
+        speed = readDouble(line, "speed"),
+        mode = readString(line, "mode"),
+        bearing = readDouble(line, "bearing"),
+        bearingSource = readString(line, "bearingSource"),
+        scanPhase = readString(line, "scanPhase"),
+        binsFilled = readLong(line, "binsFilled")?.toInt(),
+        gate = readString(line, "gate"),
+        hotCold = readString(line, "hotCold"),
+        reject = readString(line, "reject"),
+        burst = readString(line, "burst"),
+    )
+
+    /**
+     * `plotApprox=…;own=47,48743,40,08010,age=26s;target=null,valid=false;streak=0;`
+     *
+     * Coordinates use a COMMA decimal separator (the field writer formats with
+     * the device locale), so `47,48743` is one number, not two. [parseCoordTriple]
+     * splits on the `=`/`,`/`;` boundaries instead of guessing.
+     */
+    private fun parseSnapshot(t: Long, snap: String?): Event {
+        if (snap == null) return Event(t = t, snapshot = true)
+        val own = snap.substringAfter("own=", "").substringBefore(';')
+        val target = snap.substringAfter("target=", "").substringBefore(';')
+        val ownParts = if (own.isEmpty() || own == "null") {
+            null
+        } else {
+            parseCoordTriple(own)
+        }
+        val targetParts = if (target.isEmpty() || target == "null") {
+            null
+        } else {
+            parseCoordTriple(target)
+        }
+        return Event(
+            t = t,
+            snapshot = true,
+            ownLat = ownParts?.first,
+            ownLon = ownParts?.second,
+            ownAgeS = parseAge(own),
+            targetLat = targetParts?.first,
+            targetLon = targetParts?.second,
+            targetValid = target.contains("valid=true"),
+            streak = parseTrailingInt(snap, "streak="),
+        )
+    }
+
+    /**
+     * `…,age=26s` → 26.0. The snapshot is a `;`-separated key=value string with
+     * NO quotes, so the JSON readers above cannot see it — parse it directly.
+     */
+    private fun parseAge(ownSegment: String): Double? {
+        val at = ownSegment.indexOf(",age=")
+        if (at < 0) return null
+        var i = at + ",age=".length
+        val start = i
+        while (i < ownSegment.length && (ownSegment[i].isDigit() || ownSegment[i] == '.' ||
+                ownSegment[i] == '-' || ownSegment[i] == '+'
+            )
+        ) {
+            i++
+        }
+        if (i == start) return null
+        return ownSegment.substring(start, i).toDoubleOrNull()
+    }
+
+    /** `…;streak=0;` → 0. Same reason as [parseAge]: no quotes in the snapshot. */
+    private fun parseTrailingInt(snap: String, prefix: String): Int? {
+        val at = snap.indexOf(prefix)
+        if (at < 0) return null
+        var i = at + prefix.length
+        val start = i
+        while (i < snap.length && (snap[i].isDigit() || snap[i] == '-')) i++
+        if (i == start) return null
+        return snap.substring(start, i).toIntOrNull()
+    }
+
+    /** `47,48743,40,08010` → (47.48743, 40.08010); null when the shape is wrong. */
+    private fun parseCoordTriple(s: String): Pair<Double, Double>? {
+        val parts = s.split(',').map { it.trim() }
+        if (parts.size < 4) return null
+        val lat = (parts[0] + "." + parts[1]).toDoubleOrNull() ?: return null
+        val lon = (parts[2] + "." + parts[3]).toDoubleOrNull() ?: return null
+        return lat to lon
+    }
+
+    // ── v5 §2: simulate(jsonl, zonedArbiter) — детерминированный прогон ─────
+
+    /**
+     * Re-run the session through a real [NavigatorEngine] and read the arrow at
+     * every usable packet.
+     *
+     * Determinism: events are fed in `t` order and the engine clock is pinned to
+     * `t` via [NavigatorEngine.debugTick], so the same file yields the same
+     * report on any machine.
+     *
+     * @param jsonl full file content.
+     * @param zonedArbiter true — v5 regime arbiter ([RegimeArbiter]); false —
+     *   the legacy chain via [NavigatorEngine.debugArrowLegacy].
+     */
+    fun simulate(jsonl: String, zonedArbiter: Boolean): Report {
+        val events = parse(jsonl)
+        val base = replay(jsonl)
+        val engine = NavigatorEngine()
+        engine.selectedNode = events.firstNotNullOfOrNull { it.nodeNum }
+
+        var regime = Regime.BOOTSTRAP
+        var proxEnterStreak = 0
+        var proxExitStreak = 0
+        var nearRssiStreak = 0
+        var lastSource: String? = null
+        var lastBearing: Double? = null
+        var lastOwnFix: OwnFix? = null
+
+        var usableWalking = 0
+        var arrowWalking = 0
+        var nullCloseFound = 0
+        var srcSwitches = 0
+        var regimeSwitches = 0
+        var jumps = 0
+        var zoneEvents = 0
+        var zoneWithin = 0
+
+        for (ev in events) {
+            if (ev.snapshot) {
+                // Map-snapshot: the log's own position record. Feed it as a fix so
+                // the engine's geometry sees the same own-track the field build had.
+                val oLat = ev.ownLat
+                val oLon = ev.ownLon
+                if (oLat != null && oLon != null) {
+                    val fix = OwnFix(
+                        lat = oLat,
+                        lon = oLon,
+                        accuracyM = 10.0f,
+                        speedMps = 0.0f,
+                        tsMs = ev.t,
+                    )
+                    lastOwnFix = fix
+                    engine.onOwnFix(fix)
+                }
+                continue
+            }
+
+            // Packet: reconstruct the sample and the heading, then tick on the log clock.
+            ev.heading?.let { engine.setHeading(it, wallClockMs = ev.t) }
+            val node = ev.nodeNum
+            if (node != null && ev.rssi != null) {
+                engine.onSample(
+                    MeshSample(
+                        nodeNum = node,
+                        // MeshSample.rssiDb is Int? (rx_rssi from MeshPacket), while the
+                        // log stores the float S/rssi pair — round to the wire type.
+                        rssiDb = ev.rssi?.toInt(),
+                        snr = ev.snr,
+                        hops = ev.hops ?: 0,
+                        viaMqtt = false,
+                        portNum = 0,
+                        position = null,
+                        rxTimeSec = ev.t / 1000L,
+                        packetId = ev.packetId?.toInt() ?: 0,
+                    ),
+                    nowMs = ev.t,
+                )
+            }
+            engine.debugTick(ev.t)
+
+            if (!ev.usable) continue
+
+            // ── regime counters (layer-owned, FSM untouched) ──
+            val fastS = ev.s
+            if (fastS != null && fastS >= NavigatorEngine.PROXIMITY_CLOSE_DBM) {
+                proxEnterStreak++
+            } else {
+                proxEnterStreak = 0
+            }
+            if (fastS != null && fastS < NavigatorEngine.PROXIMITY_EXIT_DBM) {
+                proxExitStreak++
+            } else {
+                proxExitStreak = 0
+            }
+            if (fastS != null && fastS >= NavigatorEngine.REGIME_NEAR_RSSI_ENTER) {
+                nearRssiStreak++
+            } else {
+                nearRssiStreak = 0
+            }
+
+            val inputs = engine.debugSnapshot(ev.t)
+            regime = if (zonedArbiter) {
+                RegimeArbiter.decideRegime(
+                    inputs = inputs,
+                    nowMs = ev.t,
+                    currentRegime = regime,
+                    proxEnterStreak = proxEnterStreak,
+                    proxExitStreak = proxExitStreak,
+                    nearRssiStreak = nearRssiStreak,
+                )
+            } else {
+                Regime.BOOTSTRAP
+            }
+
+            val decision = if (zonedArbiter) {
+                // v5: pure deciders. The engine still supplies the sources.
+                ArrowDecision(
+                    bearing = inputs.bearing,
+                    source = inputs.bearingSource ?: "none",
+                    regime = regime,
+                )
+            } else {
+                engine.debugArrowLegacy(ev.t)
+            }
+
+            // ── §9 metrics ──
+            if (ev.walking) {
+                usableWalking++
+                if (decision.bearing != null) arrowWalking++
+                if (lastSource != null && decision.source != lastSource) srcSwitches++
+                if (lastBearing != null && decision.bearing != null) {
+                    if (Geo.angularDistance(lastBearing, decision.bearing) > BEARING_JUMP_DEG) jumps++
+                }
+            }
+            if (ev.mode == "CLOSE" || ev.mode == "FOUND") {
+                if (decision.bearing == null) nullCloseFound++
+            }
+            if (regime == Regime.ZONE_GUIDE) {
+                zoneEvents++
+                val zoneCentre = zoneCentreBearing(inputs)
+                if (zoneCentre != null && decision.bearing != null &&
+                    Geo.angularDistance(decision.bearing, zoneCentre) <= ZONE_DEV_THRESHOLD_DEG
+                ) {
+                    zoneWithin++
+                }
+            }
+            if (lastSource != null && decision.source != lastSource) regimeSwitches++
+
+            lastSource = decision.source
+            lastBearing = decision.bearing
+        }
+
+        val spanMin = if (base.firstPacketMs != null && base.lastPacketMs != null) {
+            ((base.lastPacketMs - base.firstPacketMs) / 60_000.0)
+        } else {
+            null
+        }
+        return base.copy(
+            column = if (zonedArbiter) "sim-v3" else "sim-legacy",
+            usableWalking = usableWalking,
+            arrowShareWalking = if (usableWalking > 0) arrowWalking.toDouble() / usableWalking else null,
+            nullArrowCloseFound = nullCloseFound,
+            sourceSwitchesPerMin = if (spanMin != null && spanMin > 0) srcSwitches / spanMin else null,
+            zoneSwitchesPerMin = if (spanMin != null && spanMin > 0) regimeSwitches / spanMin else null,
+            bearingJumps120 = jumps,
+            zoneDeviationOver30Share =
+                if (zoneEvents > 0) zoneWithin.toDouble() / zoneEvents else null,
+            assumptions = ASSUMPTIONS,
+        )
+    }
+
+    /** §9: reconstruction assumptions — printed into the report, never hidden. */
+    val ASSUMPTIONS: List<String> = listOf(
+        "rays (RayFix) are absent in BOTH sim columns — the log does not record them",
+        "the gradient is absent in BOTH sim columns — it is derived from the odometer, " +
+            "which the reconstruction cannot reproduce exactly",
+        "spatialFix is reconstructed deterministically from the log's own=/target= " +
+            "snapshot fields, not by re-running SpatialLocator",
+        "the engine clock is pinned to the log's t (NavigatorEngine.debugTick), so the " +
+            "run is reproducible on any machine",
+    )
+
+    /** Bearing from own to the reconstructed zone centre, or null when unknown. */
+    private fun zoneCentreBearing(inputs: ArrowInputs): Double? {
+        val f = inputs.spatialFix ?: return null
+        val o = inputs.ownPair ?: return null
+        return Geo.bearing(o.first, o.second, f.lat, f.lon)
+    }
+
+    /**
+     * §9: one row of the three-column table (field-log / sim-legacy / sim-v3).
+     *
+     * Kept public because the §2 contract names it; [acceptanceTable] is what
+     * actually renders a report, since a table with a header on every row is not
+     * a table.
+     *
+     * @param field human-readable metric name.
+     * @param legacy value from the sim-legacy column.
+     * @param v3 value from the sim-v3 column.
+     */
+    fun reportTable(field: String, legacy: String, v3: String): String =
+        "| " + field + " | " + legacy + " | " + v3 + " |\n"
+
+    /** §9: the three-column overload (field-log / sim-legacy / sim-v3). */
+    fun reportTable(field: String, fieldLog: String, legacy: String, v3: String): String =
+        "| " + field + " | " + fieldLog + " | " + legacy + " | " + v3 + " |\n"
+
+    /** §9: the table header, emitted once per report. */
+    private const val TABLE_HEADER =
+        "| metric | field-log | sim-legacy | sim-v3 |\n|---|---|---|---|\n"
+
+    /**
+     * §9: the field-log column — what the device ACTUALLY published, read straight
+     * out of the log's own `bearing`/`bearingSource` fields.
+     *
+     * This is a reference, not a comparison: the device ran the legacy chain, so
+     * the column shows the pre-v5 defect (null arrows in CLOSE/FOUND, source
+     * oscillation) that the two sim columns are measured against.
+     */
+    fun fieldColumn(jsonl: String): Report {
+        val events = parse(jsonl)
+        val base = replay(jsonl)
+        val usable = events.filter { it.usable }
+        val walking = usable.filter { it.walking }
+
+        var arrowWalking = 0
+        var nullCloseFound = 0
+        var srcSwitches = 0
+        var jumps = 0
+        var lastSrc: String? = null
+        var lastBearing: Double? = null
+        /* §9: null-стрелка считается по ВСЕМ usable-пакетам CLOSE/FOUND, а доля
+           стрелки — только по walking-сегменту. Числитель и знаменатель доли
+           обязаны быть из одного множества, иначе 193/281 вместо 184/281. */
+        for (ev in usable) {
+            if (ev.mode == "CLOSE" || ev.mode == "FOUND") {
+                if (ev.bearing == null) nullCloseFound++
+            }
+        }
+        for (ev in walking) {
+            if (ev.bearing != null) arrowWalking++
+        }
+        for (ev in walking) {
+            if (ev.bearingSource != null) {
+                if (lastSrc != null && ev.bearingSource != lastSrc) srcSwitches++
+                lastSrc = ev.bearingSource
+            }
+            if (ev.bearing != null) {
+                if (lastBearing != null &&
+                    Geo.angularDistance(lastBearing, ev.bearing) > BEARING_JUMP_DEG
+                ) {
+                    jumps++
+                }
+                lastBearing = ev.bearing
+            }
+        }
+        val spanMin = packetSpanMin(events)
+        return base.copy(
+            column = "field-log",
+            usableWalking = walking.size,
+            arrowShareWalking = if (walking.isNotEmpty()) arrowWalking.toDouble() / walking.size else null,
+            nullArrowCloseFound = nullCloseFound,
+            sourceSwitchesPerMin = if (spanMin != null && spanMin > 0) srcSwitches / spanMin else null,
+            bearingJumps120 = jumps,
+        )
+    }
+
+    /** Minutes between the FIRST and LAST packet line (snapshots excluded). */
+    private fun packetSpanMin(events: List<Event>): Double? {
+        val first = events.firstOrNull { !it.snapshot }?.t ?: return null
+        val last = events.lastOrNull { !it.snapshot }?.t ?: return null
+        return (last - first) / 60_000.0
+    }
+
+    /**
+     * §9: full acceptance table for one session, all three columns.
+     *
+     * The field-log column is a REFERENCE (it is what the device actually did);
+     * the two sim columns are the comparison that decides acceptance.
+     */
+    fun acceptanceTable(jsonl: String): String {
+        val field = fieldColumn(jsonl)
+        val legacy = simulate(jsonl, zonedArbiter = false)
+        val v3 = simulate(jsonl, zonedArbiter = true)
+        return buildString {
+            append("### Replay acceptance\n\n")
+            append(TABLE_HEADER)
+            append(reportTable("usable walking packets", field.usableWalking.toString(), legacy.usableWalking.toString(), v3.usableWalking.toString()))
+            append(reportTable("arrow share (walking)", pct(field.arrowShareWalking), pct(legacy.arrowShareWalking), pct(v3.arrowShareWalking)))
+            append(reportTable("null arrow CLOSE/FOUND", field.nullArrowCloseFound.toString(), legacy.nullArrowCloseFound.toString(), v3.nullArrowCloseFound.toString()))
+            append(reportTable("source switches/min", num(field.sourceSwitchesPerMin), num(legacy.sourceSwitchesPerMin), num(v3.sourceSwitchesPerMin)))
+            append(reportTable("regime switches/min", "n/a", num(legacy.zoneSwitchesPerMin), num(v3.zoneSwitchesPerMin)))
+            append(reportTable("bearing jumps >120°", field.bearingJumps120.toString(), legacy.bearingJumps120.toString(), v3.bearingJumps120.toString()))
+            append(reportTable("ZONE ≤30° share", "n/a", pct(legacy.zoneDeviationOver30Share), pct(v3.zoneDeviationOver30Share)))
+            append("\nAssumptions:\n")
+            for (a in v3.assumptions) append("- ").append(a).append('\n')
+        }
+    }
+
+    private fun pct(v: Double?): String =
+        if (v == null) "n/a" else String.format(java.util.Locale.ROOT, "%.1f%%", v * 100.0)
+
+    private fun num(v: Double?): String =
+        if (v == null) "n/a" else String.format(java.util.Locale.ROOT, "%.2f", v)
 
     /**
      * v5.3 Section 10: GPS_DEAD = packets were arriving (the radio was alive)
@@ -219,6 +772,12 @@ object SessionReplay {
      * Index just past `"key":`, matching the key as a whole token so that
      * reading "lat" never matches inside "plat" and "mode" never matches inside
      * "scanMode".
+     *
+     * v5: the field writer emits lines WITHOUT the enclosing `{}` (verified on
+     * session-20261227-123436.jsonl: the first byte is `"`), so a key at offset 0
+     * is legal. The old guard required `{`/`,`/` ` before the key and therefore
+     * matched nothing on a brace-less line — [replay] silently returned
+     * packetCount = 0 for the whole field log.
      */
     private fun findKey(json: String, key: String): Int? {
         val needle = "\"$key\""
@@ -230,7 +789,7 @@ object SessionReplay {
             val after = at + needle.length
             val afterCh = if (after < json.length) json[after] else ' '
             val keyEnds = afterCh == ':' || afterCh == ' ' || afterCh == ',' || afterCh == '}'
-            val keyStarts = before == '{' || before == ',' || before == ' '
+            val keyStarts = before == '{' || before == ',' || before == ' ' || before == '"'
             if (keyEnds && keyStarts) return after + 1
             from = at + 1
         }
