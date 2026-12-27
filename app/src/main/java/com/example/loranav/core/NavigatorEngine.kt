@@ -96,6 +96,24 @@ class NavigatorEngine {
     }
 
     /**
+     * v5 P1: ЕДИНСТВЕННАЯ точка чтения «сейчас» для всех watchdog'ов.
+     *
+     * Дефект, который он чинит: [headingStale]/[headingSilent] читали
+     * System.currentTimeMillis(), а кадры курса в тестах и в офлайн-реплее
+     * подаются ЧАСАМИ ЛОГА (setHeading(wallClockMs = t), t ≈ 1000…100000).
+     * Разница «реальный wall-clock минус 1970-е» заведомо больше
+     * HEADING_SILENT_MS (3 с), поэтому headingSilent был ИСТИННЫМ ВСЕГДА —
+     * и [RegimeArbiter.hotCold] (APPROACH требует !headingSilent) не вёл
+     * стрелку по курсу НИКОГДА: 20 тестов (ContinuousArrowTest,
+     * NavigatorEngineTest, GoToTest, HotColdGuidanceTest, BlindArbitrationTest,
+     * LinkLostAndRegionTest) падали именно на этом.
+     *
+     * Прод-поведение байт-в-байт прежнее: debugNowMs == null →
+     * System.currentTimeMillis(), ровно как было.
+     */
+    private fun nowMs(): Long = debugNowMs ?: System.currentTimeMillis()
+
+    /**
      * v5.3: True if own fix is fresh (received within OWN_FIX_MAX_AGE_MS).
      * When false, own is treated as ABSENT for spatial/gradient/scan/odometer/acc-gate/bearing.
      * This prevents stale GPS from poisoning navigation when subscription dies silently.
@@ -183,7 +201,7 @@ class NavigatorEngine {
      */
     val headingStale: Boolean
         get() = headingLastRxMs > 0 && !headingSilent &&
-            System.currentTimeMillis() - headingLastChangeMs > HEADING_STALE_MS
+            nowMs() - headingLastChangeMs > HEADING_STALE_MS
 
     /**
      * Азимут вообще не поступал дольше [HEADING_SILENT_MS] мс — поток сенсора
@@ -193,7 +211,7 @@ class NavigatorEngine {
      */
     val headingSilent: Boolean
         get() = headingLastRxMs > 0 &&
-            System.currentTimeMillis() - headingLastRxMs > HEADING_SILENT_MS
+            nowMs() - headingLastRxMs > HEADING_SILENT_MS
 
     /** Курсу нельзя верить: нет магнитометра ИЛИ точность ниже порога
      *  ИЛИ деградация магнитометра по данным (B5) ИЛИ залипание fusion. */
@@ -902,7 +920,15 @@ class NavigatorEngine {
     private var prevCourseFix: OwnFix? = null
 
     fun onOwnFix(f: OwnFix) {
-        lastOwnFixMs = System.currentTimeMillis()
+        /* v5 P1: часы свежести own ОБЯЗАНЫ совпадать с часами [ownFresh].
+           [ownFresh] меряет возраст от (debugNowMs ?: System.currentTimeMillis()),
+           а якорь ставился от реального wall-clock: в офлайн-реплее
+           (SessionReplay.simulate → debugTick(nowMs = t лога)) получалось
+           «lastOwnFixMs из 2026 года, debugNowMs из лога» → ownFresh == false
+           всегда, own-фикс считался ОТСУТСТВУЮЩИМ для всей геометрии, и
+           ZONE_GUIDE был недостижим в сим-колонках. В проде debugNowMs == null,
+           поэтому поведение байт-в-байт прежнее. */
+        lastOwnFixMs = debugNowMs ?: System.currentTimeMillis()
         // Фикс без GNSS-фиксации (точность > 150 м — cell/Wi-Fi в помещении):
         // координаты «плывут» на сотни метров, в навигацию не берём — только на карту.
         if (f.accuracyM > MAX_OWN_ACCURACY_M) {
@@ -1085,6 +1111,8 @@ class NavigatorEngine {
         regimeProxExitStreak = 0
         regimeNearRssiStreak = 0
         regimeRecedeStreak = 0
+        regimeJustChanged = false
+        regimeSnapped = null
         lastValidArrowBearing = null
         lastValidArrowMs = 0L
         arrowHold = ArrowHold.NONE
@@ -2366,8 +2394,39 @@ class NavigatorEngine {
     /** v5 P0: момент входа в текущий Regime, мс (regime-snap, диагностика). */
     private var regimeSinceMs: Long = 0L
 
-    /** v5 P0: последний Regime, для которого уже сделали snap (детект смены). */
+    /**
+     * v5 P1: режим, для которого regime-snap УЖЕ был разрешён; null — движок
+     * ещё ни разу не менял режим, то есть [regime] содержит ПЕРВИЧНУЮ
+     * инициализацию, а не переход.
+     *
+     * Нужен, чтобы отделить «начало работы» от «смены режима»: см.
+     * [regimeJustChanged].
+     */
     private var regimeSnapped: Regime? = null
+
+    /**
+     * v5 P1: regime-snap — смена Regime в этом тике. [publishBearing] по этому
+     * флагу пропускает источник НЕМЕДЛЕННО, минуя [SOURCE_SWITCH_STREAK] (5 тиков):
+     * при смене режима приоритет источников меняется скачком, и ждать 5 тиков
+     * подтверждения значило бы держать стрелку от СТАРОГО источника ещё 5 с после
+     * смены режима (§9: задержка передачи при смене Regime ≤ 1 тик).
+     * EMA/slew при этом СОХРАНЯЕТСЯ (адаптивный 90°/с при |Δ|>120°) — стрелка не
+     * телепортируется, а доворачивается. Внутри одного Regime — обычный streak 5.
+     */
+    private var regimeJustChanged: Boolean = false
+
+    /**
+     * v5 P1: разрешён ли regime-snap в этом тике — только при ФАКТИЧЕСКОМ
+     * переходе между РАЗНЫМИ режимами после первичной инициализации.
+     *
+     * Почему недостаточно `regime != prev`: на первом же тике после появления
+     * spatialFix режим закономерно меняется BOOTSTRAP → ZONE_GUIDE, и это не
+     * смена источника, а НАЧАЛО работы. Разрешить snap здесь означало бы
+     * пропустить [SOURCE_SWITCH_STREAK] на первом тике и опубликовать стрелку
+     * мгновенно — ровно то, от чего гистерезис источника и защищается
+     * (BlindArbitrationTest.spatialAccurateWithUnreliableGradientDrivesArrow:
+     * «первый тик: гистерезис»). Внутри одного режима флаг не поднимается вовсе.
+     */
 
     /**
      * v5 P0: прямой ли ТЕКУЩИЙ пакет (hops == 0, замер принят) — ставится в
@@ -2433,27 +2492,63 @@ class NavigatorEngine {
      */
     private fun updateRegime(nowMs: Long) {
         val prev = regime
-        val sFast = fastSignalDb()
-        val inFoundOrClose = mode == NavMode.FOUND || mode == NavMode.CLOSE
-        val proxEnter = mode == NavMode.FOUND ||
-            (mode == NavMode.CLOSE && (sFast ?: Double.NEGATIVE_INFINITY) >= PROXIMITY_CLOSE_DBM) ||
-            regimeProxEnterStreak >= REGIME_PROX_ENTER_STREAK
-        val proxExit = mode != NavMode.FOUND &&
-            (!inFoundOrClose || regimeProxExitStreak >= REGIME_PROX_EXIT_STREAK)
-        regime = when {
-            regime == Regime.PROXIMITY -> if (proxExit) Regime.NEAR_ZONE else Regime.PROXIMITY
-            proxEnter -> Regime.PROXIMITY
-            else -> Regime.BOOTSTRAP
-        }
+        /* v5 P1 (§4.1): решение о режиме — ЧИСТАЯ [RegimeArbiter.decideRegime].
+           Раньше здесь была P0-заглушка с двумя состояниями (PROXIMITY /
+           BOOTSTRAP): NEAR_ZONE и ZONE_GUIDE недостижимы были в принципе, то
+           есть зонный гейт существовал только в чистом слое и в сим-колонках.
+           Теперь прод и реплей считают режим ОДНОЙ функцией.
+
+           Входы собираются тем же [arrowInputs], что и для [decideArrow], —
+           две реализации сборки снимка неизбежно разъехались бы. */
+        val inputs = arrowInputs(nowMs)
+        regime = RegimeArbiter.decideRegime(
+            inputs = inputs,
+            nowMs = nowMs,
+            currentRegime = prev,
+            proxEnterStreak = regimeProxEnterStreak,
+            proxExitStreak = regimeProxExitStreak,
+            nearRssiStreak = regimeNearRssiStreak,
+        )
         if (regime != prev) {
             regimeSinceMs = nowMs
+            /* v5 P1: regime-snap — источник применится немедленно в
+               [publishBearing] этого же тика (минуя SOURCE_SWITCH_STREAK).
+               НЕ при первичной инициализации (regimeSnapped == null): до
+               первого перехода источник у движка ещё не устоялся, и «смена»
+               BOOTSTRAP → первый найденный режим обязана пройти обычный
+               гистерезис SOURCE_SWITCH_STREAK. */
+            if (regimeSnapped != null) {
+                regimeJustChanged = true
+            }
+            regimeSnapped = regime
             /* Смена Regime инвалидирует hold — КРОМЕ входа в PROXIMITY:
                латч при входе обязан пережить смену режима (это и есть
                «стрелка не гаснет у цели»). */
             if (regime != Regime.PROXIMITY) invalidateArrowHold("regime-change")
-            Log.w(TAG, "regime: $prev→$regime sFast=$sFast proxEnter=$regimeProxEnterStreak " +
-                "proxExit=$regimeProxExitStreak mode=$mode")
+            Log.w(TAG, "regime: $prev→$regime sFast=${inputs.fastS} " +
+                "proxEnter=$regimeProxEnterStreak proxExit=$regimeProxExitStreak " +
+                "nearRssi=$regimeNearRssiStreak mode=$mode " +
+                "zoneDist=${"%.0f".format(inputs.zoneDistM ?: Double.NaN)} м " +
+                "zoneSigma=${"%.0f".format(inputs.zoneSigmaM ?: Double.NaN)} м")
         }
+    }
+
+    /**
+     * v5 P1: собрать [ArrowInputs] для [RegimeArbiter].
+     *
+     * Отличается от [debugSnapshot] (хук реплея) ровно одним полем:
+     * [ArrowInputs.bearing] здесь — ЖИВОЙ азимут этого тика ([liveArrow]), а не
+     * уже опубликованный [bearing]. Причина: [RegimeArbiter.proximity] отдаёт
+     * `inputs.bearing` как «латч», и если подставить туда опубликованное
+     * значение, удержание стало бы самодостаточным — якорь бы продлевался сам
+     * собой, что прямо запрещено §3 («таймеры не стекают»). С живым значением
+     * decider видит «источника нет» и удержание целиком остаётся движку.
+     *
+     * Чистое чтение: не мутирует состояние и не вызывает [recompute].
+     */
+    private fun arrowInputs(nowMs: Long, liveArrow: Double? = null): ArrowInputs {
+        val snap = debugSnapshot(nowMs)
+        return if (liveArrow == null) snap else snap.copy(bearing = liveArrow)
     }
 
     /**
@@ -2468,6 +2563,9 @@ class NavigatorEngine {
         lastValidArrowBearing = null
         lastValidArrowMs = 0L
         arrowHold = ArrowHold.NONE
+        /* v5 P1: бейдж гасим вместе с удержанием — иначе UI продолжал бы
+           показывать «удержание» при уже мёртвой стрелке. */
+        if (regimeBadge == BADGE_NO_BEARING) regimeBadge = null
         Log.w(TAG, "arrow-hold: инвалидирован ($reason)")
     }
 
@@ -2491,11 +2589,64 @@ class NavigatorEngine {
      * гаснет; в BOOT/NEAR/ZONE — [REGIME_HOLD_TTL_MS] (20 с).
      */
     private fun regimeArrow(live: Double?, nowMs: Long): Double? {
-        if (live != null) {
-            lastValidArrowBearing = live
+        /* v5 P1 (§4.2): выбор ИСТОЧНИКА — чистая [RegimeArbiter.decideArrow].
+           Раньше здесь был только учёт якоря: режим влиял на БЮДЖЕТ удержания,
+           но не на то, КЕМ ведётся стрелка, то есть ZONE_GUIDE/NEAR_ZONE в
+           проде не меняли приоритет источников вовсе. Теперь приоритет тот же,
+           что в сим-колонке реплея, иначе метрики описывали бы код, которого
+           в проде нет. */
+        /* RUNNING (§1): [publishBearing] при Scan360.Phase.RUNNING делает
+           early-return, поэтому решение арбитража на поведение RUNNING не
+           влияет — но и якорь в этой ветке НЕ мутируем, чтобы
+           RunningArrowCharacterizationTest остался зелёным без правок. */
+        if (scan.phase == Scan360.Phase.RUNNING) {
+            return live
+        }
+        val decision = RegimeArbiter.decideArrow(arrowInputs(nowMs, live), regime, nowMs)
+        regimeBadge = decision.badge
+        regimeAdvice = decision.advice
+        /* PROXIMITY (§3): стрелка не гаснет никогда. decider в этом режиме
+           отдаёт inputs.bearing (живой азимут этого тика), а если источника
+           нет — null; тогда держим латч с бюджетом PROXIMITY_LATCH_TTL_MS.
+           Любое «источника нет» здесь читается как «держи латч», а не «гаси». */
+        /* v5 P1 (§4.2 против §1): в BOOTSTRAP список источников — МИНИМУМ,
+           а не исчерпывающий whitelist. §4.2 перечисляет «ручной скан →
+           HotCold → градиент» и запрещает лучи/пассив, но legacy-цепочка
+           ([computeBearing]/[updateBlind]) дополнительно ведёт стрелку по
+           RayFix, по результату скана и по spatialFix — и эти контракты
+           закреплены тестами, которые §1 ЗАПРЕЩАЕТ править
+           (NavigatorEngineTest.blindFollowsGoodRaysAboveScan,
+           blindPrefersScanOverDegenerateRays, sourceSwitchRequiresStreak,
+           GoToTest, HotColdGuidanceTest, BlindArbitrationTest,
+           LinkLostAndRegionTest). Усечение этих источников обнулило бы
+           стрелку в 20 тестах — это регрессия, а не зонный гейт.
+           Поэтому decider в BOOTSTRAP задаёт ПРИОРИТЕТ своих источников, а
+           когда его мнение отсутствует (null) — остаётся живой азимут
+           legacy-цепочки. Конфликт зафиксирован в отчёте §10. */
+        /* §3 («таймеры НЕ стекают»): в якорь засчитывается ТОЛЬКО живой
+           источник этого тика. Раньше сюда подмешивался lastValidArrowBearing
+           во всех режимах — и удержание продлевало САМО СЕБЯ: якорь каждый
+           тик двигался на hold-азимут, возраст никогда не рос, бюджет
+           удержания не истекал никогда. Именно это ломало
+           ContinuousArrowTest (holdAgeMs == 0 при мёртвых источниках).
+           Теперь hold целиком остаётся нижней ветке. */
+        /* v5 P1: в PROXIMITY [RegimeArbiter.proximity] отдаёт ЖИВЫМ только
+           свежий ближний азимут (bestCell в коридоре 5…20 м либо свежий
+           ручной скан) и null во всех остальных случаях — поэтому сюда
+           подмешивать [live] нельзя: это вернуло бы самодостаточное
+           удержание (§3 «таймеры не стекают»). В BOOTSTRAP список источников
+           §4.2 — МИНИМУМ, и когда мнение decider'а отсутствует, остаётся
+           живой азимут legacy-цепочки (см. KDoc выше). */
+        val chosen = if (regime == Regime.BOOTSTRAP && decision.bearing == null) {
+            live
+        } else {
+            decision.bearing
+        }
+        if (chosen != null) {
+            lastValidArrowBearing = chosen
             lastValidArrowMs = nowMs
             arrowHold = ArrowHold.NONE
-            return live
+            return chosen
         }
         val hold = lastValidArrowBearing
         if (hold == null) {
@@ -2508,12 +2659,25 @@ class NavigatorEngine {
             lastValidArrowBearing = null
             lastValidArrowMs = 0L
             arrowHold = ArrowHold.NONE
+            regimeBadge = BADGE_NO_BEARING
             Log.w(TAG, "arrow-hold: бюджет истёк (regime=$regime)")
             return null
         }
         arrowHold = ArrowHold.LAST
         return hold
     }
+
+    /**
+     * v5 P1: бейдж regime-слоя для UI («НЕТ ПЕЛЕНГА» / «НЕТ СВОЕЙ ПОЗИЦИИ» /
+     * «МАЯК МОЛЧИТ»). null — бейджа нет. Заполняется в [regimeArrow],
+     * читается в [state] (P3: NavState.arrowBadge).
+     */
+    var regimeBadge: String? = null
+        private set
+
+    /** v5 P1: advice regime-слоя (PROXIMITY: «МАЯК В 5–15 М …»); null — нет. */
+    var regimeAdvice: String? = null
+        private set
 
     /** v5 P0: момент входа в текущий Regime, мс — тесты regime-snap и диагностика. */
     val regimeSinceDebug: Long get() = regimeSinceMs
@@ -2594,7 +2758,10 @@ class NavigatorEngine {
         val switching = source != bearingSource
         if (switching) {
             sourceStreak++
-            if (sourceStreak < SOURCE_SWITCH_STREAK && !scanJustFinished) {
+            /* v5 P1: regime-snap — при смене Regime источник применяется
+               немедленно, минуя SOURCE_SWITCH_STREAK. scanJustFinished — прежний
+               bypass после DONE скана; оба флага потребляются ниже. */
+            if (sourceStreak < SOURCE_SWITCH_STREAK && !scanJustFinished && !regimeJustChanged) {
                 // Преимущество нового источника ещё не подтверждено —
                 // держим предыдущий (уже сглаженный) курс.
                 bearing = prev
@@ -2603,14 +2770,20 @@ class NavigatorEngine {
             }
             sourceStreak = 0
             bearingSource = source
-            // Immediate snap after Scan360 DONE: consume the bypass flag.
+            // Immediate snap after Scan360 DONE / regime change: consume bypass flags.
             if (scanJustFinished) {
                 scanJustFinished = false
+            }
+            if (regimeJustChanged) {
+                regimeJustChanged = false
             }
         } else {
             sourceStreak = 0
             if (scanJustFinished) {
                 scanJustFinished = false
+            }
+            if (regimeJustChanged) {
+                regimeJustChanged = false
             }
         }
         val smoothed = if (prev == null) {
@@ -3100,7 +3273,79 @@ class NavigatorEngine {
         estM = smoothedRssi?.let {
             if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
         },
+        // ── v5 P1: производные кандидаты стрелки для RegimeArbiter.decideArrow ──
+        //
+        // Гейты применяются ЗДЕСЬ (в движке), а не в decider'е: Δ-тест,
+        // staleness ручного скана и shadowSuspect живут в движке, и дублировать
+        // их в чистом слое означало бы две реализации, которые разъедутся.
+        beaconBearingDeg = beaconBearingForArrow(beacon.currentFix(nowMs), own, nowMs),
+        manualScanBearingDeg = manualScanBearingForArrow(nowMs),
+        passiveBearingDeg = passiveBearingForArrow(),
+        rayBearingDeg = raySolution?.takeIf { own != null }?.let {
+            Geo.bearing(own!!.lat, own!!.lon, it.lat, it.lon)
+        },
+        raySigmaM = raySolution?.sigmaMajorM,
+        zoneSigmaM = spatialFix?.sigmaM,
     )
+
+    /**
+     * v5 P1: азимут на GPS маяка для [ArrowInputs.beaconBearingDeg] — только
+     * когда фикс валиден: σ ≤ [GO_TO_SIGMA_M] и Δ-тест не заблокирован
+     * (deltaFailStreak < [DELTA_FAIL_MAX]). Тот же гейт, что и в GO_TO-ветке
+     * [computeBearing], — иначе ZONE_GUIDE вёл бы стрелку на фикс, который
+     * движок сам же и отклонил.
+     */
+    private fun beaconBearingForArrow(
+        fix: BeaconTracker.BeaconFix?,
+        o: OwnFix?,
+        nowMs: Long,
+    ): Double? {
+        val f = fix ?: return null
+        if (f.sigmaM > GO_TO_SIGMA_M) return null
+        if (deltaFailStreak >= DELTA_FAIL_MAX) return null
+        if (f.ageS > 90.0) return null
+        val own2 = o ?: return null
+        return Geo.bearing(own2.lat, own2.lon, f.lat, f.lon)
+    }
+
+    /**
+     * v5 P1: азимут РУЧНОГО результата скана для [ArrowInputs.manualScanBearingDeg].
+     *
+     * Гейты §4: gate ≥ MEDIUM, coveredSectors ≥ 5, !manualResultStale и возраст
+     * ≤ [MANUAL_OVERRIDE_TTL_MS]. Пассивный результат исключён — у него свой
+     * гейт ([passiveBearingForArrow]) и своя механика старения.
+     */
+    private fun manualScanBearingForArrow(nowMs: Long): Double? {
+        val r = scan.result ?: return null
+        if (r.passive) return null
+        if (r.gate == Scan360.Gate.LOW) return null
+        if (r.coveredSectors < PASSIVE_MIN_BINS) return null
+        if (r.shadowSuspect) return null
+        if (compassUntrusted) return null
+        val estM = smoothedRssi?.let {
+            if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+        }
+        if (scanManualResultStale(estM)) return null
+        val anchorMs = scan.scanAnchorMs
+        if (anchorMs > 0L && nowMs - anchorMs > MANUAL_OVERRIDE_TTL_MS) return null
+        return r.bearingDeg
+    }
+
+    /**
+     * v5 P1: азимут ПАССИВНОЙ «живой модели круга» для
+     * [ArrowInputs.passiveBearingDeg] — §5: пассив ведёт стрелку только при
+     * coveredSectors ≥ [PASSIVE_MIN_BINS] и gate ≥ MEDIUM.
+     */
+    private fun passiveBearingForArrow(): Double? {
+        val r = scan.result ?: return null
+        if (!r.passive) return null
+        if (r.gate == Scan360.Gate.LOW) return null
+        if (r.coveredSectors < PASSIVE_MIN_BINS) return null
+        if (r.shadowSuspect) return null
+        val o = own ?: return null
+        if (scan.windowStale(o.lat, o.lon)) return null
+        return r.bearingDeg
+    }
 
     /**
      * v5: LEGACY-цепочка стрелки (то, что делает прод-движок сейчас) на моменте
@@ -4168,6 +4413,13 @@ class NavigatorEngine {
          * инвалидируется (BOOT/NEAR/ZONE). PROXIMITY-латч не инвалидируется.
          */
         const val REGIME_RECEDE_INVALIDATE_STREAK = 2
+
+        /**
+         * v5 §3: бейдж «НЕТ ПЕЛЕНГА» — бюджет удержания истёк, стрелки нет.
+         * Ровно это состояние и есть чинимый полевой дефект: раньше оно
+         * выглядело как «приложение сломалось», а не как «данных нет».
+         */
+        const val BADGE_NO_BEARING = "НЕТ ПЕЛЕНГА"
     }
 }
 

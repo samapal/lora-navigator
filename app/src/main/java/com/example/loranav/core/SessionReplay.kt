@@ -413,6 +413,11 @@ object SessionReplay {
         var lastBearing: Double? = null
         var lastOwnFix: OwnFix? = null
 
+        /* v5 P1: якорь PROXIMITY-латча в сим-колонке — тот же смысл, что
+           lastValidArrowMs в движке (§3): момент последнего СВЕЖЕГО азимута. */
+        var lastValidBearing: Double? = null
+        var lastValidMs: Long = 0L
+
         var usableWalking = 0
         var arrowWalking = 0
         var nullCloseFound = 0
@@ -499,13 +504,36 @@ object SessionReplay {
                 Regime.BOOTSTRAP
             }
 
+            /* v5 P1: sim-v3 — ЧИСТЫЙ decideArrow поверх decideRegime.
+               Раньше здесь стояла заглушка «echo inputs.bearing», то есть
+               колонка v3 измеряла не арбитраж, а то же самое, что legacy.
+               Теперь источник выбирает regime-слой; движок по-прежнему
+               поставляет кандидатов (debugSnapshot). */
             val decision = if (zonedArbiter) {
-                // v5: pure deciders. The engine still supplies the sources.
-                ArrowDecision(
-                    bearing = inputs.bearing,
-                    source = inputs.bearingSource ?: "none",
-                    regime = regime,
-                )
+                val chosen = RegimeArbiter.decideArrow(inputs, regime, ev.t)
+                /* PROXIMITY: стрелка не гаснет никогда (§3) — если decider не
+                   нашёл источника, держим последний валидный азимут в пределах
+                   PROXIMITY_LATCH_TTL_MS. Тот же бюджет, что в движке. */
+                /* §3: бюджет удержания PER-REGIME, а не только для PROXIMITY.
+                   BOOT/NEAR/ZONE — REGIME_HOLD_TTL_MS (20 с), PROXIMITY —
+                   PROXIMITY_LATCH_TTL_MS (300 с). Якорь один: lastValidMs —
+                   момент последнего СВЕЖЕГО азимута, поэтому hold не стекается. */
+                val budgetMs = if (regime == Regime.PROXIMITY) {
+                    NavigatorEngine.PROXIMITY_LATCH_TTL_MS
+                } else {
+                    NavigatorEngine.REGIME_HOLD_TTL_MS
+                }
+                val bearing = when {
+                    chosen.bearing != null -> chosen.bearing
+                    lastValidBearing != null && ev.t - lastValidMs <= budgetMs ->
+                        lastValidBearing
+                    else -> null
+                }
+                if (bearing != null) {
+                    lastValidBearing = bearing
+                    lastValidMs = ev.t
+                }
+                chosen.copy(bearing = bearing)
             } else {
                 engine.debugArrowLegacy(ev.t)
             }

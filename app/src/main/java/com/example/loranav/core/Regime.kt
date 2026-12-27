@@ -91,6 +91,39 @@ data class ArrowInputs(
     val bearingSource: String?,
     /** Оценка дистанции по RSSI, м (null — насыщение приёмника). */
     val estM: Double?,
+
+    // ── v5 P1: производные кандидаты стрелки ────────────────────────────────
+    //
+    // Все поля ниже — уже ГОТОВЫЕ азимуты (или null «кандидата нет»). Чистый
+    // [RegimeArbiter.decideArrow] только ВЫБИРАЕТ между ними по режиму и не
+    // пересчитывает геометрию: иначе в decider'е пришлось бы дублировать
+    // гейты движка (Δ-тест, staleness ручного скана, shadowSuspect) и две
+    // реализации неизбежно разъехались бы.
+    //
+    // Азимут на GPS маяка, если фикс валиден (Δ-тест пройден, σ ≤ GO_TO_SIGMA_M).
+    val beaconBearingDeg: Double? = null,
+
+    /**
+     * Азимут РУЧНОГО результата скана, если он свеж: gate ≥ MEDIUM,
+     * coveredSectors ≥ 5, !manualResultStale и возраст ≤ MANUAL_OVERRIDE_TTL_MS.
+     * Пассивный результат сюда НЕ попадает — у него свой гейт ([passiveBearingDeg]).
+     */
+    val manualScanBearingDeg: Double? = null,
+
+    /**
+     * Азимут ПАССИВНОЙ «живой модели круга», если она ведёт стрелку:
+     * coveredSectors ≥ PASSIVE_MIN_BINS и gate ≥ MEDIUM (§5).
+     */
+    val passiveBearingDeg: Double? = null,
+
+    /** Азимут на точку пересечения лучей RayFix (null — решения нет). */
+    val rayBearingDeg: Double? = null,
+
+    /** σ большой оси RayFix, м (null — решения нет). */
+    val raySigmaM: Double? = null,
+
+    /** σ зоны SpatialLocator, м (null — зоны нет). */
+    val zoneSigmaM: Double? = null,
 ) {
     /** own-координаты парой или null. */
     val ownPair: Pair<Double, Double>?
@@ -214,6 +247,257 @@ object RegimeArbiter {
 
         return Regime.BOOTSTRAP
     }
+
+    // ── v5 P1: выбор ИСТОЧНИКА стрелки внутри режима ─────────────────────────
+    //
+    // §4.2.decideArrow — чистая функция: ни Android API, ни System.currentTimeMillis,
+    // ни обращения к движку. Все кандидаты приходят ГОТОВЫМИ азимутами в
+    // [ArrowInputs] (гейты Δ-теста, staleness ручного скана, shadowSuspect уже
+    // применены движком) — иначе здесь пришлось бы дублировать их и две реализации
+    // неизбежно разъехались бы.
+    //
+    // Приоритеты режимов различаются принципиально:
+    //  - ZONE_GUIDE: HotCold/градиент/пассив НЕ ведут (зона точнее уровня);
+    //  - NEAR_ZONE: HotCold ведёт, градиент — нет (уровень локален, градиент шумит);
+    //  - BOOTSTRAP: градиент ведёт, лучи/пассив — нет (нет базы для геометрии);
+    //  - PROXIMITY: живой источник — только свежий ближний азимут (bestCell в
+    //    коридоре 5…20 м либо свежий ручной скан); всё остальное — удержание.
+
+    /**
+     * Выбрать источник стрелки для режима [regime].
+     *
+     * @param inputs входы на момент [nowMs].
+     * @param regime режим из [decideRegime].
+     * @param nowMs явное время (тестируемость/реплей).
+     * @return решение; [ArrowDecision.bearing] == null означает «стрелки нет» —
+     *   удержание ([ArrowHold]) применяет движок, а не этот decider.
+     */
+    fun decideArrow(
+        inputs: ArrowInputs,
+        regime: Regime,
+        nowMs: Long,
+    ): ArrowDecision {
+        // ownFresh == false → ZONE_GUIDE недоступен (§4): без своей позиции
+        // направление на зону не имеет смысла, остаётся только удержание.
+        if (!inputs.ownFresh && regime == Regime.ZONE_GUIDE) {
+            return ArrowDecision(
+                bearing = null,
+                source = "none",
+                regime = regime,
+                badge = BADGE_NO_OWN,
+            )
+        }
+
+        return when (regime) {
+            Regime.PROXIMITY -> proximity(inputs)
+            Regime.ZONE_GUIDE -> zoneGuide(inputs)
+            Regime.NEAR_ZONE -> nearZone(inputs)
+            Regime.BOOTSTRAP -> bootstrap(inputs)
+        }
+    }
+
+    /**
+     * PROXIMITY (§3): стрелка не гаснет никогда, но ЖИВЫМ источником здесь
+     * считается только свежий ближний азимут:
+     *  - bestCell в коридоре [NavigatorEngine.PROXIMITY_MIN_CELL_DIST_M,
+     *    NavigatorEngine.FOUND_BEST_CELL_MAX_DIST_M] (5…20 м) — сценарий
+     *    «шаг-и-сравнение» у цели;
+     *  - свежий РУЧНОЙ скан (все гейты §4 уже применены движком).
+     *
+     * Всё остальное — [ArrowDecision.bearing] == null, и движок читает это как
+     * «держи латч» с бюджетом [NavigatorEngine.PROXIMITY_LATCH_TTL_MS], а не
+     * «гаси»: непрерывность стрелки обеспечивает удержание, а не decider.
+     *
+     * Почему нельзя отдавать [ArrowInputs.bearing] как живой источник. В
+     * [NavigatorEngine.regimeArrow] это значение — азимут ТЕКУЩЕГО тика, и он
+     * живёт в том числе на FSM-латче FOUND-цепочки (шаг (c), 60 с). Отдав его
+     * сюда, удержание стало бы САМОДОСТАТОЧНЫМ: якорь lastValidArrowMs
+     * двигался бы каждым тиком этим же латчем, возраст удержания никогда не
+     * рос и бюджет не истекал бы никогда — прямое нарушение §3 («таймеры не
+     * стекают»). Именно это ломало ContinuousArrowTest (holdAgeMs == 0 при
+     * мёртвых источниках).
+     */
+    private fun proximity(inputs: ArrowInputs): ArrowDecision {
+        val o = inputs.ownPair
+        val c = inputs.bestCell
+        val d = inputs.bestCellDistM
+        if (o != null && c != null && d != null &&
+            d >= NavigatorEngine.PROXIMITY_MIN_CELL_DIST_M &&
+            d <= NavigatorEngine.FOUND_BEST_CELL_MAX_DIST_M
+        ) {
+            return ArrowDecision(
+                bearing = Geo.bearing(o.first, o.second, c.latCenter, c.lonCenter),
+                source = "prox-cell",
+                regime = Regime.PROXIMITY,
+                advice = ADVICE_PROXIMITY,
+            )
+        }
+        inputs.manualScanBearingDeg?.let {
+            return ArrowDecision(
+                bearing = it,
+                source = "scan-manual",
+                regime = Regime.PROXIMITY,
+                advice = ADVICE_PROXIMITY,
+            )
+        }
+        return ArrowDecision(
+            bearing = null,
+            source = "latch",
+            regime = Regime.PROXIMITY,
+            advice = ADVICE_PROXIMITY,
+        )
+    }
+
+    /**
+     * ZONE_GUIDE (§4.2): валидный GPS маяка (Δ-тест пройден движком) → центр
+     * зоны → лучи, но только если зона потеряла информативность либо
+     * σ_зоны > 150 м при σ_лучей ≤ 80 м. HotCold/градиент/пассив не ведут.
+     */
+    private fun zoneGuide(inputs: ArrowInputs): ArrowDecision {
+        inputs.beaconBearingDeg?.let {
+            return ArrowDecision(bearing = it, source = "beacon-gps", regime = Regime.ZONE_GUIDE)
+        }
+        val zoneSigma = inputs.zoneSigmaM
+        val raySigma = inputs.raySigmaM
+        /* v5 P1 (§4.2): «лучи только если зона потеряла информативность ИЛИ
+           (σ_зоны > 150 && σ_лучей ≤ 80)».
+
+           Условие «зона потеряла информативность» читается как «информативной
+           оценки нет» — то есть spatialFix == null ИЛИ informative == false
+           ИЛИ bimodal. Раньше здесь стояло `!inputs.zoneInformative`, но
+           [ArrowInputs.zoneInformative] требует `spatialFix != null`, поэтому
+           при spatialFix == null (зона вообще не построена — самый частый
+           случай в ZONE_GUIDE) лучи не вели стрелку НИКОГДА: ветка была
+           мёртвой. Теперь «нет зоны» и «зона не информативна» — одно и то же. */
+        val zoneLost = !inputs.zoneInformative
+        val raysBetter = inputs.rayBearingDeg != null &&
+            zoneSigma != null && zoneSigma > RAY_BEATS_ZONE_SIGMA_M &&
+            raySigma != null && raySigma <= RAY_BEATS_ZONE_RAY_SIGMA_M
+        if ((zoneLost || raysBetter) && inputs.rayBearingDeg != null) {
+            return ArrowDecision(
+                bearing = inputs.rayBearingDeg,
+                source = "rays",
+                regime = Regime.ZONE_GUIDE,
+            )
+        }
+        val o = inputs.ownPair
+        val f = inputs.spatialFix
+        if (inputs.zoneInformative && o != null && f != null) {
+            return ArrowDecision(
+                bearing = Geo.bearing(o.first, o.second, f.lat, f.lon),
+                source = "zone",
+                regime = Regime.ZONE_GUIDE,
+            )
+        }
+        // Зона есть, но информативность потеряна и лучей нет — стрелки нет.
+        return ArrowDecision(bearing = null, source = "none", regime = Regime.ZONE_GUIDE)
+    }
+
+    /**
+     * NEAR_ZONE (§4.2): [RUNNING как сейчас] → свежий ручной скан → HotCold →
+     * пассив → hold. Градиент не ведёт: в ближней зоне уровень локален и
+     * честнее, чем пространственный наклон по короткой базе.
+     */
+    private fun nearZone(inputs: ArrowInputs): ArrowDecision {
+        // RUNNING: стрелку ведёт computeBearing (целевой бин) — regime-слой
+        // сюда не вмешивается (§1: RUNNING байт-в-байт).
+        if (inputs.scanPhase == SCAN_PHASE_RUNNING) {
+            return ArrowDecision(
+                bearing = inputs.bearing,
+                source = inputs.bearingSource ?: "scan-running",
+                regime = Regime.NEAR_ZONE,
+            )
+        }
+        inputs.manualScanBearingDeg?.let {
+            return ArrowDecision(bearing = it, source = "scan-manual", regime = Regime.NEAR_ZONE)
+        }
+        hotCold(inputs)?.let { return it.copy(regime = Regime.NEAR_ZONE) }
+        inputs.passiveBearingDeg?.let {
+            return ArrowDecision(bearing = it, source = "passive", regime = Regime.NEAR_ZONE)
+        }
+        return ArrowDecision(bearing = null, source = "none", regime = Regime.NEAR_ZONE)
+    }
+
+    /**
+     * BOOTSTRAP (§4.2): свежий ручной скан → HotCold (APPROACH/RECEDE) →
+     * градиент (reliable, база ≥ 25 м, estM ≤ 250 м) → hold. Лучи и пассив
+     * не ведут: базы для геометрии ещё нет.
+     */
+    private fun bootstrap(inputs: ArrowInputs): ArrowDecision {
+        inputs.manualScanBearingDeg?.let {
+            return ArrowDecision(bearing = it, source = "scan-manual", regime = Regime.BOOTSTRAP)
+        }
+        hotCold(inputs)?.let { return it.copy(regime = Regime.BOOTSTRAP) }
+        val g = inputs.gradient
+        if (g != null && g.reliable &&
+            g.baseM >= GRADIENT_MIN_BASE_M &&
+            (inputs.estM ?: Double.MAX_VALUE) <= GRADIENT_MAX_EST_M
+        ) {
+            return ArrowDecision(bearing = g.bearingDeg, source = "gradient", regime = Regime.BOOTSTRAP)
+        }
+        return ArrowDecision(bearing = null, source = "none", regime = Regime.BOOTSTRAP)
+    }
+
+    /**
+     * HotCold-кандидат (§4.2): RECEDE → на bestCell, но только при
+     * dist ≥ [NavigatorEngine.PROXIMITY_MIN_CELL_DIST_M] (5 м) — ближе цель
+     * «под ногами», вектор вырожден; APPROACH → по курсу при speed > 0.5 м/с
+     * с достоверным компасом.
+     *
+     * 180° запрещён: при dist < 5 м возвращаем null (hold), а не перевёрнутый
+     * азимут — «вернитесь 2–3 шага» это advice, а не стрелка.
+     */
+    private fun hotCold(inputs: ArrowInputs): ArrowDecision? {
+        val state = inputs.hotColdState ?: return null
+        val o = inputs.ownPair ?: return null
+        when (state) {
+            HotColdTracker.State.RECEDE -> {
+                val c = inputs.bestCell ?: return null
+                val d = inputs.bestCellDistM ?: return null
+                if (d < NavigatorEngine.PROXIMITY_MIN_CELL_DIST_M) return null
+                return ArrowDecision(
+                    bearing = Geo.bearing(o.first, o.second, c.latCenter, c.lonCenter),
+                    source = "hotcold-recede",
+                    regime = Regime.BOOTSTRAP,
+                )
+            }
+            HotColdTracker.State.APPROACH -> {
+                if (inputs.speed <= APPROACH_MIN_SPEED_MPS) return null
+                if (inputs.compassUntrusted || inputs.headingSilent) return null
+                val course = inputs.ownCourseDeg ?: return null
+                return ArrowDecision(
+                    bearing = course,
+                    source = "hotcold-approach",
+                    regime = Regime.BOOTSTRAP,
+                )
+            }
+            HotColdTracker.State.FLAT -> return null
+        }
+    }
+
+    /** Бейдж «НЕТ СВОЕЙ ПОЗИЦИИ» (§4: ownFresh == false). */
+    const val BADGE_NO_OWN = "НЕТ СВОЕЙ ПОЗИЦИИ"
+
+    /** Advice PROXIMITY (§3, дословно). */
+    const val ADVICE_PROXIMITY = "МАЯК В 5–15 М — ПОВОРАЧИВАЙТЕСЬ, ИЩИТЕ МАКСИМУМ дБм"
+
+    /** Фаза скана RUNNING — строкой, чтобы decider не зависел от Scan360.Phase. */
+    const val SCAN_PHASE_RUNNING = "RUNNING"
+
+    /** σ_зоны, выше которой лучи (при σ_лучей ≤ порога) обгоняют зону, м. */
+    const val RAY_BEATS_ZONE_SIGMA_M = 150.0
+
+    /** σ_лучей, при которой они обгоняют расплывшуюся зону, м. */
+    const val RAY_BEATS_ZONE_RAY_SIGMA_M = 80.0
+
+    /** Минимальная база градиента, чтобы вести стрелку в BOOTSTRAP, м. */
+    const val GRADIENT_MIN_BASE_M = 25.0
+
+    /** Максимальная оценка дистанции для градиента в BOOTSTRAP, м. */
+    const val GRADIENT_MAX_EST_M = 250.0
+
+    /** Минимальная скорость, при которой APPROACH ведёт стрелку по курсу, м/с. */
+    const val APPROACH_MIN_SPEED_MPS = 0.5
 }
 
 private fun maxOf(a: Double, b: Double): Double = if (a > b) a else b
