@@ -44,6 +44,11 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <!-- Block C: баннер горячо/холодно (ТЕПЛЕЕ/ХОЛОДНЕЕ/РОВНО + Δ дБ). Заполняется
      bridge.js из nav.hotColdState/hotColdDeltaDb; цвет — зелёный/красный/жёлтый. -->
 <div id="hotcoldbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #2de05f;color:#2de05f;font-weight:bold;text-align:center"></div>
+<!-- v5 P3: бейдж удержания стрелки. Заполняется bridge.js из
+     nav.arrowHold/nav.holdAgeMs/nav.ownFresh: «УДЕРЖАНИЕ Ns» / «ПО КУРСУ»
+     (янтарный — стрелка есть, но это память), «НЕТ ПЕЛЕНГА» /
+     «НЕТ СВОЕЙ ПОЗИЦИИ» (красный — азимута нет). -->
+<div id="holdbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #f59e0b;color:#f59e0b;font-weight:bold;text-align:center"></div>
 <!-- Arrow Mode selector: 3-button segmented row -->
 <div class="row" id="arrowModeRow" style="gap:4px;margin:8px 0">
 <button id="modeHotCold" class="on" onclick="LN.setArrowMode('HOT_COLD')">ТЕПЛО/ХОЛОД</button>
@@ -559,10 +564,27 @@ function drawCompass(){
      пользователь мог принять за «север» (0°). Теперь стрелка скрыта (opacity 0).
      Текст #brg обновляется отдельно: 'НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО'. */
   var hasBearing=lastAb!=null;
+  /* v5 P3: удержание стрелки. LN._arrowHold != 'NONE' означает, что азимут
+     ведётся НЕ измерением, а памятью (латч / курс / пик). Рисуем стрелку
+     янтарной и пунктирной — пользователь обязан видеть разницу «измерено»
+     и «помню», иначе устаревший азимут у цели читается как точный пеленг.
+     Геометрия и правило анимации НЕ меняются: только цвет, обводка и подпись. */
+  var hold=(window.LN&&LN._arrowHold&&LN._arrowHold!=='NONE')?LN._arrowHold:null;
+  var holdSec=hold?Math.max(0,Math.round(((window.LN&&LN._holdAgeMs)||0)/1000)):0;
   if(hasBearing){
   var tg=angDiff(lastAb,heading);
-  arrow=(arrow+angDiff(tg,arrow)*.2+360)%360;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.shadowColor='#f22';cx.shadowBlur=14*d;
-  cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();}else{cx.globalAlpha=0.15;arrow=0;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();cx.globalAlpha=1;}
+  arrow=(arrow+angDiff(tg,arrow)*.2+360)%360;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;
+  cx.shadowColor=hold?'#f59e0b':'#f22';cx.shadowBlur=14*d;
+  cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();
+  if(hold){cx.setLineDash([6*d,4*d]);cx.strokeStyle='#f59e0b';cx.lineWidth=2*d;cx.stroke();cx.fillStyle='rgba(245,158,11,.35)';cx.fill();cx.setLineDash([]);}else{cx.fill();}
+  cx.restore();}else{cx.globalAlpha=0.15;arrow=0;cx.save();cx.rotate(arrow*Math.PI/180);var L=Rr*.58;cx.beginPath();cx.moveTo(0,-L);cx.lineTo(-Rr*.1,-L*.35);cx.lineTo(-Rr*.035,-L*.35);cx.lineTo(-Rr*.035,Rr*.3);cx.lineTo(Rr*.035,Rr*.3);cx.lineTo(Rr*.035,-L*.35);cx.lineTo(Rr*.1,-L*.35);cx.closePath();cx.fill();cx.restore();cx.globalAlpha=1;}
+  /* Подпись удержания — под хабом розы, поверх всего: «УДЕРЖАНИЕ Ns» для
+     латча, «ПО КУРСУ»/«ПО ПИКУ» для производных удержаний. */
+  if(hold){
+  cx.save();cx.shadowBlur=0;cx.fillStyle='#f59e0b';cx.textAlign='center';cx.textBaseline='middle';
+  cx.font='bold '+(11*d)+'px monospace';
+  var cap=hold==='COURSE'?'ПО КУРСУ':hold==='PEAK'?'ПО ПИКУ':'УДЕРЖАНИЕ '+holdSec+'s';
+  cx.fillText(cap,0,Rr*.72);cx.restore();}
   cx.shadowBlur=0;cx.fillStyle='#050505';cx.beginPath();cx.arc(0,0,Rr*.05,0,TAU);cx.fill();cx.strokeStyle='#ff2a2a';cx.lineWidth=2*d;cx.stroke();
   /* ARROW_TRACE (полевая отладка 24.12): при длинном тапе на компас —
      последние 10 строк трейса писателя стрелки поверх розы (без adb).

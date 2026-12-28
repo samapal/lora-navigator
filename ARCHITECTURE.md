@@ -1,7 +1,19 @@
 # ARCHITECTURE.md — LoRa Navigator (пеленгатор Meshtastic-маяков)
 
 > Документ сверен с фактическим кодом репозитория (`app/src/main`, assets, юнит-тесты)
-> при ревизии **27.12.2026**. В эту ревизию документ актуализирован по коду: добавлены
+> при ревизии **28.12.2026 (этап P3 зонного арбитража)**. В эту ревизию:
+>
+> - **§1** — хват зафиксирован как ЕДИНЫЙ ГОРИЗОНТАЛЬНЫЙ (+Y); рассинхрон подсказок закрыт;
+> - **§2** — в слой `core` добавлены `RegimeArbiter` и `SessionReplay`;
+> - **§4** — новый раздел «Regime-слой»: 4 режима поверх FSM, приоритеты источников,
+>   гистерезис, непрерывность стрелки, regime-snap, расхождение вместо подавления;
+> - **§5** — контракт `NavState` расширен `regime` / `arrowHold` / `holdAgeMs` / `ownFresh`;
+>   удалён несуществующий `scanProgressDeg`, исправлено `freshOwn` → `ownFresh`;
+> - **§6** — таблица констант режимного слоя и разбор `burst_fade` / `los_replace`;
+> - **§8/§9/§10** — хват перенесён из открытых в закрытые, добавлены открытые вопросы P3
+>   и новые тест-классы.
+>
+> Предыдущая ревизия (27.12.2026) актуализировала документ по коду: добавлены
 > `HotColdTracker` / `ArrowMode` (§2, §4, §5), блок **B6** (подтверждение скачка двумя
 > кадрами, tilt-гейт, latch источника RV↔accel+mag — §6), гейт `ownFrozen` /
 > `OWN_FIX_MAX_AGE_MS` (§5), боевой конфиг Scan360 (§5); исправлены устаревшие константы
@@ -16,8 +28,10 @@
 > 10..13, D1-фиксы P1–P4) + Фаза 7 (векторный OSM-оверлей) + P3-фикс индекса 24.12.
 >
 > **Правило сверки:** источник истины — исходный код, а не этот документ. Там, где код
-> сам себе противоречит (см. блок про хват в §1 и `TRAIL_GAP_M` в §8.1), расхождение
-> зафиксировано явно и помечено как открытый вопрос, а не «сглажено» молча.
+> сам себе противоречит (сейчас это `TRAIL_GAP_M` в §8.1 и конфликт списка источников
+> `BOOTSTRAP` в §9), расхождение зафиксировано явно и помечено как открытый вопрос,
+> а не «сглажено» молча. Ссылки даются **именами функций и классов**, а не номерами строк:
+> номера устаревали каждым коммитом и вели на чужой код.
 
 ## 1. Назначение и стек
 
@@ -29,7 +43,7 @@ Meshtastic-маяка по уровню сигнала (RSSI/SNR), курсу к
 | Слой | Технологии |
 |---|---|
 | Ядро (`core`) | чистый Kotlin, без Android (единственное исключение — `android.util.Log` для диагностики) |
-| Транспорт (`mesh`) | `org.meshtastic:sdk-bom:0.9.1` (sdk-core, sdk-transport-ble, sdk-transport-serial); protobuf-классы `org.meshtastic.proto.*` приходят из артефакта `org.meshtastic:protobufs-android:2.8.3` через BOM, а **не** из [`app/src/main/proto/meshtastic/`](app/src/main/proto/meshtastic/) — эти `.proto` в сборке не компилируются (см. §11) |
+| Транспорт (`mesh`) | `org.meshtastic:sdk-bom:0.9.1` (sdk-core, sdk-transport-ble, sdk-transport-serial); protobuf-классы `org.meshtastic.proto.*` приходят **транзитивно через BOM**, а **не** из [`app/src/main/proto/meshtastic/`](app/src/main/proto/meshtastic/) — эти `.proto` в сборке не компилируются (см. §11) |
 | Сервис | Foreground-сервис, корутины/Flow (`kotlinx-coroutines-android:1.11.0`), `SupervisorJob + HandlerThread("nav-engine").asCoroutineDispatcher()` — **весь движок/сенсоры/тикер/BLE на одном выделенном потоке** (см. §7) |
 | UI | WebView поверх assets (`lora-navigator.html` + `bridge.js`), компас — нативный `ROTATION_VECTOR`, слушается В СЕРВИСЕ |
 | Сборка | AGP 9.5.0, Kotlin 2.5.0, JVM target 17, compileSdk 36, minSdk 26, targetSdk 35, `buildFeatures.buildConfig = true` (диагностика `BuildConfig.DEBUG`) |
@@ -47,35 +61,55 @@ omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DON
 при LOW gate + сводка бинов в лог), якорь эллипса SpatialLocator на истинный пик
 (`B_MAX_DB = 6`, физпроверка `d_strong` vs `d_weak`).
 
-> [!WARNING]
-> **Единый хват — ОТКРЫТЫЙ ВОПРОС: код сам себе противоречит.**
+> [!IMPORTANT]
+> **Хват зафиксирован: ЕДИНЫЙ ГОРИЗОНТАЛЬНЫЙ (+Y). Рассинхрон подсказок закрыт (этап P3).**
 >
-> Инвариант ТЗ v2, который в коде действительно соблюдается: положение и высота крепления
-> **не меняются весь сеанс**; тень тела присутствует во ВСЕХ режимах, поэтому модели
-> учитывают её явно (свободный теневой член), а не рассчитывают на её отсутствие:
-> теневой член в градиенте (T2.4) и в SpatialLocator (T3.2), децимация журнала по сектору
-> курса (T3.1), watchdog крепления (T3.3.4), сонификация как основной канал обратной
-> связи, когда экран не виден (T3.3.3).
+> Инвариант ТЗ v2, который в коде соблюдается: положение и высота крепления **не меняются
+> весь сеанс**; тень тела присутствует во ВСЕХ режимах, поэтому модели учитывают её явно
+> (свободный теневой член), а не рассчитывают на её отсутствие: теневой член в градиенте
+> (T2.4) и в SpatialLocator (T3.2), децимация журнала по сектору курса (T3.1), watchdog
+> крепления (T3.3.4), сонификация как основной канал обратной связи, когда экран не виден
+> (T3.3.3).
 >
-> **Какое именно положение тела — в коде зафиксированы ДВА взаимоисключающих:**
+> **Штатное положение тела — ГОРИЗОНТАЛЬНЫЙ ХВАТ (+Y):** телефон держится горизонтально,
+> верхним торцом вперёд по направлению поиска, антенна вертикально, поворот на цель —
+> всем корпусом. Рантайм-путь отвечает на этот вопрос однозначно:
+> [`trueAzimuthHeld()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)
+> **жёстко присваивает** `hold.flatAxis = true` и вызывает `flatAxisAzimuth()` — выбор оси
+> не происходит вовсе, `projY`/`projZ` пишутся только в диагностику.
+> [`chooseFlatAxisByProjection()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)
+> помечен `@Deprecated("Always use +Y axis; … kept for test compatibility")`,
+> [`verticalAxisAzimuth()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)
+> не вызывается ни из одного рантайм-пути. UI-подпись в `bridge.js` («ХВАТ: ГОРИЗОНТАЛЬНЫЙ
+> (+Y)») и [`README.md`](README.md) совпадают с кодом.
 >
-> | Что говорит код | Где | Какое положение |
+> **Что было сломано и что сделано (этап P3):** выбор оси всегда был +Y, но пять мест
+> подсказывали оператору «прижат к груди» — то есть вертикальный хват, при котором ось +Y
+> смотрит вверх/вниз, а не на цель. Пеленг уходил в систематический офсет **молча**:
+> `azimuthTrusted` проверяет `projY ≥ MIN_AXIS_PROJECTION = 0.3`, а при вертикальном
+> телефоне `projY` остаётся большим (ось +Y горизонтальна в плоскости земли, просто
+> «смотрит» не туда) — отказов датчика не будет. Все упоминания «прижат к груди» приведены
+> к горизонтальному хвату:
+>
+> | Где | Было | Стало |
 > |---|---|---|
-> | «он должен быть **прижат к груди** весь сеанс, антенна вертикально» | [`NavigatorEngine.kt:765`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:765) (mount-watchdog), [`:2208`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:2208) (divergence), [`:643`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:643) (однотап), [`RssiCalibrationWizard.kt:67`](app/src/main/java/com/example/loranav/core/RssiCalibrationWizard.kt:67), [`SpatialLocator.kt:56`](app/src/main/java/com/example/loranav/core/SpatialLocator.kt:56) | **грудь / ось −Z** |
-> | «держите телефон **перед собой горизонтально** (верхним торцом по направлению движения), антенна вертикально» | [`NavigatorEngine.kt:3101`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3101), [`:3208`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3208), [`:3234`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3234), [`:3241`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3241) (advice) | **вытянутая рука / ось +Y** |
-> | UI-подпись «ХВАТ: ГОРИЗОНТАЛЬНЫЙ (+Y · верх телефона вперёд)»; кнопки выбора хвата скрыты | [`bridge.js:678`](app/src/main/assets/bridge.js:678) | **горизонтальный / +Y** |
-> | Инструкция оператора | [`README.md`](README.md) | **горизонтально** |
+> | `NavigatorEngine.kt` — `mountNote` (watchdog крепления) | «прижат к груди» | «держать ГОРИЗОНТАЛЬНО весь сеанс, верхним торцом вперёд, антенна вертикально» |
+> | `NavigatorEngine.kt` — `bearingDivergenceNote` | «прижат к груди» | горизонтальный хват |
+> | `NavigatorEngine.kt` — `beginOneTapCalibration` (KDoc однотапа) | «прижат к груди» | горизонтальный хват |
+> | `NavigatorEngine.kt` — `updateMountWatchdog` (KDoc) | «прижат к груди» | горизонтальный хват |
+> | `BlindLocator.kt` — advice слепого поиска | «прижат к груди» | «держите пеленгатор ГОРИЗОНТАЛЬНО, верхним торцом вперёд, и по секторам ЗАМИРАЙТЕ» |
+> | `SpatialLocator.kt` (KDoc), `RssiCalibrationWizard.kt` (KDoc) | «прижат к груди» | горизонтальный хват |
 >
-> Математика `AzimuthEstimator` **нейтральна**: она поддерживает обе оси (+Y горизонтальный,
-> −Z грудной) и выбирает по величине горизонтальных проекций, поэтому сам движок не сломается
-> ни при каком хвате. Ломаются **подсказки**: пользователь, читающий advice «держите
-> горизонтально», стоит иначе, чем требует watchdog крепления («прижат к груди»), и получает
-> ложный `mountSuspect` и `axisUntrusted`.
+> **Тесты хвата уже требовали +Y** — правки тестов не потребовалось: в
+> [`NavigatorEngineTest.kt`](app/src/test/java/com/example/lora_navigator/NavigatorEngineTest.kt)
+> тесты с именами `…UsesChestGrip` на самом деле утверждают обратное — что подсказка
+> содержит «горизонтально», «верхним торцом», «антенна вертикально», «поворот всем корпусом»
+> и НЕ содержит «вытянут». Имя теста — легаси, семантика — актуальная.
 >
-> **Статус: открытый продуктовый вопрос.** Документ намеренно НЕ выбирает сторону — до
-> решения оператора все перечисленные места кода считаются действующими. Требуется либо
-> привести все подсказки к одному хвату, либо снять инвариант «хват не менять» и
-> документировать авто-выбор оси как штатный режим.
+> **Открытым пункт остаётся только в части мёртвого кода:** механизмы выбора оси
+> (`chooseFlatAxisByProjection`, `verticalAxisAzimuth`, `gripOverride`,
+> `cmd("grip", "auto"/"flat"/"chest")`) по-прежнему присутствуют в репозитории и рантаймом
+> не вызываются. Их удаление — отдельная задача (см. §9).
 
 ## 2. Слои
 
@@ -103,10 +137,12 @@ omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DON
 ┌─ Domain (core) ─────────────────────────────────▼────────────────────┐
 │ NavigatorEngine  FSM + арбитраж стрелки + advice + blind + scan      │
 │   (НЕ потокобезопасен: все мутации — на engine-thread)               │
+│ RegimeArbiter  зонный арбитраж стрелки поверх FSM NavMode (P0/P1)    │
+│   decideRegime / decideArrow — ЧИСТЫЕ, nowMs параметром              │
 │ Scan360  SignalMath  RssiModel(+GradientTracker)  Odometer  Geo      │
 │ BeaconTracker  RayFix  BlindLocator  HotColdTracker                  │
 │ SpatialLog + SpatialLocator                                          │
-│ AzimuthEstimator (выбор оси ПО ПРОЕКЦИЯМ + временной гистерезис B5) │
+│ AzimuthEstimator (азимут ВСЕГДА по +Y; выбор оси мертв, B6)        │
 │ MagneticHealth (норма поля)  RotationFreezeDetector (залипание B5)  │
 │ RssiCalibrationWizard                                               │
 │ Models (MeshSample/MeshNode/OwnFix/NavState/NavMode/MeshPosition)    │
@@ -127,7 +163,9 @@ omega-glitch сэмплов (`reject` в SessionLog), гигиена Scan360 DON
 - [bridge.js](file:///Users/user/lora-navigator/app/src/main/assets/bridge.js) — native↔DOM, единый писатель курса, `LN.setArrowMode`, `updateHotCold()`
 - [NavigatorService.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/service/NavigatorService.kt) — FGS, engine-thread, sensors, session logger
 - [NavigatorEngine.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/NavigatorEngine.kt) — FSM, арбитраж стрелки, `ArrowMode`, все константы движка
+- [Regime.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/Regime.kt) — зонный арбитраж стрелки поверх FSM: `Regime`, `ArrowHold`, `ArrowInputs`, `ArrowDecision`, `RegimeArbiter.decideRegime`/`decideArrow` (чистые функции, `nowMs` параметром), константы режимного слоя
 - [HotColdTracker.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/HotColdTracker.kt) — DIST/TIME/CELL-трекер (дефолтный источник стрелки)
+- [SessionReplay.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/SessionReplay.kt) — офлайн-разбор JSONL-сессии: `parse`, `simulate(jsonl, zonedArbiter)`, `Report`, `reportTable` (см. DEBUG_GUIDE.md)
 - [AzimuthEstimator.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt) — выбор оси, блок B6 (см. §6)
 - [MagneticHealth.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/MagneticHealth.kt) — B5/Т2; T114 tolerance `0.60..1.40` от expected field
 - [RotationFreezeDetector.kt](file:///Users/user/lora-navigator/app/src/main/java/com/example/loranav/core/RotationFreezeDetector.kt) — B5/Т3
@@ -175,7 +213,7 @@ flowchart TD
 
   SEN[NavigatorService compassListener ROTATION_VECTOR<br/>+ MAGNETIC_FIELD + ACCELEROMETER<br/>на nav-engine] --> FRZ[RotationFreezeDetector B5<br/>залипание → recovery r1/r2]
   SEN --> MH[MagneticHealth B5/T114<br/>норма поля ±40%/std]
-  SEN --> AE[AzimuthEstimator.trueAzimuthHeld<br/>временной гистерезис выбора оси B5]
+  SEN --> AE[AzimuthEstimator.trueAzimuthHeld<br/>flatAxis=true жёстко, B6: tilt-гейт + latch]
   AE --> SH[service.setHeading<br/>magneticUnreliable + matrixFrozen]
   SH --> EH[engine.setHeading wallClockMs<br/>headingLastRxMs: watchdog rx-vs-change]
   SH --> SOH[scan.onHeading: кольцо азимута wall-clock]
@@ -341,22 +379,114 @@ amp2 = (2/N) · hypot(Σ r_i·cos2θ_i, Σ r_i·sin2θ_i)   // N = число Б
 
 ### ArrowMode — выбор режима стрелки
 
-[`NavigatorEngine.kt:27-28`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:27) —
-`enum class ArrowMode { HOT_COLD, SCAN_360, AUTO }`, дефолт **`HOT_COLD`**.
-В `NavState` отдаётся строкой `arrowMode` ([`Models.kt:344`](app/src/main/java/com/example/loranav/core/Models.kt:344)),
-переключается из UI командой `LN.setArrowMode` ([`bridge.js`](app/src/main/assets/bridge.js),
-чтение — `syncArrowMode()`).
+`enum class ArrowMode { HOT_COLD, SCAN_360, AUTO }` в `NavigatorEngine.kt`, дефолт **`HOT_COLD`**.
+В `NavState` отдаётся строкой `arrowMode`, переключается из UI командой `LN.setArrowMode`
+([`bridge.js`](app/src/main/assets/bridge.js), чтение — `syncArrowMode()`).
 
 | Режим | Поведение |
 |---|---|
-| `HOT_COLD` | **дефолт.** Стрелку ведёт `HotColdTracker` (см. §5). `SCAN_360` в этом режиме не участвует в арбитраже |
+| `HOT_COLD` | **дефолт.** Ветка HotCold + зонный арбитраж `RegimeArbiter` (см. §4 «Regime-слой»). `SCAN_360` в этом режиме не участвует в арбитраже |
 | `SCAN_360` | `phase == RUNNING` → `null` (стрелку ведёт `scanPrompt.targetDeg` через `computeBearing()` path 1); `phase == DONE` при `gate != LOW` и достоверном компасе → `scanRes.bearingDeg` |
 | `AUTO` | **обходит HotCold** — работает прежняя многоисточниковая арбитража `computeBearing()`/`updateBlind()` |
 
 > [!WARNING]
 > **`HOT_COLD` — дефолт, но в §4 «Арбитраж стрелки» ниже описан только путь `AUTO`.**
-> При дефолтном режиме именно HotCold-ветка решает, куда смотреть стрелке;
-> многоисточниковая арбитража в этом случае не вызывается вовсе.
+> При дефолтном режиме именно HotCold-ветка (а в ней — зонный арбитраж) решает, куда
+> смотреть стрелке; многоисточниковая арбитража в этом случае не вызывается вовсе.
+
+### Regime-слой — зонный арбитраж стрелки поверх FSM NavMode
+
+**Идея.** FSM `NavMode` отвечает на вопрос «насколько близко маяк по уровню сигнала», но
+не отвечает на вопрос «какому источнику верить». Один и тот же `CLOSE` может означать
+и «маяк в 300 м — ведите на пространственную оценку», и «маяк в 8 м — ведите на
+последний пик». Зонный арбитраж ([`Regime.kt`](app/src/main/java/com/example/loranav/core/Regime.kt))
+надстраивает над FSM слой `Regime` и по нему выбирает источник.
+
+> [!IMPORTANT]
+> **FSM `NavMode` — READ-ONLY для режимного слоя.** `RegimeArbiter` читает `mode`,
+> `fastS` и счётчики, но **не пишет** ни одно из них. Все новые константы — режимного
+> слоя (`REGIME_*`, `PROXIMITY_*`, `HC_*`, `PASSIVE_*`, `MANUAL_*`, `NULL_HOLD_*`).
+> `SOURCE_SWITCH_STREAK = 5` не снижен. Новые чистые decider'ы не вызывают Android API
+> и `System.currentTimeMillis()` — время приходит параметром `nowMs`.
+
+#### Четыре режима и приоритеты
+
+`RegimeArbiter.decideRegime(inputs, nowMs)` — чистая функция, порядок проверки
+**PROXIMITY → NEAR_ZONE → ZONE_GUIDE → BOOTSTRAP**:
+
+| Режим | Смысл | Условие входа |
+|---|---|---|
+| `PROXIMITY` | маяк в 5–15 м, стрелка **никогда** не null | `mode == FOUND` ИЛИ (`mode == CLOSE` && `fastS ≥ PROXIMITY_CLOSE_DBM (−50)`) ИЛИ `regimeProxEnterStreak ≥ REGIME_PROX_ENTER_STREAK (3)` (свой счётчик прямых пакетов ≥ −45 дБм) |
+| `NEAR_ZONE` | локальный поиск: HotCold / скан / пассив | `(zoneOk && dist ≤ max(1.5σ, REGIME_NEAR_ENTER_MIN_M (30)))` ИЛИ (`fastS ≥ REGIME_NEAR_RSSI_ENTER (−60)` 2 прямых пакета && (`zoneOk` ИЛИ `bestCell != null`) && НЕ (`zoneOk && dist > max(3σ, 100)`) — геометрическое вето от spike в BOOTSTRAP) |
+| `ZONE_GUIDE` | ведём на область поиска | `zoneOk && dist > max(2σ, REGIME_FAR_ENTER_MIN_M (60))` |
+| `BOOTSTRAP` | координатной зоны нет | всё остальное |
+
+где `dist = Geo.distance(own, spatialFix)` (только при `ownFresh`) и
+`zoneOk = spatialFix != null && informative && !mirror && sigmaM ≤ SPATIAL_REGION_SIGMA_M (300)`.
+
+**Гистерезис.** Полоса `1.5σ … 2σ` — держать текущий `Regime` (ни один гейт не срабатывает).
+Выход `NEAR_ZONE → ZONE_GUIDE` только при `dist > max(2σ, 60)` **и** `fastS < −65`.
+Выход `PROXIMITY → NEAR_ZONE` — `mode != FOUND && (mode !in {CLOSE, FOUND} || regimeProxExitStreak ≥ REGIME_PROX_EXIT_STREAK (3))`
+(прямые пакеты `fastS < PROXIMITY_EXIT_DBM (−60)`). Счётчики `regimeProx*Streak` — свои,
+FSM не трогается.
+
+#### Приоритеты источников в `decideArrow(inputs, regime, nowMs)`
+
+| Режим | Приоритет источников |
+|---|---|
+| `ZONE_GUIDE` | валидный GPS маяка (Δ-тест) → центр зоны → лучи **только** если зона потеряла информативность или (`σ_zone > 150` && `σ_rays ≤ 80`). HotCold / градиент / пассив **не ведут** |
+| `NEAR_ZONE` | [RUNNING как раньше] → свежий ручной скан (`gate ≥ MEDIUM`, `coveredSectors ≥ 5`, `!manualResultStale`, TTL `MANUAL_OVERRIDE_TTL_MS = 180_000`) → HotCold (`RECEDE` → `bestCell` при `dist ≥ 5 м`; `APPROACH` → по курсу при `speed > 0.5` && `!compassUntrusted` && `!headingSilent`) → пассив (`coveredSectors ≥ PASSIVE_MIN_BINS (5)` && `gate ≥ MEDIUM`) → hold ≤ бюджет → null + бейдж |
+| `BOOTSTRAP` | свежий ручной скан → HotCold (`APPROACH`/`RECEDE`) → градиент (`reliable`, база ≥ 25 м, `estM ≤ 250 м`) → hold ≤ бюджет → null + бейдж. Лучи / пассив **не ведут** |
+| `PROXIMITY` | см. блок «Непрерывность стрелки» ниже |
+
+**`ownFresh == false` → `ZONE_GUIDE` недоступен:** hold ≤ бюджет + бейдж «НЕТ СВОЕЙ ПОЗИЦИИ».
+
+#### Непрерывность стрелки (единый якорь удержания)
+
+Якорь — `lastValidArrowMs`, момент последнего **свежего, не-hold** азимута. Бюджет
+удержания per-regime: `BOOTSTRAP` / `NEAR_ZONE` / `ZONE_GUIDE` = `REGIME_HOLD_TTL_MS (20_000)`;
+`PROXIMITY` = `PROXIMITY_LATCH_TTL_MS (300_000)`.
+
+> [!IMPORTANT]
+> **Таймеры не стекают.** `regime-hold` возвращает hold-азимут, пока `age ≤ бюджет`.
+> Писатель (`publishBearing`) применяет `NULL_HOLD_MAX_MS (10_000)` **только** как
+> под-лимит транзиентного `null` активного источника (режим не менялся, источник есть,
+> но тик вернул `null`) и **не добавляет** собственное удержание поверх regime-hold:
+> когда режим вернул `null` / hold истёк — писатель не продлевает. По истечении бюджета:
+> `bearing = null`, `arrowHold = NONE`, бейдж «НЕТ ПЕЛЕНГА».
+
+**В `PROXIMITY` стрелка никогда не null:** латч TTL = `PROXIMITY_LATCH_TTL_MS` (FSM
+`FOUND_LATCH_MAX_AGE_MS = 60_000` не менять), обновляется любым валидным ближним азимутом,
+advice — «МАЯК В 5–15 М — ПОВОРАЧИВАЙТЕСЬ, ИЩИТЕ МАКСИМУМ дБм». При входе латч берётся
+с последнего опубликованного азимута, **даже если он старше `REGIME_HOLD_TTL_MS`** (в
+полевом логе на FOUND он был ~52 с назад).
+
+**Инвалидация hold (только `BOOTSTRAP` / `NEAR_ZONE` / `ZONE_GUIDE`):** `RECEDE` ≥ 2 прямых
+пакетов, завершение ручного скана, смена `Regime`, `resetForNode()`. **`PROXIMITY`-латч эти
+правила НЕ инвалидирует** (иначе стрелка умрёт у цели); он обновляется только более
+свежим валидным азимутом или выходом из режима. `linkWarn` → удержание с бейджем
+«МАЯК МОЛЧИТ»; `linkLost` → `null` + «вернитесь по треку».
+
+#### Regime-snap (смена режима = мгновенный источник)
+
+При смене `Regime` источник применяется **немедленно**, минуя `SOURCE_SWITCH_STREAK = 5`;
+EMA и slew-limit сохраняются (адаптивные 90°/с при `|Δ| > 120°`). Внутри одного режима —
+штатный streak 5. Реализация: `regimeJustChanged` в `updateRegime()` ставится **только**
+при фактическом переходе между РАЗНЫМИ режимами (`regime != prev`), а не при первичной
+инициализации движка — иначе первый тик обходил бы streak и ломал
+`BlindArbitrationTest.spatialAccurateWithUnreliableGradientDrivesArrow`.
+
+#### Расхождение источников вместо подавления
+
+Раньше `spatialBrg` подавлялся при расхождении с достоверным градиентом `> 90°`. Теперь
+подавления нет: при устойчивом (3 тика) расхождении `> 45°` выставляется
+`bearingDivergent`, `quality × 0.5` и бейдж — **стрелка остаётся за зоной**.
+
+#### RECEDE у цели
+
+При `dist(bestCell) < BEST_CELL_MIN_DIST_M (15)` advice — «вернитесь 2–3 шага /
+повернитесь на месте»; стрелка на `bestCell` только при `dist ≥ 5 м`, иначе hold.
+**180° запрещён.**
 
 ### Арбитраж стрелки
 
@@ -491,32 +621,50 @@ Raw-азимуты nav/blind раздельно: `recompute()` запомина�
 `wedgeBearing`, `rayFixLat/Lon/SigmaM`, `rayCount`, `raySpreadDeg`,
 `relativeBearingDeg`, `relativeSector`, `advice`.
 
-Скан: `scanPhase`, `scanProgressDeg`, `scanBearing`, `scanFilledBins`, `scanBinsTotal`,
+Скан: `scanPhase`, `scanBearing`, `scanFilledBins`, `scanBinsTotal`,
 `scanRunPhase` (`"PACED"` во время RUNNING, иначе `null`), `scanTargetBearingDeg`,
 `scanPaceHint`, `scanDiag`, `scanAbortReason`, `scanEtaMs`, `scanMoving`,
 `scanAlignErrDeg`, `passiveBins`.
 
+> [!NOTE]
+> **`scanProgressDeg` в `NavState` НЕТ** — поле было удалено (T1.5, мёртвый контракт).
+> Прогресс обхода в UI считается из `scanFilledBins` / `scanBinsTotal`.
+
 Слепой поиск: `blindPhase`, `blindMode`, `blindEstDistanceM`.
 
-Режим стрелки: `arrowMode: String` (`"HOT_COLD"` / `"SCAN_360"` / `"AUTO"`,
-[`Models.kt:344`](app/src/main/java/com/example/loranav/core/Models.kt:344)) — см. §4 «ArrowMode».
+Режим стрелки: `arrowMode: String` (`"HOT_COLD"` / `"SCAN_360"` / `"AUTO"`) — см. §4 «ArrowMode».
 
-Гейт свежести своей позиции: `ownFrozen: Boolean` ([`Models.kt:347`](app/src/main/java/com/example/loranav/core/Models.kt:347)) —
-см. блок «Гейт `ownFrozen`» ниже.
+**Зонный арбитраж (этап P3, все поля со значениями по умолчанию):**
+
+| Поле | Тип | Дефолт | Смысл |
+|---|---|---|---|
+| `regime` | `String` | `"BOOTSTRAP"` | имя `Regime`: `BOOTSTRAP` / `ZONE_GUIDE` / `NEAR_ZONE` / `PROXIMITY` |
+| `arrowHold` | `String` | `"NONE"` | `NONE` / `LAST` / `COURSE` / `PEAK` — чем именно удерживается стрелка |
+| `holdAgeMs` | `Long` | `0L` | возраст удерживаемого азимута, мс (для подписи «УДЕРЖАНИЕ Ns») |
+| `ownFresh` | `Boolean` | `true` | своя позиция свежая (`own != null && nowMs − lastOwnFixMs ≤ OWN_FIX_MAX_AGE_MS`) |
+
+Заполняются в `NavigatorEngine.state()`, пробрасываются в `MainActivity.navJson` и
+читаются в `bridge.js` как `LN._regime` / `LN._arrowHold` / `LN._holdAgeMs` / `LN._ownFresh`.
+Дефолты важны: старый кэш WebView не должен кричать «НЕТ СВОЕЙ ПОЗИЦИИ» до первого фикса.
+
+Гейт свежести своей позиции: `ownFrozen: Boolean` — см. блок «Гейт `ownFrozen`» ниже.
+`ownFrozen` и `ownFresh` — **разные** поля: `ownFrozen` — «заморожен ли фикс» (инверсия
+`ownFresh` с гистерезисом разморозки `> 5.0 м`), `ownFresh` — сырой гейт для UI.
 
 HotCold: `hotColdState` (`"APPROACH"` / `"RECEDE"` / `"FLAT"` / `null`) и
-`hotColdDeltaDb` ([`Models.kt:329-331`](app/src/main/java/com/example/loranav/core/Models.kt:329)) —
-читаются в `bridge.js` `updateHotCold()`.
+`hotColdDeltaDb` — читаются в `bridge.js` `updateHotCold()`.
 
 ### Гейт `ownFrozen` / `OWN_FIX_MAX_AGE_MS`
 
-[`NavigatorEngine.kt:934-947`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:934) +
-[`OWN_FIX_MAX_AGE_MS = 45_000L`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3685).
+`NavigatorEngine.ownFrozen()` + константа `OWN_FIX_MAX_AGE_MS = 45_000L`.
 
 Своя позиция считается **устаревшей** (`ownFrozen = true`), если с последнего
 `onOwnFix` прошло `> 45 с`. Разморозка — новый фик, сместившийся `> 5.0 м`.
-Геттер `freshOwn` ([`:103-104`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:103)) —
+Геттер **`ownFresh`** (именно так он называется в коде; в этом документе встречалось
+написание `freshOwn` — его в репозитории нет) —
 `own != null && (nowMs − lastOwnFixMs ≤ OWN_FIX_MAX_AGE_MS)`.
+`ownFresh` отдаётся в UI полем `NavState.ownFresh` (этап P3) и используется режимным
+слоем: при `ownFresh == false` режим `ZONE_GUIDE` недоступен.
 
 **Устаревший фик трактуется как ОТСУТСТВУЮЩИЙ** для: `SpatialLocator`, градиента,
 Scan360, одометрии, accuracy-гейта и bearing. Это не косметика: без гейта движок
@@ -725,7 +873,7 @@ usedPoints, ageS)`; `mirror` = `SpatialLocator.Fix.bimodal` («ЗЕРКАЛО: 2
 | Расхождение источников (T3.3.2) | попарная **круговая** разница достоверных пеленгов (φ скана при `gate ≥ MEDIUM` и живом окне / пространственная оценка при `informative` / RayFix / градиент `reliable` в конусе). Разнос `> SOURCE_DIVERGENCE_DEG = 45°` устойчиво `SOURCE_DIVERGENCE_STREAK = 3` тика → `quality ×0.5` + совет «повторите скан с другой точки» |
 | Watchdog крепления (T3.3.4) | скачок медианы уровня `> MOUNT_JUMP_DB = 6 дБ` (≈ вдвое по мощности) БЕЗ смены позиции (`< 2 м`) и курса (`< 10°`) при едином хвате физически не объяснить расстоянием или тенью тела; подтверждение 2 замерами подряд; якорь ставится только на спокойную картину |
 | Сонификация (T3.3.3) | нормировка S по `−120…−40 дБм` → логарифмический маппинг в `200…2000 Гц` (монотонно к цели); паттерны молчание / нет сигнала / «доберите сектор» / «цель рядом» / треккинг; `PARTIAL_WAKE_LOCK` на сессию (экран на груди не виден — звук обязан жить при выключенном) |
-| Компас | `AzimuthEstimator.trueAzimuthHeld`: выбор оси +Y (горизонтальный хват) / −Z (хват у груди) **по величине горизонтальных проекций осей** `projY = hypot(R[1],R[4])`, `projZ = hypot(R[2],R[5])` (B5: `chooseFlatAxisByProjection(projY, projZ, prev, nowMs, axisSwitchedAtMs, magnetOk)` — **временной гистерезис**: смена оси требует ratio ≥ `PROJECTION_HYSTERESIS = 1.15` ([`:78`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:78)) И удержания оси ≥ `MIN_AXIS_HOLD_MS = 600 мс` ([`:105`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:105)); ratio ≥ `STRONG_AXIS_RATIO = 1.3` ([`:97`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:97)) — немедленная смена (реальная смена хвата); смена «против текущей оси» без причины запрещена — полевой лог 22.12: 44 переключения за сессию с ±90° скачками → «восток/запад вместо курсового направления». C1: при деградации магнитометра порог `PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15` ([`:89`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:89)) (совпадает с обычным — Fix 1.1 смягчил общий порог до того же значения); достоверность азимута при этом обеспечивает `magneticUnreliable` в движке. `AxisHold.azimuthTrusted` — ложь при проекции выбранной оси < `MIN_AXIS_PROJECTION = 0.3` ([`:111`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:111)) (atan2 считает шум). Legacy-выбор по `|R[8]|` (`FLAT_LOW/HIGH`) — `@Deprecated`, только диагностика. Ручной override: `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` + UI-переключатель АВТО/ПЛОСКИЙ/У ГРУДИ и бейдж «ПЕРЕХОД ХВАТА» при смене оси (B4; `s.compass` в onState: режим/ось/\|R8\|/transition). **ВНИМАНИЕ: UI-переключатель хвата скрыт в [`bridge.js:666-684`](app/src/main/assets/bridge.js:666) — см. блок про хват в §1.** Перед EMA — **circular median-of-3 по сырому азимуту** (B3, Fix 1.2): медиана считается по круговым дельтам `circularDelta(base, it)` от первого элемента буфера, а не линейной сортировкой (баг: `[358, 1, 2]` давал 2.0 вместо 1.0). Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> 1500 мс`. **Скачок азимута (блок B6 — см. ниже):** приём без сглаживания по одиночному скачку БОЛЬШЕ не делается; `MAX_JUMP_DEG = 90°` помечен `@Deprecated` ([`:121-122`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:121)). Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2` ([`NavigatorEngine.kt:3594`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3594)), доверяем MEDIUM и HIGH. **B5: `acc` НЕ является достаточной проверкой** — Xiaomi/LineageOS держит SENSOR_STATUS_HIGH постоянно при деградированном магнитометре (полевой лог 22.12): достоверность проверяется по ДАННЫМ — `MagneticHealth` (норма поля вне `0.60..1.40` от `GeomagneticField.fieldStrength` ИЛИ std окна > 5 мкТл → `magneticUnreliable`, участвует в `compassUntrusted`, блокирует ведомый скан и градиент) |
+| Компас | `AzimuthEstimator.trueAzimuthHeld` ([`:188`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:188)). ⚠️ **УТОЧНЕНО 27.12.2026 — выбор оси в рантайме НЕ ПРОИСХОДИТ:** функция **жёстко присваивает** `hold.flatAxis = true` и вызывает `flatAxisAzimuth()` ([`:203-211`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:203)); `projY = hypot(R[1],R[4])` и `projZ = hypot(R[2],R[5])` вычисляются, но уходят **только в диагностику** (`hold.projY/projZ`). [`chooseFlatAxisByProjection()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:246) помечен `@Deprecated("Always use +Y axis; … kept for test compatibility")` и из рантайма не вызывается; [`verticalAxisAzimuth()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:283) (ось −Z) не вызывается нигде. **Итог: азимут ВСЕГДА по оси +Y (горизонтальный хват).** Механизмы выбора оси сохранены в коде, но мертвы: временной гистерезис `PROJECTION_HYSTERESIS = 1.15` ([`:78`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:78)) / `MIN_AXIS_HOLD_MS = 600 мс` ([`:105`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:105)) / `STRONG_AXIS_RATIO = 1.3` ([`:97`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:97)) / `PROJECTION_HYSTERESIS_MAGNET_DEGRADED = 1.15` ([`:89`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:89)) — это **история правок B5/B1/C1**, а не действующее поведение; legacy-выбор по `\|R[8]\|` (`FLAT_LOW/HIGH`) тоже `@Deprecated`. `AxisHold.azimuthTrusted` — ложь при `projY < MIN_AXIS_PROJECTION = 0.3` ([`:111`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:111), проверка на [`:209`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:209)); **важная оговорка:** этот гейт НЕ ловит вертикальный хват — при телефоне «стом» ось +Y остаётся горизонтальной в плоскости земли, `projY` велик, гейт молчит, а курс систематически неверен (см. блок про хват в §1). Ручной override `AxisHold.gripOverride` + `cmd("grip","auto"/"flat"/"chest")` ([`:427`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:427)) — поле живое, но `trueAzimuthHeld` его **не читает**; UI-переключатель скрыт в [`bridge.js:666-684`](app/src/main/assets/bridge.js:666). Перед EMA — **circular median-of-3 по сырому азимуту** (B3, Fix 1.2): медиана по круговым дельтам `circularDelta(base, it)` от первого элемента буфера, а не линейной сортировкой (баг: `[358, 1, 2]` давал 2.0 вместо 1.0). Угловой EMA `τ = 300 мс` на МОНОТОННОМ времени (защита `nowMs < lastMs`), reset при разрыве `> RESET_GAP_MS = 1500 мс` ([`:114`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:114)). **Скачок азимута (блок B6 — см. ниже):** приём без сглаживания по одиночному скачку БОЛЬШЕ не делается; `MAX_JUMP_DEG = 90°` помечен `@Deprecated` ([`:121-122`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:121)). Состояние — в `AxisHold` в сервисе. **Шкала `onAccuracyChanged` — 0..3** (UNRELIABLE/LOW/MEDIUM/HIGH): `SENSOR_ACCURACY_MIN = 2` ([`NavigatorEngine.kt:3594`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3594)), доверяем MEDIUM и HIGH. **B5: `acc` НЕ является достаточной проверкой** — Xiaomi/LineageOS держит SENSOR_STATUS_HIGH постоянно при деградированном магнитометре (полевой лог 22.12): достоверность проверяется по ДАННЫМ — `MagneticHealth` (норма поля вне `0.60..1.40` от `GeomagneticField.fieldStrength` ИЛИ std окна > 5 мкТл → `magneticUnreliable`, участвует в `compassUntrusted`, блокирует ведомый скан и градиент) |
 | **B6: подтверждение скачка двумя кадрами** | [`AzimuthEstimator.kt:121-157`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:121). Заменил одиночный `MAX_JUMP_DEG = 90°` (сейчас `@Deprecated`): одиночный выброс больше не «прокалывает» EMA. Скачок принимается только если **два кадра подряд** в окне `JUMP_CONFIRM_WINDOW_MS = 1000 мс` ([`:128`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:128)) разошлись с предыдущим на `> JUMP_CONFIRM_DEG = 75°` ([`:125`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:125)) и при этом сами сходятся между собой в пределах `JUMP_CONFIRM_TOLERANCE_DEG = 30°` ([`:131`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:131)) — то есть это реальный разворот, а не выброс. Проверка идёт по **СЫРОМУ** азимуту, до median-of-3 ([`:319`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:319)). |
 | **B6: tilt-гейт (гистерезис)** | [`tiltGateHysteresis(tiltUntrusted, tiltDeg)`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:516). Наклон вычисляется по EMA гравитации `GRAVITY_EMA_TAU_MS = 500 мс` ([`:136`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:136), шаг на [`:584`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:584)); при `‖g‖ < GRAVITY_NORM_MIN = 1e-3` ([`:157`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:157)) наклон не определён → гейт НЕ срабатывает (NaN-safe). Вход в недоверие при наклоне `> TILT_UNTRUSTED_ENTER_DEG = 60°` ([`:139`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:139)), выход — только при `> TILT_UNTRUSTED_EXIT_DEG = 50°` ([`:142`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:142)): гистерезис 10° исключает дребезг на границе. |
 | **B6: latch источника RV ↔ accel+mag** | [`updateSourceLatch`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:526) + [`SourceLatchDecision`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:576). Когда rotation-вектор недостоверен (залипание/наклон), курс берётся из accel+mag ([`:615`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:615)). Переход на резерв — при расхождении двух источников `> RV_AM_DISAGREE_DEG = 30°` устойчиво `RV_AM_DISAGREE_MS = 2000 мс` ([`:145`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:145), [`:148`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:148)); возврат — при схождении `< RV_AM_AGREE_DEG = 15°` устойчиво `RV_AM_AGREE_MS = 3000 мс` ([`:151`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:151), [`:154`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:154)). Асимметрия порогов и времён (2 с на вход / 3 с на выход) — намеренная гистерезисная петля против дребезга. Таймер `NO_TIMER = -1L` ([`:573`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:573)) — сброс состояния. |
@@ -739,10 +887,60 @@ outlier-гейт пассивного окна **по предсказанию �
 (медиана своего бина мертва, глобальная медиана вредит — отбрасывала бы информативные бока),
 `carryover` бинов после abort.
 
+### Константы режимного слоя (этапы P0–P2)
+
+Все значения — из `companion object` [`NavigatorEngine.kt`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt)
+(кроме двух, продублированных в [`Regime.kt`](app/src/main/java/com/example/loranav/core/Regime.kt) и
+[`HotColdTracker.kt`](app/src/main/java/com/example/loranav/core/HotColdTracker.kt)).
+**Ни одна из них не является константой FSM** — режимный слой не пишет в `NavMode`.
+
+| Константа | Значение | Смысл |
+|---|---|---|
+| `ZONED_ARBITER` | `true` | прод-дефолт зонного арбитража. Runtime-переключение — **только** параметром `simulate(jsonl, zonedArbiter)` в [`SessionReplay.kt`](app/src/main/java/com/example/loranav/core/SessionReplay.kt), не константой |
+| `REGIME_FAR_ENTER_MIN_M` | `60.0` | минимальная дистанция входа в `ZONE_GUIDE` (`max(2σ, 60)`) |
+| `REGIME_NEAR_ENTER_MIN_M` | `30.0` | минимальная дистанция входа в `NEAR_ZONE` (`max(1.5σ, 30)`) |
+| `REGIME_NEAR_RSSI_ENTER` | `-60.0` | RSSI-вход в `NEAR_ZONE` (2 прямых пакета) |
+| `REGIME_NEAR_EXIT_DBM` | `-65.0` | условие выхода `NEAR_ZONE → ZONE_GUIDE` |
+| `PROXIMITY_CLOSE_DBM` | `-50.0` | вход в `PROXIMITY` при `mode == CLOSE` |
+| `PROXIMITY_EXIT_DBM` | `-60.0` | выход из `PROXIMITY` (прямые пакеты) |
+| `PROXIMITY_MIN_CELL_DIST_M` | `5.0` | нижняя граница `bestCell` для RECEDE-стрелки (защита от `Geo.bearing(p, p) = 0°`) |
+| `REGIME_PROX_ENTER_STREAK` | `3` | свой счётчик прямых пакетов ≥ −45 дБм |
+| `REGIME_PROX_EXIT_STREAK` | `3` | свой счётчик прямых пакетов < −60 дБм |
+| `PROXIMITY_LATCH_TTL_MS` | `300_000` | бюджет удержания в `PROXIMITY` (FSM `FOUND_LATCH_MAX_AGE_MS = 60_000` **не менять**) |
+| `REGIME_HOLD_TTL_MS` | `20_000` | бюджет hold для `BOOTSTRAP`/`NEAR_ZONE`/`ZONE_GUIDE`; якорь — `lastValidArrowMs` |
+| `NULL_HOLD_MAX_MS` | `10_000` | **под-лимит** транзиентного `null` активного источника; НЕ стекается с regime-hold |
+| `REGIME_RECEDE_INVALIDATE_STREAK` | `2` | сколько прямых `RECEDE`-пакетов инвалидируют hold (кроме `PROXIMITY`) |
+| `HC_TIME_FALLBACK_MS` | `20_000` | голодание DIST-окон → TIME-фолбэк **даже при валидном `pathM`** |
+| `HC_MAX_ACC_M` | `35.0` | плохой фикс: пропуск добавки в одометр без сброса DIST/окон/`bestCell` |
+| `PASSIVE_MIN_BINS` | `5` | пассив ведёт стрелку только при `coveredSectors ≥ 5` |
+| `MANUAL_OVERRIDE_TTL_MS` | `180_000` | TTL «свежести» ручного скана как источника |
+| `GRADIENT_MIN_BASE_M` | `25.0` | база градиента для `BOOTSTRAP` (в `Regime.kt`) |
+| `GRADIENT_MAX_EST_M` | `250.0` | потолок оценки дистанции для градиента (в `Regime.kt`) |
+
+**Не тронутые константы FSM** (читаются режимным слоем, но не пишутся): `SOURCE_SWITCH_STREAK = 5`,
+`BEARING_EMA_ALPHA = 0.35`, `BEARING_MAX_SLEW_DPS = 30.0`, `SPATIAL_REGION_SIGMA_M = 300.0`,
+`SPATIAL_ARROW_SIGMA_M = 120.0`, `BEST_CELL_MIN_DIST_M = 15.0`, `FOUND_LATCH_MAX_AGE_MS = 60_000`.
+
+### Burst-отбраковка: `burst_fade` и `los_replace`
+
+Два связанных поля, **не описанных в этом документе до ревизии P3**:
+
+| Поле | Где | Смысл |
+|---|---|---|
+| `reject = "burst_fade"` | `SessionLog.Entry.reject`, ставится в `onSample` | Прямой пакет **ослаб** относительно последнего прямого (`sTrue < lastDirectRssi`) в пределах burst-окна → сэмпл отбракован и **не** идёт в RF-тракт (`smoothedRssi`/`SpatialLog`/`Scan360`/`GradientTracker` не трогаются), `lastDirect*` не обновляется |
+| `lastSampleBurstAction = "los_replace"` | поле движка + `SessionLog.Entry.burst` | Новый пакет **сильнее** последнего прямого → LOS-recovery: затухший сэмпл **заменён** сильным, `lastDirect*` обновляется |
+
+Логика ветвится по знаку Δ: слабее → `burst_fade` (отбраковка), сильнее → `los_replace`
+(замена). Ретранслированные (`hops > 0`) и `burst_fade`-пакеты **не трогают**
+`downgradeStreak` FSM — иначе ретрансляция могла бы уронить `CLOSE`/`FOUND`.
+Формат записи SessionLog (writer) **не менялся**; поля читает только reader/replay
+([`SessionReplay.kt`](app/src/main/java/com/example/loranav/core/SessionReplay.kt)).
+Регрессия — `NavigatorEngineTest` (`burst action = los_replace`) и
+`SessionReplayParseTest` (парсинг `"reject":"burst_fade"`).
+
 ## 7. Потоки и threading
 
-> [!IMPORTANT]
-> **Таблица часов (сквозной инвариант; смешение — источник багов компаса).**
+> [!IMPORTANT]> **Таблица часов (сквозной инвариант; смешение — источник багов компаса).**
 >
 > | Поле/вызов | Часы | Имя параметра |
 > |---|---|---|
@@ -846,7 +1044,7 @@ outlier-гейт пассивного окна **по предсказанию �
 **Реализовано (есть в коде):** всё из [project_map.md](file:///Users/user/lora-navigator/project_map.md),
 включая ведомый скан MOVE→ALIGN→HOLD (P3/P6), единый писатель стрелки с гистерезисом
 источника (T5), позиционную целостность пассивного окна (T3), слепой арбитраж с σ-гейтом
-лучей (T4), immediateness RUNNING-стрелки, проекционный выбор оси хвата и угловой EMA
+лучей (T4), immediateness RUNNING-стрелки, угловой EMA
 азимута на монотонном времени, кэш склонения (в сервисе), `onAccuracyChanged`,
 watchdog курса rx-vs-change (`headingSilent`/`headingLastRxMs`), engine-thread сервиса
 (сенсоры + движок + BLE на одном потоке), single-thread IO dispatcher для session JSONL,
@@ -877,10 +1075,13 @@ SpatialLocator (иначе `informative = false` + «НЕДОСТАТОЧНО Д
 - **`scanJustFinished`** — мгновенный снап стрелки после Scan360 DONE (пропуск гистерезиса);
 - **GPS exponential backoff** — 5 → 10 → 20 → 30 с cap, сброс при `startGps()`/`stopGps()`.
 
-**Уже закрыто — не переделывать:** ~~единый хват во ВСЕХ подсказках~~ — **УТОЧНЕНО 27.12.2026:
-хват НЕ единый, код сам себе противоречит** (см. `[!WARNING]` в §1: chest-подсказки в
-[`NavigatorEngine.kt:765`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:765)
-против horizontal-подсказки в [`bridge.js:678`](app/src/main/assets/bridge.js:678)); шаг
+**Уже закрыто — не переделывать:** ~~единый хват во ВСЕХ подсказках~~ — **ЗАКРЫТО (этап P3):
+хват ЕДИНЫЙ ГОРИЗОНТАЛЬНЫЙ (+Y).** Все пять мест, где подсказывался «прижат к груди»
+(`mountNote`, `bearingDivergenceNote`, KDoc `beginOneTapCalibration`/`updateMountWatchdog`,
+advice в `BlindLocator.kt`, KDoc в `SpatialLocator.kt`/`RssiCalibrationWizard.kt`), приведены
+к горизонтальному хвату — таблица и разбор в §1. Тесты хвата править не потребовалось:
+`…UsesChestGrip` в `NavigatorEngineTest.kt` уже утверждали +Y. Открытым остаётся только
+удаление мёртвого кода выбора оси (см. §9). Шаг
 одометрии от последней
 **принятой** точки с учётом точности GNSS (T1.2); динамический порог дрейфа пассивного окна
 `max(20, acc·1.5)` (T1.3); компенсация задержки rx + ω-гейт пассивного сбора (T1.4); чистота ядра
@@ -1008,12 +1209,32 @@ flowchart LR
 - Магнитная помеха платы пеленгатора (T114) у корпуса телефона — код не лечит: нужен
   разнос телефон/плата 20–30 см; на vayu в логах стабильно `acc=3` (LOW) — обязательна
   калибровка «восьмёрка».
+- **Мёртвый код выбора оси хвата (открыт после P3).** `chooseFlatAxisByProjection`,
+  `verticalAxisAzimuth`, `AxisHold.gripOverride` и `cmd("grip", "auto"/"flat"/"chest")`
+  присутствуют в репозитории, но рантаймом не вызываются: `trueAzimuthHeld()` жёстко
+  присваивает `flatAxis = true`. Удаление — отдельная задача (затрагивает
+  `AzimuthEstimatorTest`, который эти `@Deprecated`-функции и тестирует).
+- **Конфликт ТЗ §4.2 и §1 в списке источников `BOOTSTRAP`.** ТЗ для `BOOTSTRAP` перечисляет
+  «ручной скан → HotCold → градиент → hold», но legacy-цепочка `updateBlind()`/`computeBearing()`
+  умеет вести стрелку ещё и лучами (`raySolution`) и пассивом. Разрешение принято так: список
+  ТЗ — **минимум**, а не максимум; при отсутствии всех перечисленных источников движок
+  откатывается на `live`-азимут, а не обнуляет стрелку. Если нужно строгое соответствие ТЗ —
+  требуется явное решение оператора.
+- **Имя файла полевого лога.** В ТЗ и в отчётах лог зовётся
+  `session-20261227-123436.jsonl`, в репозитории он лежит как
+  `app/src/test/resources/replay/session-20261227-123436.jsonl.txt` (суффикс `.txt` —
+  чтобы `.gitignore` не исключал `*.jsonl`). Reader принимает оба имени; переименование
+  в `.jsonl` потребует правки `.gitignore`.
+- **Недетерминизм по `System.currentTimeMillis()` в движке.** `rssiAgeMs`, `setDebugWedge`,
+  `onScanFinished`, `buildAdvice` и часть `state()` читают системные часы напрямую, а не
+  через `debugNowMs`. Для replay это не критично (метрики не зависят), но такие поля
+  нельзя сравнивать в тестах без `setDebugNowMs`.
 
 Уже закрыто (было в прошлом тех-долге, теперь исправлено — не повторять):
 
 | Было | Стало |
 |---|---|
-| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | v1: `trueAzimuthHeld()` + гистерезис `0.65…0.75`; v2 (компас-фикс): проекционный выбор оси `chooseFlatAxisByProjection` + `gripOverride`; **v3 (B5, лог 22.12): временной гистерезис, `azimuthTrusted`, порог 1.15 при !magnetOk (C1)**. ⚠️ **УТОЧНЕНО 27.12.2026:** пороги в коде — `PROJECTION_HYSTERESIS = 1.15`, `STRONG_AXIS_RATIO = 1.3`, `MIN_AXIS_HOLD_MS = 600 мс` (не ×1.5 / ×1.7 / 2.5 с, как было записано здесь); актуальные значения — в §6 |
+| `AzimuthEstimator`: жёсткий `if` по `|R[8]|`, скачки ~90° | v1: `trueAzimuthHeld()` + гистерезис `0.65…0.75`; v2 (компас-фикс): проекционный выбор оси `chooseFlatAxisByProjection` + `gripOverride`; **v3 (B5, лог 22.12): временной гистерезис, `azimuthTrusted`, порог 1.15 при !magnetOk (C1)**. ⚠️ **УТОЧНЕНО 27.12.2026:** пороги в коде — `PROJECTION_HYSTERESIS = 1.15`, `STRONG_AXIS_RATIO = 1.3`, `MIN_AXIS_HOLD_MS = 600 мс` (не ×1.5 / ×1.7 / 2.5 с, как было записано здесь); актуальные значения — в §6. ⚠️ **ВТОРИЧНО 27.12.2026:** описанные v2/v3 механизмы выбора оси **не действуют** — `trueAzimuthHeld()` жёстко присваивает `flatAxis = true`, `chooseFlatAxisByProjection` помечен `@Deprecated` и не вызывается, `gripOverride` нигде не читается. Это **история правок**, а не текущее поведение |
 | Склонение обнуляется при пропадании GPS (прыжок ~11°) | кэш склонения (v1: MainActivity → v2: NavigatorService, пересчёт при смене позиции / 60 с); v3: там же кэш `fieldStrength` для `MagneticHealth` |
 | `onAccuracyChanged` — заглушка | точность доходит до движка и участвует в `compassUntrusted`; **v3 (B5): `acc` признан НЕдостаточным (LineageOS держит 3) — добавлен `MagneticHealth` по нормам поля** |
 | EMA поштучная α = 0.35 (задержка 70–110 с) | `α = 1 − exp(−Δt/τ)`, `τ = 15 с` |
@@ -1031,7 +1252,7 @@ flowchart LR
 |---|---|
 | Всё (`engine`, BLE, тикер, сенсоры, WebView) на `Dispatchers.Main.immediate` — под нагрузкой пакетов main застревал, компас «глючил» во время поиска | Выделенный `HandlerThread("nav-engine")`; публичные команды через `scope.launch` |
 | Сенсоры в `MainActivity.onResume/onPause` — курс умирал при выключенном экране | `SensorEventListener` в сервисе на `engineHandler`; курс живёт пока жив FGS |
-| Выбор оси по `|R[8]|` 0.65–0.75 — залипание при наклоне ~45° → полевой офсет 45–90° | Проекционный chooser (max(projY,projZ) ≥ √0.5) + `gripOverride` |
+| Выбор оси по `|R[8]|` 0.65–0.75 — залипание при наклоне ~45° → полевой офсет 45–90° | ⚠️ **УТОЧНЕНО 27.12.2026:** проекционный chooser и `gripOverride` **не действуют** — `trueAzimuthHeld()` жёстко присваивает `flatAxis = true` (ось +Y), `chooseFlatAxisByProjection` помечен `@Deprecated("Always use +Y axis")` и не вызывается, `gripOverride` нигде не читается. Залипание решено иначе: блок B6 (подтверждение скачка двумя кадрами + tilt-гейт + latch RV↔accel+mag) |
 | `headingSilent`/`headingStale` оба от «изменения» — ложный «КОМПАС МОЛЧИТ» при стоянии | Silent от приёма (`headingLastRxMs`), stale подавлен silent (T8–T10) |
 | `"%.1f".format(deg)` в JS-инъекции — ru-локаль квантовала курс | `setNativeHeading($deg)` (Double.toString) |
 | Двойной EMA курса (нативный τ=300 мс + JS .25/кадр) — лаг зависел от FPS | `heading = sh`; в JS только симулятор |
@@ -1102,7 +1323,7 @@ flowchart LR
 
 | Файл | Что покрывает |
 |---|---|
-| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride; **B5: болтанка 45°±10° 60 с → 0 смен оси и \|Δaz\|<30°, честная смена не раньше MIN_AXIS_HOLD_MS, сильный разрыв ×1.7 немедленно, деградация магнитометра (порог 1.15, C1), `azimuthTrusted`**, знаки склонения), **MagneticHealth (полоса T114 `0.60..1.40`, скачок, провал, шум ±5 %, std>5)**, **RotationFreezeDetector (залипание при живом акселерометре, телефон лежит — не залипание, живой вектор), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`) |
+| [CoreMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/CoreMathTest.kt) | RayFix (ортогональные/параллельные лучи, Tracker), RssiCalibrationWizard.fit, AzimuthEstimator (оба хвата, **проекционный выбор оси T1–T5: наклон 80°/20°/45°, property-тест 500 поворотов ≥√0.5, gripOverride**, legacy `chooseFlatAxis`, `smoothAzimuth` + монотонная серия/backwards-time T6–T7, `trueAzimuthHeld`, `AxisHold.reset` не трогает gripOverride; **B5: болтанка 45°±10° 60 с → 0 смен оси и \|Δaz\|<30°, честная смена не раньше MIN_AXIS_HOLD_MS, сильный разрыв ×1.7 немедленно, деградация магнитометра (порог 1.15, C1), `azimuthTrusted`**, знаки склонения), **MagneticHealth (полоса T114 `0.60..1.40`, скачок, провал, шум ±5 %, std>5)**, **RotationFreezeDetector (залипание при живом акселерометре, телефон лежит — не залипание, живой вектор), GradientTracker (пространственное окно), BlindLocator (все фазы, `bearingToFix`)**. ⚠️ **УТОЧНЕНО 27.12.2026:** тесты «оба хвата», «проекционный выбор оси T1–T5», «gripOverride» и «болтанка → 0 смен оси» проверяют **`@Deprecated`-функции, которые рантайм не вызывает** — они зелёные, но ничего не говорят о реальном поведении. Рантайм всегда берёт ось +Y |
 | [Scan360Test.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/Scan360Test.kt) | знак фазы (не антипод), неравномерное покрытие, `weightCap`, дедуп по `packetId` при Cadence пинга, `carryover` после abort, счётчики `noHeading`/`rejected`/`saturated`, `solve3`, gate, пассивное окно, **тень тела K1–K8 (amp2/depth-гейт: чистая 2-я гармоника ψ=0/22.5/45/90, шум, неполное покрытие,锯齿ный spike, калибровочный контракт)**, **`manualResultStale` × 5 (уход 300 м stale, 60 м не stale, возраст > 10 мин, legacy-путь, адаптивный порог по точности)** |
 | [SignalMathTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SignalMathTest.kt) | `trueSignalDbm` ниже пола, ≈RSSI при высоком SNR, `noiseFloorDbm`, кламп SNR |
 | [GoToTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/GoToTest.kt) | G1–G6/G9: приём позиции через ретранслятор и без `rx_rssi`, `sats`-гейты, `privacySigma`, деградация по возрасту, Δ-тест (калиброванный/нет; **R3: `deltaBlockingCalibratedStale`/`deltaBlockingFieldFitStale` — подавление цели при ЛЮБОМ age, старая семантика age-гейта = дефект D3**), кросс-валидация (3 км принимается, фантом в тысячи км отклоняется), GO_TO по `ownCoarse` |
@@ -1118,17 +1339,30 @@ flowchart LR
 | [DemRasterTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemRasterTest.kt) | Terrarium encode/decode (carry B→G→R), quadrant slice 512→256, `planParents` (дедуп родителей), `gridGeometry` (формула U1), N2/U1 регрессии, `tilesForBbox` 30/56/66 |
 | [DemV2ParityTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/DemV2ParityTest.kt) | байтовый parity Kotlin-writer ↔ чистый JS-ридер: sentinel-значения против Big-endian, round-trip `encodeGridV2` (фикстура 49352 Б), асимметрия север/юг, v1-legacy (rowOrder=ЮГ, heights не перевёрнуты) |
 | [OpenTopoDataFallbackTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/OpenTopoDataFallbackTest.kt) | конфигурация fallback-ветки: батчи/пауза/бюджет, чистые JVM-константы и формулы |
-| [HotColdGuidanceTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/HotColdGuidanceTest.kt) | HotColdTracker hybrid displacement/time: distance windows → APPROACH/RECEDE, stationary pause preserves distance state, short walk with valid pathM does NOT fall back to time, timeFallbackWhenPathMNull, feedTrackerSamples with pathM parameter (17 тестов) |
-| ExampleUnitTest.kt | шаблонный тест — **всё ещё в репозитории**, хотя реальный тест-план давно есть (30+ классов). Кандидат на удаление |
+| [HotColdGuidanceTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/HotColdGuidanceTest.kt) | HotColdTracker hybrid displacement/time: distance windows → APPROACH/RECEDE, stationary pause preserves distance state, short walk with valid pathM does NOT fall back to time, timeFallbackWhenPathMNull, feedTrackerSamples with pathM parameter. **Не менялся на этапах P0–P3** — 37 тестов зелёные на всём объёме правок |
+| [ZonedArbitrationTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/ZonedArbitrationTest.kt) | **P1.** Чистые `RegimeArbiter.decideRegime`/`decideArrow`: порядок гейтов PROXIMITY→NEAR→ZONE→BOOTSTRAP, гистерезис 1.5σ…2σ, геометрическое вето от spike в BOOTSTRAP, приоритеты источников по режимам, `ownFresh == false` → ZONE недоступен, RECEDE у цели без 180°, `bearingDivergent` вместо подавления |
+| [ContinuousArrowTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/ContinuousArrowTest.kt) | **P0.** `PROXIMITY` никогда не null; латч из stale-азимута при входе; `PROXIMITY_LATCH_TTL_MS`; выход по своим regime-счётчикам; единый якорь `lastValidArrowMs` и **нестекание таймеров** regime-hold ↔ `NULL_HOLD_MAX_MS`; инвалидация hold не трогает PROXIMITY |
+| [RegimeSnapTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/RegimeSnapTest.kt) | **P1.** Смена режима → источник ≤1 тик (`regimeSnapArmedCount`), штатный streak 5 внутри режима, первичная инициализация НЕ обходит streak (регрессия `BlindArbitrationTest`). Требует `spacingMs ≥ 12 с` — иначе FSM держит CLOSE/FOUND по `MODE_DOWNGRADE_DWELL_MS` |
+| [HotColdStarvationTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/HotColdStarvationTest.kt) | **P2.** TIME-фолбэк при голодании DIST ≥ `HC_TIME_FALLBACK_MS` **даже при валидном `pathM`**; сброс маркера голодания при восстановлении DIST; sparse-режим (1 сэмпл/окно, `THRESHOLD_DB_SPARSE`); плохой фикс (`acc > HC_MAX_ACC_M`) пропускает одометр без сброса DIST/окон/`bestCell` |
+| [PassiveScanGateTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/PassiveScanGateTest.kt) | **P2.** Пассив ведёт стрелку только при `coveredSectors ≥ PASSIVE_MIN_BINS`; HotCold-авторитет только BOOTSTRAP/NEAR_ZONE, в ZONE_GUIDE — плашка. Бины подобраны так, чтобы окно было MEDIUM при покрытии 4 (иначе гейт не изолируется) |
+| [SessionReplayParseTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SessionReplayParseTest.kt) | **−1.** `SessionReplay.parse` на inline-jsonl: packet-события, map-snapshot, `reject` (`burst_fade`), `burst` (`los_replace`), детерминизм `simulate(jsonl, zonedArbiter)` |
+| [SessionReplayTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/SessionReplayTest.kt) | **−1.** Прогон полевого лога, markdown-таблица 3 колонок (field-log / sim-legacy / sim-v3), запись в `app/build/reports/replay.md`, метрики §9 включая ZONE-only source switches/min |
+| [RunningArrowCharacterizationTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/RunningArrowCharacterizationTest.kt) | **−1.** Characterization фактического `Scan360.Phase.RUNNING`: основная стрелка не перезаписывается, `targetDeg` уходит в `scanTargetBearingDeg`. **Зелёный всегда** — правки не допускаются по инварианту §1 ТЗ |
+| [NullHoldCharacterizationTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/NullHoldCharacterizationTest.kt), [FoundNullCharacterizationTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/FoundNullCharacterizationTest.kt) | **−1 → P0.** Зафиксировали полевой дефект: **все 10 usable CLOSE/FOUND пакетов лога имели null-стрелку**. После P0 переписаны осознанно (разрешено §8 ТЗ) — теперь требуют непрерывности |
+| [AdviceContractTest.kt](file:///Users/user/lora-navigator/app/src/test/java/com/example/lora_navigator/AdviceContractTest.kt) | Контракт advice + хват (+Y) + **P3:** `ADVICE_PROXIMITY` дословно, regime-advice **добавляется** к префиксу FSM (не заменяет), `NavState` несёт валидные `regime`/`arrowHold`/`holdAgeMs`/`ownFresh`, stale own-фикс доходит до `NavState` |
+| ExampleUnitTest.kt | шаблонный тест — **всё ещё в репозитории**, хотя реальный тест-план давно есть (40+ классов). Кандидат на удаление |
 
 > [!NOTE]
-> **Таблица неполная.** В `app/src/test/java/com/example/lora_navigator/` лежит 30+ классов;
-> здесь перечислены только ключевые. Отсутствуют, в частности: `AdviceContractTest`,
-> `AzimuthEstimatorTest`, `BlindArbitrationTest`, `BlindSearchOverhaulTest`,
-> `GridMirrorTest`, `LinkLostAndRegionTest`, `MapterhornDemProviderTest`,
-> `NavigatorCompassDecisionTest`, `OdometerTest`, `OsmIndexBuilderTest`,
-> `PermissionsDecisionTest`, `SessionLogTest`, `SessionReplayTest`, `TxBudgetTest`.
-> Актуальный список — `ls app/src/test/java/com/example/lora_navigator/`.
+> **Таблица неполная.** В `app/src/test/java/com/example/lora_navigator/` лежит 40+ классов;
+> здесь перечислены только ключевые. Отсутствуют, в частности: `AzimuthEstimatorTest`,
+> `BlindArbitrationTest`, `BlindSearchOverhaulTest`, `GridMirrorTest`,
+> `LinkLostAndRegionTest`, `MapterhornDemProviderTest`, `NavigatorCompassDecisionTest`,
+> `OdometerTest`, `OsmIndexBuilderTest`, `PermissionsDecisionTest`, `SessionLogTest`,
+> `TxBudgetTest`. Актуальный список — `ls app/src/test/java/com/example/lora_navigator/`.
+>
+> **Два падения, которые НЕ регрессии:** `SpatialLocatorTest.recoversTargetWithGoodBase` и
+> `SpatialLocatorTest.toleratesModerateNoise` падали **до** этапов P0–P3 и падают после —
+> к зонному арбитражу отношения не имеют. Остальные тесты зелёные.
 
 Команды:
 
@@ -1156,12 +1390,19 @@ flowchart LR
   на JVM: его диагностика использует `android.util.Log`, а логика от лога не зависит.
 - `applicationIdSuffix = ".debug"` + `manifestPlaceholders["APP_NAME_LABEL"]` — debug и
   release ставятся на телефон одновременно как разные приложения.
-- Protobuf-исходники Meshtastic лежат в репозитории (`app/src/main/proto/meshtastic/*.proto`,
-  4003 строки `mesh.proto`), но **в сборке не участвуют**: в [`app/build.gradle.kts`](app/build.gradle.kts)
-  нет ни protobuf-плагина, ни `sourceSets` на `proto/`. Код реально использует классы
+- Protobuf-исходники Meshtastic лежат в репозитории (`app/src/main/proto/meshtastic/*.proto`),
+  но **в сборке не участвуют**: в [`app/build.gradle.kts`](app/build.gradle.kts) нет ни
+  protobuf-плагина, ни `sourceSets` на `proto/`. Код реально использует классы
   `org.meshtastic.proto.*` (`MeshPacket`, `NodeInfo`, `Position`, `AdminMessage`, `Config` —
   см. [`MeshConvert.kt`](app/src/main/java/com/example/loranav/mesh/MeshConvert.kt),
-  [`LinkManager.kt`](app/src/main/java/com/example/loranav/mesh/LinkManager.kt)), которые приходят
-  из артефакта `org.meshtastic:protobufs-android:2.8.3` через BOM — подтверждается
-  `app/build/outputs/logs/manifest-merger-debug-report.txt`. Локальные `.proto` — референс/задел,
-  а не источник кодогенерации.
+  [`LinkManager.kt`](app/src/main/java/com/example/loranav/mesh/LinkManager.kt)).
+  Прямой зависимости на protobuf-артефакт в [`app/build.gradle.kts:88`](app/build.gradle.kts:88)
+  нет — только `implementation(platform(libs.meshtastic.sdk.bom))`, то есть классы приходят
+  **транзитивно** через BOM `org.meshtastic:sdk-bom:0.9.1`
+  ([`gradle/libs.versions.toml:22`](gradle/libs.versions.toml:22)).
+  **Точное имя и версия артефакта в репозитории не зафиксированы** — они определяются
+  самим BOM и видны только через `./gradlew :app:dependencies`. Локальные `.proto` —
+  референс/задел, а не источник кодогенерации.
+  ⚠️ В этой секции ранее была указана конкретная версия `protobufs-android:2.8.3` —
+  она не подтверждается [`gradle/libs.versions.toml`](gradle/libs.versions.toml) и удалена
+  как непроверяемая.

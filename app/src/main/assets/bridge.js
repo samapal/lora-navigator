@@ -574,6 +574,17 @@
   LN.onState = function (s) {
     if (!s) return;
     var nav = s.nav;
+
+    /* v5 P3: зонный арбитраж стрелки — контракт UI поверх FSM NavMode.
+       Четыре поля читает ТОЛЬКО нативный писатель (NavState): режим, чем
+       удерживается азимут, возраст удержания и свежесть своей позиции.
+       Значения по умолчанию дублируют дефолты NavState, чтобы старый
+       WebView-кэш (assets не обновился) не рисовал «НЕТ ПЕЛЕНГА» на
+       живом тике. */
+    LN._regime = nav ? (nav.regime || 'BOOTSTRAP') : LN._regime;
+    LN._arrowHold = nav ? (nav.arrowHold || 'NONE') : LN._arrowHold;
+    LN._holdAgeMs = nav ? (nav.holdAgeMs || 0) : LN._holdAgeMs;
+    LN._ownFresh = nav ? (nav.ownFresh !== false) : LN._ownFresh;
     /* Статус линка — только при изменении: иначе он затирает сообщение
        «МАЯК: … — иду по пеленгу» каждую секунду (tick приходит часто). */
     if (s.connection && s.connection !== lastConn) {
@@ -697,7 +708,55 @@
         COLD: 'ХОЛОДНО · КООРДИНАТ НЕТ', GO_TO: 'ИДТИ К GPS-ТОЧКЕ',
         GRADIENT: 'ГРАДИЕНТ', CLOSE: 'БЛИЖНЯЯ ЗОНА', FOUND: 'ЦЕЛЬ РЯДОМ'
       };
-      b.textContent = 'РЕЖИМ: ' + (names[nav.mode] || nav.mode);
+      /* v5 P3: режим зонного арбитража — ВТОРАЯ строка бейджа. Режим FSM
+         говорит «ЧТО мы знаем», Regime — «КЕМ сейчас ведётся стрелка»;
+         на месте это разные действия, поэтому подписываем оба. */
+      var regimeNames = {
+        BOOTSTRAP: 'ПОИСК · КООРДИНАТ ЗОНЫ НЕТ',
+        ZONE_GUIDE: 'ИДИТЕ К ОБЛАСТИ',
+        NEAR_ZONE: 'ЛОКАЛЬНЫЙ ПОИСК',
+        PROXIMITY: 'МАЯК В 5–15 М — ПОВОРАЧИВАЙТЕСЬ, ИЩИТЕ МАКСИМУМ дБм'
+      };
+      var r = LN._regime;
+      b.textContent = 'РЕЖИМ: ' + (names[nav.mode] || nav.mode) +
+        (r ? '\nАРБИТРАЖ: ' + (regimeNames[r] || r) : '');
+    })();
+
+    /* v5 P3: бейдж удержания стрелки. Смысл — не «стрелки нет», а
+       «стрелка ЕСТЬ, но это память, а не измерение»: движок держит
+       последний валидный азимут в бюджете (20 с в BOOT/NEAR/ZONE,
+       300 с в PROXIMITY) и только по истечении бюджета гасит стрелку.
+       Приоритет сообщений: нет связи → нет своей позиции → нет пеленга. */
+    (function updateArrowHoldBadge() {
+      var b = $('holdbadge');
+      if (!b) return;
+      var hold = LN._arrowHold || 'NONE';
+      var ageSec = Math.max(0, Math.round((LN._holdAgeMs || 0) / 1000));
+      var msg = null, color = '#d9a13b';
+      if (nav.linkLost) {
+        msg = 'НЕТ СВЯЗИ — ВЕРНИТЕСЬ ПО ТРЕКУ';
+        color = '#ff2a2a';
+      } else if (LN._regime === 'ZONE_GUIDE' && LN._ownFresh === false) {
+        /* Без своей позиции направление на зону не имеет смысла: движок
+           сам вернул null из decideArrow (badge BADGE_NO_OWN). */
+        msg = 'НЕТ СВОЕЙ ПОЗИЦИИ';
+        color = '#ff2a2a';
+      } else if (hold !== 'NONE' && nav.bearingDeg == null) {
+        /* Удержание активировано, но азимута в этом тике нет — бюджет
+           ещё не истёк, стрелка дорисована янтарной/пунктирной. */
+        msg = hold === 'COURSE' ? 'ПО КУРСУ · ' + ageSec + ' с'
+          : hold === 'PEAK' ? 'ПО ПИКУ · ' + ageSec + ' с'
+            : 'УДЕРЖАНИЕ ' + ageSec + ' с';
+      } else if (hold === 'NONE' && nav.bearingDeg == null && !nav.linkLost) {
+        /* Бюджет истёк: движок обнулил bearing и перевёл hold в NONE. */
+        msg = 'НЕТ ПЕЛЕНГА';
+        color = '#ff2a2a';
+      }
+      if (msg == null) { b.style.display = 'none'; return; }
+      b.textContent = msg;
+      b.style.display = 'block';
+      b.style.borderColor = color;
+      b.style.color = color;
     })();
 
     /* Sync arrow mode buttons from native state. */

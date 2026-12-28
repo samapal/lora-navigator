@@ -345,4 +345,46 @@ data class NavState(
 
     /** True if GNSS is frozen and coordinates are not updating. */
     val ownFrozen: Boolean = false,
+
+    // ── v5 P3: зонный арбитраж стрелки (Regime поверх FSM NavMode) ────────────
+    /**
+     * Текущий режим зонного арбитража: "BOOTSTRAP" / "ZONE_GUIDE" /
+     * "NEAR_ZONE" / "PROXIMITY" (см. [Regime]). Режим ЧИТАЕТ NavMode и
+     * счётчики, но НЕ пишет их — FSM остаётся единственным владельцем
+     * COLD/GO_TO/GRADIENT/CLOSE/FOUND. UI подписывает режим и выбирает
+     * строку advice; смена режима запускает regime-snap (источник
+     * применяется немедленно, минуя [NavigatorEngine.SOURCE_SWITCH_STREAK]).
+     */
+    val regime: String = "BOOTSTRAP",
+
+    /**
+     * Чем сейчас УДЕРЖИВАЕТСЯ азимут, когда живого источника нет:
+     * "NONE" (живой источник или стрелки нет) / "LAST" (последний
+     * валидный азимут в бюджете удержания) / "COURSE" (по курсу) /
+     * "PEAK" (по последнему максимуму). UI рисует удержание янтарным/
+     * пунктиром, чтобы пользователь видел: стрелка есть, но это не
+     * измерение, а память.
+     */
+    val arrowHold: String = "NONE",
+
+    /**
+     * Возраст удержания, мс — от [NavigatorEngine.lastValidArrowMs]
+     * (момент последнего СВЕЖЕГО, не-hold азимута). UI показывает
+     * «УДЕРЖАНИЕ Ns». Бюджет зависит от режима: 20 с в
+     * BOOTSTRAP/NEAR_ZONE/ZONE_GUIDE, 300 с в PROXIMITY.
+     */
+    val holdAgeMs: Long = 0L,
+
+    /**
+     * Собственная позиция СВЕЖА (фикс новее
+     * [NavigatorEngine.OWN_FIX_MAX_AGE_MS]). Без неё ZONE_GUIDE
+     * принципиально недоступен ([RegimeArbiter.decideRegime] возвращает
+     * BOOTSTRAP), а направление на зону не имеет смысла — UI подписывает
+     * это бейджем «НЕТ СВОЕЙ ПОЗИЦИИ» вместо молчания.
+     *
+     * Значение по умолчанию true: до первого own-фикса движок ещё не
+     * успел ничего «потерять», и кричать «нет своей позиции» на старте
+     * навигации было бы ложной тревогой.
+     */
+    val ownFresh: Boolean = true,
 )

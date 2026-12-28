@@ -1,5 +1,6 @@
 package com.example.lora_navigator
 
+import com.example.loranav.core.ArrowHold
 import com.example.loranav.core.BeaconTracker
 import com.example.loranav.core.LocSource
 import com.example.loranav.core.MeshPosition
@@ -7,6 +8,8 @@ import com.example.loranav.core.MeshSample
 import com.example.loranav.core.NavMode
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.OwnFix
+import com.example.loranav.core.Regime
+import com.example.loranav.core.RegimeArbiter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -272,5 +275,119 @@ class AdviceContractTest {
                 st.advice.contains("ПОИСК ПО СИГНАЛУ") ||
                 st.advice.contains("Ожидание пакетов"),
         )
+    }
+
+    // ── v5 P3: advice и контракт UI режимного слоя ────────────────────────────
+    //
+    // Режимный слой (Regime поверх FSM NavMode) добавляет в advice строку
+    // режима и в NavState — поля контракта UI. Ниже зафиксировано:
+    //  1. advice режимного слоя ПРИКЛЕИВАЕТСЯ в конец и не ломает префикс
+    //     FSM-ветки (тесты выше ассертят startsWith(...));
+    //  2. PROXIMITY несёт дословную строку §3;
+    //  3. поля regime/arrowHold/holdAgeMs/ownFresh заполнены движком.
+
+    /**
+     * PROXIMITY: advice обязан содержать дословную строку §3.
+     *
+     * Строка берётся из [RegimeArbiter.ADVICE_PROXIMITY] — единственного
+     * источника истины, поэтому текст не «зашивается» дважды и тест не
+     * разойдётся при правке константы.
+     */
+    @Test
+    fun proximityAdviceIsVerbatim() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        e.onOwnFix(ownFix(tsMs = 1_000L))
+        /* Три прямых пакета ≥ PROXIMITY_CLOSE_DBM подряд поднимают
+           regimeProxEnterStreak до REGIME_PROX_ENTER_STREAK — это и есть
+           вход в PROXIMITY без FSM CLOSE. */
+        var t = 2_000L
+        repeat(NavigatorEngine.REGIME_PROX_ENTER_STREAK) {
+            e.onSample(beaconSample(rssi = -40), nowMs = t)
+            t += 1_000L
+        }
+        e.tick(nowMs = t)
+        val st = e.state()
+        assertEquals("вход по streak обязан дать PROXIMITY", Regime.PROXIMITY.name, st.regime)
+        assertTrue(
+            "PROXIMITY обязан нести строку §3: ${st.advice}",
+            st.advice.contains(RegimeArbiter.ADVICE_PROXIMITY),
+        )
+    }
+
+    /**
+     * Advice режимного слоя приклеивается в КОНЕЦ: префикс FSM-ветки
+     * («ИДИТЕ К ТОЧКЕ GPS маяка») не должен ломаться.
+     *
+     * Регрессия на порядок приклейки: если вставить строку режима в начало,
+     * тесты startsWith(...) выше краснеют, а пользователь теряет главное
+     * действие. Заодно проверяем отсутствие дублирования строки.
+     */
+    @Test
+    fun regimeAdviceIsAppendedNotPrepended() {
+        val (e, t) = engineWithBeacon(sats = SATS, bits = 0)
+        e.tick(nowMs = t + 1_000L)
+        val st = e.state()
+        assertTrue(
+            "префикс GO_TO обязан остаться первым: ${st.advice}",
+            st.advice.startsWith("ИДИТЕ К ТОЧКЕ GPS маяка"),
+        )
+        val advice = st.advice
+        val first = advice.indexOf(RegimeArbiter.ADVICE_PROXIMITY)
+        val last = advice.lastIndexOf(RegimeArbiter.ADVICE_PROXIMITY)
+        assertTrue(
+            "строка режима обязана встречаться не более одного раза: $advice",
+            first == last,
+        )
+    }
+
+    /**
+     * Контракт UI: regime/arrowHold/holdAgeMs заполнены, ownFresh=true на
+     * свежем фиксе.
+     *
+     * Поля со значениями по умолчанию (§1: новые поля NavState — со значениями
+     * по умолчанию) обязаны быть ПЕРЕЗАПОЛНЕНЫ движком, иначе WebView рисует
+     * «BOOTSTRAP/NONE» на любом режиме.
+     */
+    @Test
+    fun navStateCarriesRegimeContractFields() {
+        val (e, t) = engineWithBeacon(sats = SATS, bits = 0)
+        e.tick(nowMs = t + 1_000L)
+        val st = e.state()
+        assertTrue(
+            "regime обязан быть одним из четырёх: ${st.regime}",
+            Regime.values().any { it.name == st.regime },
+        )
+        assertTrue(
+            "arrowHold обязан быть одним из четырёх: ${st.arrowHold}",
+            ArrowHold.values().any { it.name == st.arrowHold },
+        )
+        assertTrue("holdAgeMs не может быть отрицательным: ${st.holdAgeMs}", st.holdAgeMs >= 0L)
+        assertTrue("свежий own-фикс обязан давать ownFresh=true: ${st.ownFresh}", st.ownFresh)
+    }
+
+    /**
+     * ownFresh=false пробрасывается в NavState — без этого бейдж
+     * «НЕТ СВОЕЙ ПОЗИЦИИ» в WebView недостижим.
+     *
+     * own-фикс возрастом больше OWN_FIX_MAX_AGE_MS → ownFresh == false.
+     */
+    @Test
+    fun staleOwnFixReachesNavState() {
+        val e = NavigatorEngine()
+        e.selectedNode = NODE
+        /* Часы own ОБЯЗАНЫ задаваться через [setDebugNowMs]: [ownFresh] меряет
+           возраст от (debugNowMs ?: System.currentTimeMillis()), а
+           [lastOwnFixMs] проставляется из ТОГО ЖЕ источника. Поздний
+           tick(nowMs = …) на это не влияет — own «протухает» только когда
+           сдвинулись сами часы движка. */
+        e.setDebugNowMs(1_000L)
+        e.onOwnFix(ownFix(tsMs = 1_000L))
+        e.onSample(beaconSample(rssi = -100), nowMs = 2_000L)
+        e.tick(nowMs = 3_000L)
+        assertTrue("пре-условие: фикс свежий", e.state().ownFresh)
+        // Часы движка уезжают дальше OWN_FIX_MAX_AGE_MS от момента own-фикса.
+        e.setDebugNowMs(1_000L + NavigatorEngine.OWN_FIX_MAX_AGE_MS + 1_000L)
+        assertFalse("протухший own-фикс обязан давать ownFresh=false", e.state().ownFresh)
     }
 }

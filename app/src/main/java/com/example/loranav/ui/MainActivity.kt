@@ -568,6 +568,14 @@ class MainActivity : AppCompatActivity() {
         /* Explicit arrow mode and GNSS frozen state */
         put("arrowMode", nav.arrowMode)
         put("ownFrozen", nav.ownFrozen)
+        /* v5 P3: зонный арбитраж стрелки — режим, удержание и его возраст.
+           bridge.js читает их в LN._regime / LN._arrowHold / LN._holdAgeMs:
+           по arrowHold UI рисует стрелку янтарной/пунктирной («это память,
+           а не измерение»), по holdAgeMs печатает «УДЕРЖАНИЕ Ns». */
+        put("regime", nav.regime)
+        put("arrowHold", nav.arrowHold)
+        put("holdAgeMs", nav.holdAgeMs)
+        put("ownFresh", nav.ownFresh)
         /* Задача B: область вероятности маяка (эллипс на карте) и линия
            «куда идти» — рисуется html drawMap() через G(), только нативный писатель. */
         nav.region?.let { r ->
