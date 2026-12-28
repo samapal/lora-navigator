@@ -9,7 +9,20 @@
 
 ## Итоговая оценка
 
-Документация в целом **высокого качества и в основном точна**: стек, DEM-константы, RF-математика, потокобезопасность и большая часть констант ядра сверились один-в-один. Однако найдено **1 критическое противоречие между документами**, **6 устаревших констант в ARCHITECTURE.md**, **1 существенный архитектурный пробел** и несколько дефектов гигиены.
+qwДокументация в целом **высокого качества и в основном точна**: стек, DEM-константы, RF-математика, потокобезопасность и большая часть констант ядра сверились один-в-один. Однако найдено **1 критический дефект кода (рассинхрон подсказок хвата)**, **6 устаревших констант в ARCHITECTURE.md**, **1 существенный архитектурный пробел** и несколько дефектов гигиены.
+
+> [!IMPORTANT]
+> **Правка от 27.12.2026 (второй заход).** Первоначальный вывод пункта 1 был **неверен**:
+> он утверждал, что «код сам себе противоречит» и что выбор оси хвата — открытый вопрос
+> без правильного ответа. Полное чтение [`AzimuthEstimator.kt`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)
+> опровергло это: рантайм **однозначно** использует горизонтальный хват (+Y), а «грудные»
+> подсказки — мёртвый текст. Правильная сторона выбрана, и она не «решение владельца
+> продукта», а факт кода. Ниже пункт 1 переписан; добавлен пункт 14 о мёртвых тестах.
+>
+> **Методологический урок:** regex-поиск по константам не видит *достигаемости* кода.
+> Функция может существовать, быть задокументированной и покрытой тестами — и не
+> вызываться никогда. Вывод «как работает X» требует чтения тела функции, а не поиска
+> её имени.
 
 | Категория | ARCHITECTURE.md | README.md |
 |---|---|---|
@@ -18,7 +31,8 @@
 | RF-математика (§6) | ✅ сверено, точно | N/A |
 | Константы ядра (§4/§5) | ⚠️ 6 устарели | ✅ актуальны |
 | Арбитраж стрелки (§4) | ❌ не описан HotCold | ✅ описан |
-| Хват пеленгатора | ❌ противоречит коду | ❌ противоречит ARCHITECTURE |
+| Хват пеленгатора | ⚠️ подсказки разошлись с кодом | ✅ совпадает с кодом |
+| Мёртвый код компаса | ❌ описан как активный | N/A |
 | Технический долг (§9) | ⚠️ дубли блоков | N/A |
 | Тесты (§10) | ⚠️ устаревшая инструкция | ⚠️ хрупкое утверждение |
 
@@ -26,19 +40,81 @@
 
 ## 🔴 P0 — Критические противоречия
 
-### 1. Хват пеленгатора: три источника дают три разных ответа
+### 1. Хват пеленгатора: рантайм горизонтальный, пять подсказок устарели
 
-| Источник | Что говорит |
+**Что показывает код (после полного чтения [`AzimuthEstimator.kt`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)):**
+
+[`trueAzimuthHeld()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:188)
+**жёстко присваивает** `hold.flatAxis = true` и вызывает `flatAxisAzimuth()`
+([`:203-211`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:203)).
+Выбор оси не происходит вовсе: `projY`/`projZ` вычисляются и уходят только в
+диагностику. [`chooseFlatAxisByProjection()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:246)
+помечен `@Deprecated("Always use +Y axis; … kept for test compatibility")` и из
+рантайма не вызывается; [`verticalAxisAzimuth()`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:283)
+(ось −Z) не вызывается нигде. [`AxisHold.gripOverride`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:427)
+объявлен, но **не читается ни в одном рантайм-пути**.
+
+**Вывод: рантайм однозначно горизонтальный (+Y).** Правильная сторона уже выбрана —
+это не открытый вопрос.
+
+| Источник | Что говорит | Статус |
+|---|---|---|
+| [`bridge.js:678`](app/src/main/assets/bridge.js:678) | «ХВАТ: ГОРИЗОНТАЛЬНЫЙ (+Y · верх телефона вперёд)» | ✅ совпадает с кодом |
+| [`README.md`](README.md) | «держите телефон горизонтально» | ✅ совпадает с кодом |
+| [`NavigatorEngine.kt:3101`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3101), [`:3208`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3208), [`:3234`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3234), [`:3241`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3241) | «держите телефон перед собой горизонтально» | ✅ совпадает с кодом |
+| [`NavigatorEngine.kt:765`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:765) (mount-watchdog), [`:2208`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:2208) (divergence), [`:643`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:643) (однотап), [`RssiCalibrationWizard.kt:67`](app/src/main/java/com/example/loranav/core/RssiCalibrationWizard.kt:67), [`SpatialLocator.kt:56`](app/src/main/java/com/example/loranav/core/SpatialLocator.kt:56) | «**прижат к груди**, антенна вертикально» | ❌ **устарело** |
+
+**Почему это критично — практическое следствие важнее самого текста.** Оператор,
+following advice «прижат к груди», держит телефон вертикально. Азимут при этом
+считается по оси +Y, которая в таком положении смотрит **вверх/вниз, а не на цель** —
+пеленг уходит в систематический офсет.
+
+И [`azimuthTrusted`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:209)
+это НЕ поймает: он проверяет `projY ≥ MIN_AXIS_PROJECTION = 0.3`, а при вертикальном
+телефоне `projY` остаётся большим (ось +Y по-прежнему горизонтальна в плоскости земли,
+просто «смотрит» не туда). **Отказов датчика не будет — будет молчаливо неверный курс.**
+Это худший класс дефекта: диагностика показывает здоровый компас.
+
+**Требуется правка кода, а не решение продукта:** пять мест со словами «прижат к груди»
+привести к горизонтальному хвату. Альтернатива (если грудной хват нужен как штатный
+режим) — снять `@Deprecated` с `chooseFlatAxisByProjection` и снова вызывать его из
+`trueAzimuthHeld`, но тогда правке подлежат [`bridge.js:678`](app/src/main/assets/bridge.js:678)
+и [`README.md`](README.md).
+
+---
+
+### 14. Мёртвый код компаса описан как активный; тесты его покрывают
+
+Следствие пункта 1, отдельный пункт, потому что это дефект **процесса**, а не текста.
+
+В коде остались три механизма, которые не достижимы из рантайма:
+
+| Механизм | Где | Статус |
+|---|---|---|
+| `chooseFlatAxisByProjection()` | [`AzimuthEstimator.kt:246`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:246) | `@Deprecated`, не вызывается |
+| `verticalAxisAzimuth()` | [`AzimuthEstimator.kt:283`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:283) | не вызывается нигде |
+| `AxisHold.gripOverride` | [`AzimuthEstimator.kt:427`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:427) | поле живое, не читается |
+
+**Опасность:** [`CoreMathTest.kt`](app/src/test/java/com/example/lora_navigator/CoreMathTest.kt)
+покрывает все три — «оба хвата», «проекционный выбор оси T1–T5», «property-тест 500
+поворотов», «gripOverride», «болтанка 45°±10° 60 с → 0 смен оси». Тесты **зелёные** и
+создают ложную уверенность: они проверяют поведение, которого в приложении нет.
+Регрессия в реальном пути (ось +Y) тестами не защищена.
+
+**Вторичный дефект — устаревшие KDoc внутри самого кода.** Они и были источником
+ошибочных значений в [`ARCHITECTURE.md`](ARCHITECTURE.md):
+
+| KDoc говорит | Константа на самом деле |
 |---|---|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Блок «Единый хват»: **запрещает** вытянутую руку / горизонтальное положение, требует хват на груди, антенна вертикально |
-| [`README.md`](README.md) | «держите телефон **горизонтально**» |
-| [`NavigatorEngine.kt`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3101) | `axisUntrusted -> "ТЕЛЕФОН НЕ ГОРИЗОНТАЛЬНО: держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально"` |
+| [`:95`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:95) «1.7 ≈ тангаж <30° или >60°» | `STRONG_AXIS_RATIO = 1.3` ([`:97`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:97)) |
+| [`:102`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:102) «до 2.5 с задержки на честной смене хвата» | `MIN_AXIS_HOLD_MS = 600L` ([`:105`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:105)) |
+| [`:233`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:233) «порог (1.5, либо 1.15 при !magnetOk)» | `PROJECTION_HYSTERESIS = 1.15` ([`:78`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:78)) |
 
-Дополнительно код сам себе противоречит: в [`NavigatorEngine.kt`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:765) mount-watchdog печатает «пеленгатор должен быть **прижат к груди** весь сеанс, антенна вертикально», а в advice ([строка 3101](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3101), [3208](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3208), [3234](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3234), [3241](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:3241)) — «держите **горизонтально**».
+Документ не был произвольно неточен — он **добросовестно скопировал комментарии,
+которые сами устарели**. Это объясняет, почему расхождение было таким устойчивым.
 
-**Почему это критично:** хват определяет, какая ось корпуса используется как пеленгующая (`+Y` плоский vs `−Z` вертикальный в [`AzimuthEstimator.kt`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt)). Инструкции, разошедшиеся по трём местам, гарантированно дают систематический сдвиг азимута на 90° и делают mount-watchdog ([`NavigatorEngine.kt`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:711)) бесполезным — он ловит скачки уровня, но не смену хвата, потому что сам «не знает», какой хват правильный.
-
-**Требуется решение владельца продукта**, затем синхронизация всех трёх мест.
+**Рекомендация:** удалить мёртвые механизмы вместе с их тестами, либо явно пометить
+тесты как «покрывают legacy-путь, не рантайм». И поправить три KDoc-блока.
 
 ---
 
@@ -184,24 +260,60 @@ ARCHITECTURE.md §11 утверждает, что генерация идёт и
 
 ## План исправлений
 
-### Приоритет 1 — требует решения владельца продукта
-1. **Определить единый стандарт хвата** (P0-1) и синхронизировать: ARCHITECTURE.md, README.md, 4 строки advice в [`NavigatorEngine.kt`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt), текст mount-watchdog.
-2. **Задокументировать HotColdTracker** (P0-2): добавить в §2 (роль), §4 (позиция в цепочке приоритетов `ArrowMode`), §5 (контракты `feed`/`feedCell`/`bestCell`, инварианты DIST/TIME/CELL, порог 3.5/5.0 дБ, сетка 10 м, `CELL_MAX_AGE_MS`).
+### Приоритет 1 — правки кода (решение продукта НЕ требуется)
+1. **Устранить рассинхрон подсказок хвата** (P0-1). Рантайм горизонтальный (+Y) — это
+   факт кода, а не выбор. Привести к нему пять устаревших мест:
+   [`NavigatorEngine.kt:765`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:765),
+   [`:2208`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:2208),
+   [`:643`](app/src/main/java/com/example/loranav/core/NavigatorEngine.kt:643),
+   [`RssiCalibrationWizard.kt:67`](app/src/main/java/com/example/loranav/core/RssiCalibrationWizard.kt:67),
+   [`SpatialLocator.kt:56`](app/src/main/java/com/example/loranav/core/SpatialLocator.kt:56).
+   [`README.md`](README.md) и [`bridge.js:678`](app/src/main/assets/bridge.js:678) уже верны.
+2. **Разобраться с мёртвым кодом компаса** (P1-14): удалить `chooseFlatAxisByProjection`,
+   `verticalAxisAzimuth`, `gripOverride` вместе с их тестами — либо явно пометить тесты
+   как «legacy-путь, не рантайм». Поправить три устаревших KDoc-блока
+   ([`:95`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:95),
+   [`:102`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:102),
+   [`:233`](app/src/main/java/com/example/loranav/core/AzimuthEstimator.kt:233)) — именно
+   они были источником ошибочных чисел в документации.
+3. **Задокументировать HotColdTracker** (P0-2): добавить в §2 (роль), §4 (позиция в цепочке приоритетов `ArrowMode`), §5 (контракты `feed`/`feedCell`/`bestCell`, инварианты DIST/TIME/CELL, порог 3.5/5.0 дБ, сетка 10 м, `CELL_MAX_AGE_MS`).
 
-### Приоритет 2 — механические правки документации
-3. Обновить в ARCHITECTURE.md: `LINK_WARN_MS`/`LINK_LOST_MS` → 90/120 с; `minSamplesPerBin` → default 2 / боевой 3 + `rxLatencyOffsetMs = 550`; гистерезис `AzimuthEstimator` → 1.15/600 мс/1.3 (устранить конфликт §4 vs §6); `SPATIAL_ARROW_SIGMA_M` → 120 м с пояснением разделения 120/300.
-4. Удалить `MAX_JUMP_DEG` из §6, описать заменивший его механизм двухкадрового подтверждения.
-5. Сверить `TRAIL_GAP_M` с [`bridge.js`](app/src/main/assets/bridge.js) и устранить противоречие 300 м vs 100 м.
+### Приоритет 2 — выполнено в ARCHITECTURE.md 27.12.2026 ✅
+- ✅ `LINK_WARN_MS`/`LINK_LOST_MS` → 90/120 с.
+- ✅ `minSamplesPerBin` → таблица default 2 / боевой 3 + `rxLatencyOffsetMs = 550`.
+- ✅ Гистерезис `AzimuthEstimator` → 1.15/600 мс/1.3, конфликт §4 vs §6 устранён.
+- ✅ `SPATIAL_ARROW_SIGMA_M` → 120 м с пояснением разделения 120/300.
+- ✅ `MAX_JUMP_DEG` → описан заменивший его механизм B6 (двухкадровое подтверждение).
+- ✅ `TRAIL_GAP_M` → расхождение runtime 100 м vs JVM-модель 300 м зафиксировано в §8.1
+  как открытый дефект кода (решение пользователя: источник истины — `TrailLog.kt`).
+- ✅ Дубли блоков в §9 удалены; подсчёт строк и «480 тестов» убраны.
+- ✅ HotColdTracker + ArrowMode добавлены в §2/§4/§5; добавлены `ownFrozen`,
+  цепочка FOUND, B6-блок.
+- ✅ Раздел про хват переписан: рантайм односклоносторонне-горизонтальный,
+  мёртвые механизмы помечены как история правок, а не как текущее поведение.
 
-### Приоритет 3 — гигиена
-6. Удалить дубли блоков в §9.
-7. Удалить инструкцию про `ExampleUnitTest.kt` из §10.
-8. Убрать из документации подсчёт строк файлов и точное число тестов (или заменить на «>N», проверяемое в CI).
-9. Удалить дублированный комментарий в [`app/build.gradle.kts`](app/build.gradle.kts:32).
-10. Разобраться с [`app/src/main/proto/meshtastic/`](app/src/main/proto/meshtastic/): удалить мёртвые `.proto` либо добавить protobuf-плагин и переписать §11.
+### Приоритет 3 — остаётся открытым
+4. **`TRAIL_GAP_M`**: рантайм [`lora-navigator.html:114`](app/src/main/assets/lora-navigator.html:114)
+   = 100 м, JVM-модель [`TrailLog.kt:24`](app/src/main/java/com/example/loranav/core/TrailLog.kt:24)
+   = 300 м. Тесты проверяют 300 м, работает 100 м. Требуется явное решение: привести
+   рантайм к 300 м или модель к 100 м.
+5. Удалить дублированный комментарий в [`app/build.gradle.kts`](app/build.gradle.kts:32)
+   (строки 32–49).
+6. Разобраться с [`app/src/main/proto/meshtastic/`](app/src/main/proto/meshtastic/):
+   `.proto` не компилируются; классы `org.meshtastic.proto.*` приходят транзитивно через
+   BOM `org.meshtastic:sdk-bom:0.9.1` ([`gradle/libs.versions.toml:22`](gradle/libs.versions.toml:22)) —
+   прямой зависимости на protobuf-артефакт в [`app/build.gradle.kts:88`](app/build.gradle.kts:88) нет.
+   Удалить `.proto` как мёртвые либо добавить protobuf-плагин.
+   ⚠️ Имя и версия конкретного protobuf-артефакта в репозитории не зафиксированы —
+   видны только через `./gradlew :app:dependencies`.
+7. [`ExampleUnitTest.kt`](app/src/test/java/com/example/lora_navigator/ExampleUnitTest.kt) —
+   шаблонный тест при 30+ реальных классах. Кандидат на удаление.
 
 ### Приоритет 4 — верификация
-11. Запустить `./gradlew :app:testDebugUnitTest` и зафиксировать фактическое число тестов (для себя, не в документ).
+8. Запустить `./gradlew :app:testDebugUnitTest` и убедиться, что удаление мёртвых
+   тестов компаса (пункт 2) не ломает сборку.
+9. **Добавить тесты на реальный путь оси +Y** — сейчас он не защищён (см. пункт 14):
+   существующие тесты проверяют только `@Deprecated`-функции.
 
 ---
 
