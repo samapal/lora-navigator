@@ -34,21 +34,21 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 #info{font-size:11px;color:var(--dim);text-align:center}
 #mv{width:100%;height:min(62vh,420px);min-height:300px;background:#0b0d0a;border:1px solid var(--ln);touch-action:none;cursor:grab;display:block}
 .hint{font-size:11px;color:var(--dim);text-align:center;line-height:1.5;margin:0}
+/* Компактные индикационные плашки режима/удержания в блоке 03 (перенесены из 02).
+   IDs #modebadge/#holdbadge не менялись — bridge.js (LN.onState) работает штатно.
+   white-space:pre-line сохраняет две строки «РЕЖИМ: … / АРБИТРАЖ: …», но с
+   переносом длинных слов, чтобы «НЕТ» не выпадало на третью строку. */
+#modebadge{margin:4px 0;padding:3px 8px;font-size:10px;letter-spacing:.04em;font-weight:bold;text-align:center;white-space:pre-line;border:1px solid #35d0ff;color:#35d0ff}
+#holdbadge{margin:4px 0;padding:3px 8px;font-size:10px;letter-spacing:.04em;font-weight:bold;text-align:center;white-space:pre-line}
 </style></head><body><div id="app">
 <header><b>▌ТАКТИЧЕСКИЙ ПОИСК</b><span>LoRa 868 МГц</span><span id="clk">--:--:--</span></header>
 <section class="box"><h3>01 · МОДУЛИ В ЭФИРЕ</h3><div class="row" id="nd"><span class="dim">пока не слышно ни одного</span></div><div class="row"><input id="nid" placeholder="ID искомого модуля" autocomplete="off"><button id="nset">ИСКАТЬ</button></div></section>
 <section class="box"><h3>02 · СВЯЗЬ И РЕЖИМЫ</h3>
-<!-- Block C: бейдж режима FSM крупно — «режим: CLOSE» и т.п. Пользователь на
-     ходу не читает простыню advice; режим = ключевая подсказка «что делать». -->
-<div id="modebadge" style="margin:2px 0 4px;padding:4px 8px;border:1px solid #35d0ff;color:#35d0ff;font-weight:bold;text-align:center;font-size:15px;letter-spacing:.06em">РЕЖИМ: —</div>
+<!-- Бейджи #modebadge и #holdbadge перенесены в блок 03 · КОМПАС (компактные,
+     стили в CSS-блоке #modebadge/#holdbadge). IDs сохранены — bridge.js не менялся. -->
 <!-- Block C: баннер горячо/холодно (ТЕПЛЕЕ/ХОЛОДНЕЕ/РОВНО + Δ дБ). Заполняется
      bridge.js из nav.hotColdState/hotColdDeltaDb; цвет — зелёный/красный/жёлтый. -->
 <div id="hotcoldbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #2de05f;color:#2de05f;font-weight:bold;text-align:center"></div>
-<!-- v5 P3: бейдж удержания стрелки. Заполняется bridge.js из
-     nav.arrowHold/nav.holdAgeMs/nav.ownFresh: «УДЕРЖАНИЕ Ns» / «ПО КУРСУ»
-     (янтарный — стрелка есть, но это память), «НЕТ ПЕЛЕНГА» /
-     «НЕТ СВОЕЙ ПОЗИЦИИ» (красный — азимута нет). -->
-<div id="holdbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #f59e0b;color:#f59e0b;font-weight:bold;text-align:center"></div>
 <!-- Arrow Mode selector: 3-button segmented row -->
 <div class="row" id="arrowModeRow" style="gap:4px;margin:8px 0">
 <button id="modeHotCold" class="on" onclick="LN.setArrowMode('HOT_COLD')">ТЕПЛО/ХОЛОД</button>
@@ -62,7 +62,16 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
 <button id="btnLayerRays" onclick="LN.toggleLayer('rays')">ЛУЧИ: ВЫКЛ</button>
 </div>
 <div class="row"><button id="ser">Heltec (USB)</button><button id="gps">Моя позиция</button><button id="cmp">Датчик компаса</button><button id="auto">Авто</button><button id="ai" class="on">ИИ: ВКЛ</button><button id="blind">Поиск без координат</button><button id="sharelog">Поделиться логом</button><button id="demo">Демо</button></div></section>
-<section class="box"><h3>03 · КОМПАС</h3><div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
+<section class="box"><h3>03 · КОМПАС</h3>
+<!-- Бейдж режима FSM + арбитража (перенесён из 02; компактный, стили #modebadge).
+     Заполняется bridge.js (LN.onState): «РЕЖИМ: …» + вторая строка «АРБИТРАЖ: …». -->
+<div id="modebadge">РЕЖИМ: —</div>
+<!-- v5 P3: бейдж удержания стрелки (перенесён из 02). Заполняется bridge.js из
+     nav.arrowHold/nav.holdAgeMs/nav.ownFresh: «УДЕРЖАНИЕ Ns» / «ПО КУРСУ»
+     (янтарный — стрелка есть, но это память), «НЕТ ПЕЛЕНГА» /
+     «НЕТ СВОЕЙ ПОЗИЦИИ» (красный — азимута нет). -->
+<div id="holdbadge" style="display:none"></div>
+<div id="cmpbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid var(--rd);color:var(--rd);font-weight:bold;text-align:center"></div><div id="divbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div><div id="mountbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ffb020;color:#ffb020;font-weight:bold;text-align:center"></div>
 <!-- Задача A: бейдж потери связи с маяком. Жёлтый «МАЯК МОЛЧИТ N с» (warn) /
      красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ» (lost). Заполняется bridge.js
      из s.nav.* (linkWarn/linkLost/rssiAge). Стрелки-возврата НЕТ: подсказка
