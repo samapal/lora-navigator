@@ -1008,7 +1008,27 @@ class NavigatorEngine {
             originLat = f.lat
             originLon = f.lon
         }
-        odometer.add(f.lat, f.lon, f.accuracyM, f.speedMps, f.tsMs)
+        /* v5 P2 (§5 item 3): ПЛОХОЙ фикс не добавляется в одометр.
+           acc > HC_MAX_ACC_M (35 м) — геометрия шага это шум, и шумный шаг
+           раздувает pathM, из-за чего DIST-окна HotColdTracker'а уезжают и
+           голодают (ровно дефект поля session-20261227-123436).
+           Пропуск ИМЕННО добавки, а не сброс: totalM, окна и bestCell
+           сохраняются — иначе каждый плохой фикс обнулял бы накопленный путь
+           и HOT_COLD начинал бы сбор базы заново.
+           Odometer.add сам отбрасывает шумный шаг по noiseFloor, но он не
+           знает про HC_MAX_ACC_M и при speedMps ≥ MIN_SPEED_MPS всё равно
+           принимает большой шаг — поэтому гейт стоит здесь. */
+        val badFix = f.accuracyM > HotColdTracker.HC_MAX_ACC_M.toFloat()
+        if (!badFix) {
+            odometer.add(f.lat, f.lon, f.accuracyM, f.speedMps, f.tsMs)
+        } else {
+            Log.w(
+                TAG,
+                "odometer: фикс пропущен (acc=${"%.0f".format(f.accuracyM)} м > " +
+                    "${"%.0f".format(HotColdTracker.HC_MAX_ACC_M)} м) — путь не растёт, " +
+                    "окна/bestCell сохранены",
+            )
+        }
 
         // Block C: курс own-фикса.
         ownCourseDeg = f.courseDeg?.toDouble()
@@ -2200,7 +2220,13 @@ class NavigatorEngine {
            [lastValidArrowMs]. RUNNING-ветка не тронута (§1): [publishBearing]
            при Scan360.Phase.RUNNING делает early-return, поэтому regime-hold на
            поведение RUNNING не влияет (RunningArrowCharacterizationTest). */
-        val liveArrow = if (hotColdArrowActive) blindRaw else (blindRaw ?: rawBearing)
+        /* v5 P2 (§5 item 5): HotCold-авторитет только в BOOTSTRAP/NEAR_ZONE.
+           В ZONE_GUIDE стрелку ведёт зона, а HOT_COLD остаётся плашкой
+           («ТЕПЛЕЕ/ХОЛОДНЕЕ») — иначе сетка 10 м перебивала бы пространственную
+           оценку там, где она точнее. */
+        val hotColdAuthoritative = hotColdArrowActive &&
+            (regime == Regime.BOOTSTRAP || regime == Regime.NEAR_ZONE)
+        val liveArrow = if (hotColdAuthoritative) blindRaw else (blindRaw ?: rawBearing)
         /* Инвалидация hold (BOOT/NEAR/ZONE): RECEDE ≥ 2 прямых пакетов.
            PROXIMITY-латч эти правила НЕ инвалидирует (§3) — иначе стрелка
            умрёт у цели, что и есть чинимый дефект. */
@@ -2221,7 +2247,7 @@ class NavigatorEngine {
         val holding = ZONED_ARBITER && arrowHold != ArrowHold.NONE
         when {
             holding -> publishBearing(heldArrow, nowMs)
-            hotColdArrowActive -> publishBearing(heldArrow, nowMs, sourceOverride = "hotcold")
+            hotColdAuthoritative -> publishBearing(heldArrow, nowMs, sourceOverride = "hotcold")
             else -> publishBearing(heldArrow, nowMs)
         }
 

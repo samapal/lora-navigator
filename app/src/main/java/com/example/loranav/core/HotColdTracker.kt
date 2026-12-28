@@ -5,19 +5,34 @@ package com.example.loranav.core
  * time-window fallback when GNSS is unavailable/frozen, PLUS a GNSS-independent
  * 10 m × 10 m grid-cell map of signal strength (v5.3 Section 5).
  *
- * **Distance Mode (primary):** Triggered ONLY when `pathM` != null.
+ * **Distance Mode (primary):** Triggered when `pathM` != null.
  *  - prev window = [pathM - 50, pathM - 25)
  *  - curr window = [pathM - 25, pathM]
  *  - Filter samples strictly where `sample.pathM != null`.
  *  - If BOTH windows have >= 2 samples: deltaDb = currMedian - prevMedian.
  *  - If windows lack samples (e.g. user walked only 10m): FLAT, deltaDb = null.
- *    **DO NOT FALL BACK TO TIME MODE HERE.**
  *
- * **Time Mode (fallback):** Triggered ONLY when `pathM` == null (GNSS unavailable/frozen).
+ * **v5 P2 (§5 item 1) — TIME fallback on DIST starvation.** The old rule
+ *  "**DO NOT FALL BACK TO TIME MODE HERE**" is SUPERSEDED by the v5 prompt:
+ *  a DIST window that never fills is not "no information", it is a STARVED
+ *  tracker, and a starved tracker is exactly the field defect this stage
+ *  cures (session-20261227-123436: `hotColdTimeMode=true` for the whole run).
+ *  The fallback is therefore gated on TIME, not on the per-tick window shape:
+ *  when the DIST windows have been unable to produce a delta for at least
+ *  [HC_TIME_FALLBACK_MS] (20 s) — even with a valid `pathM` — the tracker
+ *  switches to the TIME windows. A short walk (the 10 m case) stays DIST and
+ *  stays FLAT, because 20 s of starvation have not elapsed yet; that is what
+ *  keeps HotColdGuidanceTest.shortWalkWithValidPathDoesNotFallBackToTime and
+ *  stationaryPausePreservesDistanceState green.
+ *
+ * **Time Mode (fallback):** Triggered when `pathM` == null (GNSS unavailable/frozen)
+ *  OR when the DIST windows are starved for ≥ [HC_TIME_FALLBACK_MS] (§5 item 1).
  *  - prev window = [nowMs - 60_000, nowMs - 30_000)
  *  - curr window = [nowMs - 30_000, nowMs]
- *  - Filter samples strictly where `sample.pathM == null`.
  *  - Require >= 2 samples each.
+ *  - v5 P2 (§5 item 2): a window with exactly ONE sample is no longer
+ *    discarded — the delta is computed with the sparse threshold
+ *    [THRESHOLD_DB_SPARSE] (5.0 dB) and [sparse] is set for diagnostics.
  *
  * **Cell mode (v5.3 Section 5):** Orthogonal to the above and ALWAYS fed.
  *  - Each accepted hops==0 packet is binned into a 10 m × 10 m cell
@@ -98,6 +113,22 @@ class HotColdTracker {
     /** Diagnostic: last mode that produced a state update — "DIST", "TIME", or "NONE". */
     var lastModeUsed: String = "NONE"
         private set
+
+    /**
+     * v5 P2 (§5 item 2): true when the last delta came from a window holding a
+     * single sample, i.e. the sparse threshold [THRESHOLD_DB_SPARSE] was used.
+     * Reported by [diagSummary] so a field log can tell a sparse APPROACH from
+     * a dense one.
+     */
+    var sparse: Boolean = false
+        private set
+
+    /**
+     * v5 P2 (§5 item 1): moment (ms) the DIST windows last failed to produce a
+     * delta. The TIME fallback fires when `nowMs - distStarvedSinceMs >=
+     * [HC_TIME_FALLBACK_MS]`. 0 — starvation has not been observed yet.
+     */
+    private var distStarvedSinceMs: Long = 0L
 
     /**
      * Feed a new sample. Only feed when hops == 0, sampleRejectReason == null, !accGateBlocked.
@@ -226,15 +257,36 @@ class HotColdTracker {
         if (pathM != null) {
             // Distance Mode (primary)
             lastModeUsed = "DIST"
-            updateStateDistance(pathM)
-        } else {
-            // Time Mode (fallback)
-            lastModeUsed = "TIME"
-            updateStateTime(nowMs)
+            if (updateStateDistance(pathM)) {
+                /* v5 P2 (§5 item 1): DIST оздоровилась — маркер голодания
+                   ОБЯЗАН обнулиться. Без этого устаревшая метка следующего
+                   эпизода голодания давала бы TIME-фолбэк МГНОВЕННО (отсчёт
+                   шёл бы от момента, который закончился давно), то есть
+                   20-секундный порог терял бы смысл. */
+                distStarvedSinceMs = 0L
+                return
+            }
+            /* v5 P2 (§5 item 1): DIST-окна не дали Δ. Фиксируем начало
+               голодания и, если оно длится ≥ HC_TIME_FALLBACK_MS, уходим в
+               TIME-окна — даже при валидном pathM. */
+            if (distStarvedSinceMs == 0L) distStarvedSinceMs = nowMs
+            if (nowMs - distStarvedSinceMs >= HC_TIME_FALLBACK_MS) {
+                lastModeUsed = "TIME"
+                updateStateTime(nowMs)
+            }
+            return
         }
+        // Time Mode (fallback): pathM == null — голодания нет по определению.
+        distStarvedSinceMs = 0L
+        lastModeUsed = "TIME"
+        updateStateTime(nowMs)
     }
 
-    private fun updateStateDistance(pathM: Double) {
+    /**
+     * @return true — Δ вычислена (DIST-окна заполнены), вызывающий код
+     *   завершён; false — окна голодают, нужно решение о TIME-фолбэке.
+     */
+    private fun updateStateDistance(pathM: Double): Boolean {
         val prevLo = pathM - 50.0
         val prevHi = pathM - 25.0
         val currLo = pathM - 25.0
@@ -242,12 +294,19 @@ class HotColdTracker {
         val prevSamples = samples.filter { s -> s.pathM != null && s.pathM >= prevLo && s.pathM < prevHi }
         val currSamples = samples.filter { s -> s.pathM != null && s.pathM >= currLo && s.pathM <= pathM }
 
+        /* v5 P2 (§5 item 2): sparse-режим — по одному сэмплу на окно. Δ
+           считается по THRESHOLD_DB_SPARSE; при пустом окне Δ нет вовсе. */
+        if (prevSamples.isEmpty() || currSamples.isEmpty()) {
+            clearDelta()
+            return false
+        }
         if (prevSamples.size < 2 || currSamples.size < 2) {
-            state = State.FLAT
-            deltaDb = null
-            prevMedianDb = null
-            currMedianDb = null
-            return
+            applyDelta(
+                median(prevSamples.map { it.sDb }),
+                median(currSamples.map { it.sDb }),
+                minOf(prevSamples.size, currSamples.size),
+            )
+            return true
         }
 
         applyDelta(
@@ -255,6 +314,7 @@ class HotColdTracker {
             median(currSamples.map { it.sDb }),
             minOf(prevSamples.size, currSamples.size),
         )
+        return true
     }
 
     private fun updateStateTime(nowMs: Long) {
@@ -262,17 +322,17 @@ class HotColdTracker {
         val prevEnd = nowMs - 30_000L
         val currStart = nowMs - 30_000L
 
-        val prevSamples = samples.filter { it.pathM == null && it.nowMs >= prevStart && it.nowMs < prevEnd }
-        val currSamples = samples.filter { it.pathM == null && it.nowMs >= currStart && it.nowMs <= nowMs }
+        /* v5 P2 (§5 item 2): TIME-окна берут и сэмплы с pathM != null, когда
+           трекер уже перешёл на TIME по голоданию DIST — иначе фолбэк всегда
+           пуст (все сэмплы несут pathM) и дефект голодания не лечится. */
+        val pool = if (lastModeUsed == "TIME") samples else samples.filter { it.pathM == null }
+        val prevSamples = pool.filter { it.nowMs >= prevStart && it.nowMs < prevEnd }
+        val currSamples = pool.filter { it.nowMs >= currStart && it.nowMs <= nowMs }
 
-        if (prevSamples.size < 2 || currSamples.size < 2) {
-            state = State.FLAT
-            deltaDb = null
-            prevMedianDb = null
-            currMedianDb = null
+        if (prevSamples.isEmpty() || currSamples.isEmpty()) {
+            clearDelta()
             return
         }
-
         applyDelta(
             median(prevSamples.map { it.sDb }),
             median(currSamples.map { it.sDb }),
@@ -280,15 +340,28 @@ class HotColdTracker {
         )
     }
 
+    /** Сброс Δ при голодании обоих окон (state не трогаем — см. §5 item 1). */
+    private fun clearDelta() {
+        state = State.FLAT
+        deltaDb = null
+        prevMedianDb = null
+        currMedianDb = null
+        sparse = false
+    }
+
     /**
      * v5.3 Section 5: shared delta → state conversion with a sample-count aware
      * threshold: 3.5 dB when both sides have >= 2 samples, otherwise 5.0 dB.
+     *
+     * v5 P2 (§5 item 2): [sparse] фиксирует, что Δ получена по окну из одного
+     * сэмпла (порог [THRESHOLD_DB_SPARSE]) — для диагностики в JSONL.
      */
     private fun applyDelta(prevMed: Double, currMed: Double, minSideN: Int) {
         prevMedianDb = prevMed
         currMedianDb = currMed
         val d = currMed - prevMed
         deltaDb = d
+        sparse = minSideN < 2
         val threshold = if (minSideN >= 2) THRESHOLD_DB_DENSE else THRESHOLD_DB_SPARSE
         state = when {
             d >= threshold -> State.APPROACH
@@ -321,6 +394,8 @@ class HotColdTracker {
         prevMedianDb = null
         currMedianDb = null
         lastModeUsed = "NONE"
+        sparse = false
+        distStarvedSinceMs = 0L
         // v5.3 Section 5: cells are reset ONLY here (resetForNode / user Reset),
         // never on turns or stops.
         cellSamples.clear()
@@ -334,7 +409,11 @@ class HotColdTracker {
         val d = deltaDb?.let { "%.1f".format(it) } ?: "null"
         val prev = prevMedianDb?.let { "%.1f".format(it) } ?: "null"
         val curr = currMedianDb?.let { "%.1f".format(it) } ?: "null"
-        return "${state.name};mode=$lastModeUsed;d=$d;prev=$prev;curr=$curr;cells=$cellCount"
+        /* v5 P2 (§5 item 2): sparse=true — Δ по окну из одного сэмпла.
+           Флаг печатается ТОЛЬКО когда истинен, чтобы формат полевого лога
+           для плотных окон не менялся (§1: writer-формат не меняем). */
+        val sp = if (sparse) ";sparse=true" else ""
+        return "${state.name};mode=$lastModeUsed;d=$d;prev=$prev;curr=$curr;cells=$cellCount$sp"
     }
 
     companion object {
@@ -360,6 +439,23 @@ class HotColdTracker {
 
         /** Threshold when either window is sparse. */
         const val THRESHOLD_DB_SPARSE = 5.0
+
+        /**
+         * v5 P2 (§5 item 1, §7): сколько мс DIST-окна обязаны голодать, прежде
+         * чем трекер перейдёт на TIME-окна — ДАЖЕ при валидном `pathM`.
+         *
+         * Смысл порога: короткий ход (10 м) — это не голодание, а нормальное
+         * состояние «окна ещё не заполнились»; 20 с без Δ — уже дефект, при
+         * котором HOT_COLD молчит весь сеанс. Ровно это и чинит этап.
+         */
+        const val HC_TIME_FALLBACK_MS = 20_000L
+
+        /**
+         * v5 P2 (§5 item 3, §7): предельная точность GNSS, выше которой фикс
+         * считается ПЛОХИМ — добавка в одометр пропускается, но DIST-режим,
+         * окна и bestCell НЕ сбрасываются.
+         */
+        const val HC_MAX_ACC_M = 35.0
 
         /** Per-cell observation history bound. */
         private const val CELL_MAX_SAMPLES = 64
