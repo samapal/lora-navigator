@@ -162,6 +162,28 @@ class SpatialLog(
     }
 
     /**
+     * v5.1 (§3.2): «эластичная зона» — отбросить СТАРУЮ половину журнала
+     * (по хронологии записей). Вызывается движком, когда own стоит у «пустого
+     * центра» устаревшего spatialFix и уровень цели слаб — старые замеры
+     * описывают область, где цели уже нет; свежая половина хранит текущую
+     * картину. Порядок записей INTERNAL — хронологический (гарантия [add]),
+     * поэтому «первая половина» = records.take(n/2).
+     *
+     * @return число удалённых записей (0 — журнал пуст или уже обрезан).
+     */
+    fun trimOldHalf(): Int {
+        if (records.isEmpty()) return 0
+        val doomedIds = records.take(records.size / 2).map { it.seq }.toHashSet()
+        records.removeAll { it.seq in doomedIds }
+        for (key in ArrayList(byKey.keys)) {
+            val bucket = byKey[key] ?: continue
+            bucket.removeAll { it.seq in doomedIds }
+            if (bucket.isEmpty()) byKey.remove(key)
+        }
+        return doomedIds.size
+    }
+
+    /**
      * Заменить последнюю запись, если она свежая и близкая.
      * Возвращает true, если замена произошла.
      */

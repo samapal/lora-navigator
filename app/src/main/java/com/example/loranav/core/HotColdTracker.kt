@@ -131,6 +131,16 @@ class HotColdTracker {
     private var distStarvedSinceMs: Long = 0L
 
     /**
+     * v5.1 (§3.4): true when the last DIST delta was suppressed by the
+     * minimum-base gate ([HC_MIN_DELTA_BASE_M]). This is STARVATION, not a
+     * computed FLAT: the flag lets the TIME fallback distinguish a window
+     * that never filled from one that filled with noise. Reported for
+     * diagnostics; never written from outside.
+     */
+    var minBaseStarved: Boolean = false
+        private set
+
+    /**
      * Feed a new sample. Only feed when hops == 0, sampleRejectReason == null, !accGateBlocked.
      *
      * @param nowMs Current time in milliseconds.
@@ -309,11 +319,30 @@ class HotColdTracker {
             return true
         }
 
-        applyDelta(
-            median(prevSamples.map { it.sDb }),
-            median(currSamples.map { it.sDb }),
-            minOf(prevSamples.size, currSamples.size),
-        )
+        val prevMed = median(prevSamples.map { it.sDb })
+        val currMed = median(currSamples.map { it.sDb })
+        /* v5.1 (§3.4): минимум БАЗЫ плотных DIST-окон — путь МЕЖДУ медианами
+           окон обязан быть ≥ HC_MIN_DELTA_BASE_M (8 м). Δ уровня здесь НЕ
+           гейтится намеренно: слабая Δ — ровно тот сигнал «цель рядом», что
+           закреплён зелёными контрактами
+           HotColdGuidanceTest.distanceWindowsTriggerApproach /
+           stationaryPausePreservesDistanceState (Δ = 7 дБ → APPROACH) и
+           HotColdStarvationTest.sparseThresholdIsHigherThanDense
+           (Δ = 4 дБ → FLAT, не голодание). ANTIFLICK-гейт flip'а
+           APPROACH↔RECEDE живёт в движке (v5.1 §3.6) — там, где принимается
+           решение о стрелке, а не здесь, где считается Δ.
+           Пустая база (< 8 м) — окно ГОЛОДАЮЩЕЕ (clearDelta/false):
+           голодание честно запускает TIME-фолбэк через
+           HC_TIME_FALLBACK_MS. Sparse-ветка выше НЕ тронута. */
+        val prevPath = prevSamples.maxOf { it.pathM!! }
+        val currPath = currSamples.minOf { it.pathM!! }
+        if (currPath - prevPath < HC_MIN_DELTA_BASE_M) {
+            clearDelta()
+            minBaseStarved = true
+            return false
+        }
+        minBaseStarved = false
+        applyDelta(prevMed, currMed, minOf(prevSamples.size, currSamples.size))
         return true
     }
 
@@ -396,6 +425,7 @@ class HotColdTracker {
         lastModeUsed = "NONE"
         sparse = false
         distStarvedSinceMs = 0L
+        minBaseStarved = false
         // v5.3 Section 5: cells are reset ONLY here (resetForNode / user Reset),
         // never on turns or stops.
         cellSamples.clear()
@@ -456,6 +486,13 @@ class HotColdTracker {
          * окна и bestCell НЕ сбрасываются.
          */
         const val HC_MAX_ACC_M = 35.0
+
+        /**
+         * v5.1 (§3.4): минимальная база DIST-окон — путь МЕЖДУ медианами
+         * окнов (path of curr − path of prev), м. Меньше — окно голодающим
+         * (clearDelta/false → TIME-фолбэк через HC_TIME_FALLBACK_MS).
+         */
+        const val HC_MIN_DELTA_BASE_M = 8.0
 
         /** Per-cell observation history bound. */
         private const val CELL_MAX_SAMPLES = 64

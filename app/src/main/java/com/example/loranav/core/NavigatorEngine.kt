@@ -1120,6 +1120,8 @@ class NavigatorEngine {
         hotColdTracker.reset()
         hotColdArrowActive = false
         hotColdStateForUi = null
+        // v5.1 (§3.6): анти-флик — другой маяк, направление начинается заново.
+        hotColdFlipGate.reset()
         scanJustFinished = false
         hotColdDeltaForUi = null
         /* v5 P0: regime-слой — другой маяк, другой сеанс пеленга.
@@ -1193,6 +1195,8 @@ class NavigatorEngine {
         hotColdArrowActive = false
         hotColdStateForUi = null
         hotColdDeltaForUi = null
+        // v5.1 (§3.6): анти-флик — другой режим, направление начинается заново.
+        hotColdFlipGate.reset()
     }
 
     /** Последний завершённый скан добавлен в трекер лучей; пересчитываем оценку. */
@@ -1235,6 +1239,20 @@ class NavigatorEngine {
 
     /** Забрать и ОДИН РАЗ обнулить сводку DONE (сервис пишет её в SessionLog). */
     fun consumeScanDoneSummary(): String? = lastScanDoneSummary.also { lastScanDoneSummary = null }
+
+    /**
+     * v5.1 (§3.2): сводка «пустого центра» для SessionLog: own стоит у центра
+     * устаревшего spatialFix, уровень цели слаб, старая половина журнала
+     * обрезана и рейт-лимит пересчёта сброшен. Читается сервисом один раз
+     * (сбрасывается в [consumeZoneReexpandSummary]), по образцу scan-done.
+     */
+    private var lastZoneReexpandSummary: String? = null
+
+    /**
+     * v5.1: забрать и ОДИН РАЗ обнулить сводку «zone-reexpand» — сервис
+     * пишет её в SessionLog тиком 1 Гц (по образцу consumeScanDoneSummary).
+     */
+    fun consumeZoneReexpandSummary(): String? = lastZoneReexpandSummary.also { lastZoneReexpandSummary = null }
 
     /** Оценка координат цели по пересечению лучей (null — вырожденные лучи). */
     private var raySolution: RayFix.Solution? = null
@@ -1642,11 +1660,17 @@ class NavigatorEngine {
         if (s.hops == 0 && sampleRejectReason == null) {
             lastSampleDirect = true
             val fresh = ownForNav
-            // Cells are fed regardless of the acc gate (RSSI is GNSS-independent).
+            /* v5.1 (§3.3): координаты в клетку передаём ТОЛЬКО при
+               ownFresh && !accGateBlocked (acc ≤ HC_MAX_ACC_M): скачки
+               GNSS с acc = 78…123 м (session-20261228) рисовали клетки
+               ВДОВЁЛ от собственной позиции — bestCell указывал на шум.
+               lat/lon == null → feedCell наблюдение отбрасывает (клетке
+               нужна позиция); time-окна [feed] продолжают питаться как раньше. */
+            val cellFix = fresh?.takeIf { !accGateBlocked }
             hotColdTracker.feedCell(
                 nowMs = nowMs,
-                lat = fresh?.lat,
-                lon = fresh?.lon,
+                lat = cellFix?.lat,
+                lon = cellFix?.lon,
                 sDb = sTrue,
             )
             // Distance-mode windows require a live odometer baseline.
@@ -1873,6 +1897,33 @@ class NavigatorEngine {
     private var lastSpatialFixMs = 0L
 
     /**
+     * v5.1 (§3.2) «пустой центр»: сколько ПРОДОЛЖИТЕЛЬНЫХ пакетов own стоит
+     * в [ZONE_EMPTY_CENTER_RADIUS_M] метрах от центра spatialFix при слабом
+     * уровне. Сбрасывается на пакете ≥ −72 дБм или ушедшем из-за 35 м.
+     */
+    private var emptyCenterStreak = 0
+
+    /** v5.1: момент последней обрезки spatialLog, мс (COOLDOWN ≥ 60 с). */
+    private var lastZoneReexpandMs = 0L
+
+    // ── v5.1 (§3.6): анти-флик hotcold-кандидата стрелки ─────────────────────
+    //
+    // Логика гейта вынесена в чистый [HotColdFlipGate] (тестируется без
+    // движка): первое появление и продолжение ведущего направления — ведёт;
+    // СМЕНА (APPROACH↔RECEDE, в обе стороны) — гейт до
+    // [HotColdFlipGate.CONFIRM_DELTA] (2) подряд однонаправленных дельт;
+    // FLAT не ведёт и серию прерывает.
+    //
+    // ОБЛАСТЬ ДЕЙСТВИЯ (правка 2): гейт влияет ТОЛЬКО на hotcold-кандидата
+    // стрелки — поле [ArrowInputs.hotColdState] (сим-колонка реплея и
+    // [RegimeArbiter.decideArrow]) и прод-ветку HOT_COLD в [updateBlind].
+    // Внутренние счётчики движка (regimeRecedeStreak — инвалидация hold,
+    // proxEnter/proxExit/nearRssi streaks по сырому S) читают состояние
+    // трекера/сырые пакеты напрямую и гейтом НЕ гейтятся.
+    // UI-плашка hotColdStateForUi/hotColdDeltaForUi — МГНОВЕННАЯ.
+    private val hotColdFlipGate = HotColdFlipGate()
+
+    /**
      * T8: пересчёт пространственной оценки цели из журнала ходьбы.
      * Рейт-лимит 30 с: сетка МНК тяжёлая, а журнал меняется медленно
      * (пакет маяка раз в 12 с). Гейт (≥20 точек, база ≥50 м) внутри
@@ -1886,6 +1937,46 @@ class NavigatorEngine {
      * весил бы как чистый.
      */
     private fun recomputeSpatial(nowMs: Long) {
+        /* v5.1 (§3.2) «пустой центр»: own Fresh и точный (acc ≤ 35 м),
+           spatialFix есть, own стоит у его центра (< 35 м) и уровень цели
+           слаб (< −72 дБм) ≥ 2 подряд — геометрия журнала устарела: обрезаем
+           СТАРУЮ половину spatialLog и сбрасываем рейт-лимит пересчёта
+           (пересчёт разрешится в этом же вызове). COOLDOWN ≥ 60 с между
+           обрезками — иначе дребезг own у центра вырезал бы журнал
+           непрерывно. Счётчик сбрасывается на пакете ≥ −72 дБм или при
+           уходе из-за 35 м от центра. */
+        val ofSp = own?.takeIf { ownFresh }
+        val fixSp = spatialFix
+        if (ofSp != null && ofSp.accuracyM <= 35.0f && fixSp != null &&
+            nowMs - lastZoneReexpandMs >= ZONE_REEXPAND_COOLDOWN_MS
+        ) {
+            val distToFix = Geo.distance(ofSp.lat, ofSp.lon, fixSp.lat, fixSp.lon)
+            val fast = fastSignalDb()
+            if (distToFix < ZONE_EMPTY_CENTER_RADIUS_M && fast != null && fast < ZONE_EMPTY_CENTER_SFAST_DBM) {
+                emptyCenterStreak++
+            } else {
+                emptyCenterStreak = 0
+            }
+            if (emptyCenterStreak >= ZONE_EMPTY_CENTER_STREAK) {
+                val trimmed = spatialLog.trimOldHalf()
+                emptyCenterStreak = 0
+                /* Рейт-лимит сброшен: nowMs − 0 ≥ SPATIAL_FIX_INTERVAL_MS —
+                   пересчёт пройдёт в этом же вызове, fix строится уже по
+                   свежей половине журнала. */
+                lastSpatialFixMs = 0L
+                lastZoneReexpandMs = nowMs
+                val fastTxt = fast?.let { "%.1f".format(it) } ?: "null"
+                lastZoneReexpandSummary = "zone-reexpand;dist=${"%.1f".format(distToFix)}" +
+                    ";fastS=$fastTxt;trimmed=$trimmed"
+                Log.w(
+                    TAG,
+                    "zone-reexpand: own у центра fix (dist=${"%.0f".format(distToFix)} м), " +
+                        "fastS=${"%.1f".format(fast)} дБм — журнал обрезан на $trimmed записей",
+                )
+            }
+        } else {
+            emptyCenterStreak = 0
+        }
         if (nowMs - lastSpatialFixMs < SPATIAL_FIX_INTERVAL_MS) return
         lastSpatialFixMs = nowMs
         val prev = spatialFix
@@ -2022,6 +2113,9 @@ class NavigatorEngine {
                     hotColdTracker.reset()
                     hotColdStateForUi = null
                     hotColdDeltaForUi = null
+                    // v5.1 (§3.6): анти-флик — после потери связи направление
+                    // не помним: новый эпизод начинает с «первого появления».
+                    hotColdFlipGate.reset()
                     Log.w(TAG, "link: LOST — прямых пакетов нет ${ageMs / 1000} с")
                 }
             }
@@ -2581,6 +2675,17 @@ class NavigatorEngine {
 
            Входы собираются тем же [arrowInputs], что и для [decideArrow], —
            две реализации сборки снимка неизбежно разъехались бы. */
+        /* v5.1 (§3.6): анти-флик hotcold-flip'а — ЕДИНАЯ точка обновления.
+           Порядок: observe ПЕРВЫЙ (наблюдение №2 нового направления уже
+           разблокировано — [HotColdFlipGate.observe] фиксирует направление
+           в этом же вызове), входы ([arrowInputs] → [debugSnapshot]) —
+           ВТОРЫЕ: сим-колонка реплея и прод видят ОДИНОКОЕ решение гейта
+           (production/replay parity, правка 1). Наблюдение №1 flip'а
+           решение закрывает (streak 0→1 < 2) — первая дельта flip'а не
+           ведёт стрелку. Это безопасно (правка 2): гейт влияет только на
+           hotcold-кандидата стрелки, внутренние счётчики (regimeRecedeStreak,
+           prox/near streaks) читают трекер/сырые пакеты напрямую. */
+        hotColdFlipGate.observe(hotColdTracker.state)
         val inputs = arrowInputs(nowMs)
         regime = RegimeArbiter.decideRegime(
             inputs = inputs,
@@ -3050,6 +3155,17 @@ class NavigatorEngine {
                     }
                     val hcState = hotColdTracker.state
                     val hcDelta = hotColdTracker.deltaDb!!
+                    /* v5.1 (§3.6) ПРАВКА 1 (прод-паритет): UI-плашка
+                       hotColdStateForUi/hotColdDeltaForUi остаётся МГНОВЕННОЙ,
+                       но сам КАНДИДАТ стрелки ниже (when(hcState)) проходит
+                       через тот же [HotColdFlipGate.allowed], что и
+                       ArrowInputs.hotColdState в сим-колонке реплея:
+                       flip APPROACH↔RECEDE не подтверждён — стрелка не
+                       разворачивается на ~180° (правка 1: иначе гейт чинил
+                       бы только симуляцию, а телефон продолжил бы флипаться).
+                       Внутренние счётчики (regimeRecedeStreak и т.п.)
+                       гейтом НЕ гейтятся — они читают трекер напрямую. */
+                    val hcLeadAllowed = hotColdFlipGate.allowed(hcState)
                     hotColdStateForUi = hcState.name
                     hotColdDeltaForUi = hcDelta
 
@@ -3064,10 +3180,18 @@ class NavigatorEngine {
                         return null
                     }
 
-                    when (hcState) {
+                    when {
+                        !hcLeadAllowed -> {
+                            /* v5.1 (§3.6): flip не подтверждён — кандидат
+                               заглушён; стрелку держит regime-hold
+                               (окно подтверждения ~12 с < REGIME_HOLD_TTL_MS
+                               20 с — дырки в стрелке нет). */
+                            hotColdArrowActive = false
+                            return null
+                        }
                         /* RECEDE + a bestCell further than 15 m: the grid says where the
                            stronger signal was — walk back to it. */
-                        HotColdTracker.State.RECEDE -> {
+                        hcState == HotColdTracker.State.RECEDE -> {
                             val brg = o?.let { ob ->
                                 best?.takeIf { best.distanceM(ob.lat, ob.lon) > BEST_CELL_MIN_DIST_M }?.let {
                                     Geo.bearing(ob.lat, ob.lon, it.latCenter, it.lonCenter)
@@ -3087,7 +3211,7 @@ class NavigatorEngine {
                         }
                         /* APPROACH while moving with a reliable course: keep the
                            current course — the grid already says we are closing in. */
-                        HotColdTracker.State.APPROACH -> {
+                        hcState == HotColdTracker.State.APPROACH -> {
                             val spd = own?.speedMps ?: 0f
                             val course = ownCourseDeg
                             if (spd >= 0.6f && course != null && !compassUntrusted) {
@@ -3101,7 +3225,7 @@ class NavigatorEngine {
                             hotColdArrowActive = false
                             return null
                         }
-                        HotColdTracker.State.FLAT -> {
+                        else -> {
                             /* v5.3: never claim the arrow here — let spatial/scan/gradient
                                drive it (no bearing returned). Wording depends on whether
                                both windows are actually populated. */
@@ -3355,7 +3479,13 @@ class NavigatorEngine {
         scanPhase = scan.phase.name,
         gradient = gradient.estimate(calibration.sigmaR, nowMs),
         bestCell = hotColdTracker.bestCell(nowMs),
-        hotColdState = hotColdTracker.state,
+        /* v5.1 (§3.6): анти-флик — hotcold-кандидат стрелки глушится
+           (hotColdState = null во входах), пока смена направления не
+           подтверждена [HotColdFlipGate.CONFIRM_DELTA] подряд дельтами.
+           ЧИСТОЕ чтение гейта (allowed): серия двигается только тиком
+           ([updateRegime] → observe). UI-плашка (hotColdStateForUi) и
+           внутренние счётчики НЕ тронуты (правка 2). */
+        hotColdState = hotColdTracker.state.takeIf { hotColdFlipGate.allowed(it) },
         hotColdDeltaDb = hotColdTracker.deltaDb,
         linkWarn = linkWarn,
         linkLost = linkLost,
@@ -4467,6 +4597,15 @@ class NavigatorEngine {
         /** v5 §7: вход NEAR по уровню, дБм (нужно 2 прямых пакета подряд). */
         const val REGIME_NEAR_RSSI_ENTER = -60.0
 
+        /**
+         * v5.1: эластичное вето геометрии NEAR — GEOMETRIC-вход в NEAR_ZONE
+         * (dist ≤ max(1.5σ, 30 м)) разрешён только при fastS == null ИЛИ
+         * fastS ≥ −75 дБм. Уровень слабее veto цели в 1.5σ зоны быть не
+         * может: значит spatialFix устарел («пустой центр», session-20261228),
+         * и держаться за его геометрию нельзя.
+         */
+        const val REGIME_NEAR_RSSI_VETO_DBM = -75.0
+
         /** v5 §7: выход NEAR→ZONE по уровню, дБм (гистерезис к входу). */
         const val REGIME_NEAR_EXIT_DBM = -65.0
 
@@ -4511,6 +4650,21 @@ class NavigatorEngine {
 
         /** v5 §7: точность own-фикса, выше которой добавка в одометр пропускается, м. */
         const val HC_MAX_ACC_M = 35.0
+
+        /**
+         * v5.1 (§3.2) «пустой центр»: радиус OWN→центр spatialFix, внутри
+         * которого own считается стоящим у центра, м.
+         */
+        const val ZONE_EMPTY_CENTER_RADIUS_M = 35.0
+
+        /** v5.1 (§3.2): уровень цели, слабее которого центром быть не может, дБм. */
+        const val ZONE_EMPTY_CENTER_SFAST_DBM = -72.0
+
+        /** v5.1 (§3.2): подряд сларых пакетов у центра, чтобы разрешить обрезку. */
+        const val ZONE_EMPTY_CENTER_STREAK = 2
+
+        /** v5.1 (§3.2): COOLDOWN между обрезками spatialLog, мс. */
+        const val ZONE_REEXPAND_COOLDOWN_MS = 60_000L
 
         /** v5 §7: заполненных бинов, чтобы пассив вёл стрелку. */
         const val PASSIVE_MIN_BINS = 5

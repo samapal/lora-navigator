@@ -741,13 +741,15 @@
            сам вернул null из decideArrow (badge BADGE_NO_OWN). */
         msg = 'НЕТ СВОЕЙ ПОЗИЦИИ';
         color = '#ff2a2a';
-      } else if (hold !== 'NONE' && nav.bearingDeg == null) {
-        /* Удержание активировано, но азимута в этом тике нет — бюджет
-           ещё не истёк, стрелка дорисована янтарной/пунктирной. */
+      } else if (hold !== 'NONE' && nav.bearing == null) {
+        /* v5.1: фактический ключ navJson — "bearing" (MainActivity.navJson);
+           поля "bearingDeg" НЕ существует вовсе, и nav.bearingDeg == null
+           было ИСТИННЫМ ВСЕГДА: янтарный бейдж удержания и «НЕТ ПЕЛЕНГА»
+           висели поверх живой стрелки. Контракт v5: badge ⇔ азимута нет. */
         msg = hold === 'COURSE' ? 'ПО КУРСУ · ' + ageSec + ' с'
           : hold === 'PEAK' ? 'ПО ПИКУ · ' + ageSec + ' с'
             : 'УДЕРЖАНИЕ ' + ageSec + ' с';
-      } else if (hold === 'NONE' && nav.bearingDeg == null && !nav.linkLost) {
+      } else if (hold === 'NONE' && nav.bearing == null && !nav.linkLost) {
         /* Бюджет истёк: движок обнулил bearing и перевёл hold в NONE. */
         msg = 'НЕТ ПЕЛЕНГА';
         color = '#ff2a2a';
@@ -865,7 +867,12 @@
       var sctEl = $('sct');
       if (sctEl) { sctEl.textContent = 'НЕТ СВЯЗИ'; sctEl.style.color = '#ff2a2a'; }
     } else {
-      setScale(nav.quality, nav.trend);
+      /* v5.1: при активной hot/cold-подсказке тренд шкалы берём ИЗ НЕЁ —
+         иначе «▼ УДАЛЯЕТЕСЬ» (nav.trend по RSSI-шкале) противоречило бы
+         «ТЕПЛЕЕ» (hotColdState) в одном кадре. Без hot/cold — nav.trend. */
+      var hcTrend = nav.hotColdState === 'APPROACH' ? 'APPROACH'
+        : nav.hotColdState === 'RECEDE' ? 'RECEDE' : 'STEADY';
+      setScale(nav.quality, nav.hotColdState != null ? hcTrend : nav.trend);
     }
 
     /* Задача A: бейдж потери связи. warn — жёлтый «МАЯК МОЛЧИТ N с»;

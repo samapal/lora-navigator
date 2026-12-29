@@ -434,6 +434,14 @@ object SessionReplay {
         var lastValidBearing: Double? = null
         var lastValidMs: Long = 0L
 
+        /* v5.1 (§3.6): анти-флик гейт сим-колонки — тот же [HotColdFlipGate],
+           что и в движке. ПРОИЗВОДНЫЙ от лога (в логе состояния трекера нет —
+           [NavigatorEngine.debugSnapshot] собирает hotColdState из своего
+           трекера, который в реплее почти пуст): direction = состояние
+           hotCold из ПОЛЯ лога, observe — на каждом usable-пакете (не на
+           каждом тике: снапшоты в движке observe не двигают — parity). */
+        val flipGate = HotColdFlipGate()
+
         var usableWalking = 0
         var arrowWalking = 0
         var nullCloseFound = 0
@@ -517,6 +525,32 @@ object SessionReplay {
             }
 
             val inputs = engine.debugSnapshot(ev.t)
+
+            /* v5.1 (§3.6): анти-флик сим-колонки. Direction берём из ПОЛЯ
+               лога (hotCold): в реплее собственный трекер движка почти пуст
+               (одна клетка на точку старта), поэтому прод-трекер здесь
+               не воспроизводим — поле лога есть честный источник направления.
+               observe на каждом usable-пакете (движок двигает свою серию на
+               тике — здесь пакет = тик), затем гейтнутый кандидат
+               подменяет inputs.hotColdState (parity с debugSnapshot в проде). */
+            val loggedHcState = when (ev.hotCold?.substringBefore(';')) {
+                "APPROACH" -> HotColdTracker.State.APPROACH
+                "RECEDE" -> HotColdTracker.State.RECEDE
+                else -> HotColdTracker.State.FLAT
+            }
+            val hcGated = zonedArbiter &&
+                inputs.hotColdState != null &&
+                loggedHcState != HotColdTracker.State.FLAT &&
+                /* observe только при СМЕНЕ ведущего направления: первое
+                   появление фиксируется без задержки (parity: прод observe
+                   идёт каждым тиком, но direction там физически стабилен
+                   между пакетами), а гейт закрывается ТОЛЬКО на смене —
+                   иначе hold-якорь продлевается сам собой через гейтнутые
+                   null-тики и метрики расходятся с прод-поведением. */
+                flipGate.lastLeadState != null &&
+                flipGate.lastLeadState != loggedHcState &&
+                !flipGate.observe(loggedHcState)
+            val gatedInputs = if (hcGated) inputs.copy(hotColdState = null) else inputs
             regime = if (zonedArbiter) {
                 RegimeArbiter.decideRegime(
                     inputs = inputs,
@@ -536,7 +570,7 @@ object SessionReplay {
                Теперь источник выбирает regime-слой; движок по-прежнему
                поставляет кандидатов (debugSnapshot). */
             val decision = if (zonedArbiter) {
-                val chosen = RegimeArbiter.decideArrow(inputs, regime, ev.t)
+                val chosen = RegimeArbiter.decideArrow(gatedInputs, regime, ev.t)
                 /* PROXIMITY: стрелка не гаснет никогда (§3) — если decider не
                    нашёл источника, держим последний валидный азимут в пределах
                    PROXIMITY_LATCH_TTL_MS. Тот же бюджет, что в движке. */

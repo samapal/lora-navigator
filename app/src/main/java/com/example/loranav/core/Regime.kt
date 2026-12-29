@@ -220,7 +220,16 @@ object RegimeArbiter {
         }
 
         // ── NEAR ──
-        val nearByGeometry = zoneOk && dist != null &&
+        /* v5.1: ЭЛАСТИЧНОЕ ВЕТТО геометрии NEAR. Геометрический вход
+           (dist ≤ max(1.5σ, 30 м)) разрешён только когда уровень НЕ опровергает
+           близость: fastS == null (нет данных — старое поведение) ИЛИ
+           fastS ≥ REGIME_NEAR_RSSI_VETO_DBM (−75). Полевое лого
+           session-20261228: «пустой центр» зоны при S ≈ −80…−90 дБм удерживал
+           NEAR_ZONE на минуты — уровень слабее −75 дБм цели в 1.5σ быть не
+           может, значит геометрия (устаревший spatialFix) врёт. */
+        val nearGeometryRssiOk = fastS == null ||
+            fastS >= NavigatorEngine.REGIME_NEAR_RSSI_VETO_DBM
+        val nearByGeometry = zoneOk && dist != null && nearGeometryRssiOk &&
             dist <= maxOf(1.5 * (inputs.spatialFix?.sigmaM ?: 0.0), NavigatorEngine.REGIME_NEAR_ENTER_MIN_M)
         val nearByRssi = fastS != null && fastS >= NavigatorEngine.REGIME_NEAR_RSSI_ENTER &&
             nearRssiStreak >= 2 &&
