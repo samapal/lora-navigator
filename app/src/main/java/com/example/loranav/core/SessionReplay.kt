@@ -1,6 +1,8 @@
 
 package com.example.loranav.core
 
+import kotlin.math.abs
+
 /**
  * v5.3 Section 10: offline replay harness for recorded session JSONL files
  * (filesDir/logs/session-<ts>.jsonl, see [SessionLog]).
@@ -70,6 +72,86 @@ object SessionReplay {
 
     /** §9: bearing jump acceptance threshold, degrees. */
     const val BEARING_JUMP_DEG = 120.0
+
+    /**
+     * v5.2 test-only: counterfactual flags for [simulateEngine].
+     *
+     * @param singleWriter production default: the single arrow writer / regime
+     *   arbiter is enabled. The flag is read only by [SessionReplay]; production
+     *   code always keeps it on.
+     */
+    data class SimFlags(
+        val singleWriter: Boolean = true,
+    )
+
+    /**
+     * v5.2: per-tick engine replay report for ONE cluster window.
+     *
+     * [clusterStartMs]/[clusterEndMs] — окно реплея: от первого пакета
+     * кластера до последнего + [ACTIVE_WINDOW_TAIL_MS] (вечерний/парковочный
+     * кластер; гэпы > [CLUSTER_GAP_MS] разрывают лог на кластеры).
+     *
+     * [slewViolations] — v5.3 METRIC v5.2.1: sampling-independent. Между
+     * последовательными тиками с non-null bearing (b1@t1, b2@t2) учитываются
+     * только 0 < dt ≤ [SLEW_MAX_DT_MS] (5 с): rate = Δ/dist × 1000/dt, при
+     * rate > [NavigatorEngine.BEARING_MAX_SLEW_DPS] (> 90°/с только при
+     * dist > 120°) — violation. Гэпы > 5 с — НЕ violations (тишина — не slew);
+     * телепорт через коллапснутый гэп считается отдельно в
+     * [teleportsAcrossGap].
+     */
+    data class EngineReport(
+        val flags: SimFlags,
+        val slewViolations: Int,
+        val flipFlops: Int,
+        val nullOscillation: Int,
+        val arrowShare: Double?,
+        val activeWindowMs: Long,
+        val ticks: Int,
+        /** v5.3 perf-diagnostics: фактических прогонов сетки SpatialLocator. */
+        val spatialRecomputes: Int = 0,
+        /** Диагностический счётчик v5.2.1: >120° телепорт через гэп > 5 с. */
+        val teleportsAcrossGap: Int = 0,
+        val clusterStartMs: Long = 0L,
+        val clusterEndMs: Long = 0L,
+        /**
+         * v5.2.1: последовательность (t, bearing, bearingSource) non-null вывода
+         * стрелки внутри активного окна — для отчёта §4 и таксономии v5.3.
+         */
+        val bearingSeries: List<BearingPoint> = emptyList(),
+    )
+
+    /**
+     * v5.2.1: одна точка вывода стрелки (тиковый прогон):
+     * [t] — сим-время, [bearing] — опубликованный азимут, [source] — источник
+     * (null — движок источника не сообщил).
+     */
+    data class BearingPoint(val t: Long, val bearing: Double, val source: String?)
+
+    /**
+     * v5.3 §1: разбор сессии на кластеры активности маяка.
+     *
+     * Кластер — последовательность пакетов, где каждый межпакетный гэп
+     * ≤ [CLUSTER_GAP_MS] (30 мин). Метрики и отчёт строятся ПО КЛАСТЕРАМ
+     * (вечерний/парковочный): хвосты без пакетов не симулируются вовсе.
+     *
+     * @return список [clusterStartMs, clusterEndMs]; пусто — пакетов нет.
+     */
+    fun packetClusters(jsonl: String): List<LongArray> {
+        val ts = parse(jsonl).filter { !it.eventRecord }.map { it.t }
+        if (ts.isEmpty()) return emptyList()
+        val out = ArrayList<LongArray>(2)
+        var start = ts[0]
+        var prev = ts[0]
+        for (t in ts.drop(1)) {
+            if (t - prev > CLUSTER_GAP_MS) {
+                out += longArrayOf(start, prev)
+                start = t
+            }
+            prev = t
+        }
+        out += longArrayOf(start, prev)
+        return out
+    }
 
     /** Result of replaying one session file. */
     data class Report(
@@ -235,6 +317,8 @@ object SessionReplay {
         val t: Long,
         /** true — map-snapshot record, false — beacon packet. */
         val snapshot: Boolean,
+        /** Значение поля "event" ("arrow-trace", "link-lost", …); null — пакет. */
+        val event: String? = null,
         // ── packet fields ──
         val nodeNum: Long? = null,
         val packetId: Long? = null,
@@ -268,7 +352,11 @@ object SessionReplay {
     ) {
         /** §9: usable direct packet = nodeNum && hops == 0 && reject == null. */
         val usable: Boolean
-            get() = !snapshot && nodeNum != null && hops == USABLE_HOPS && reject == null
+            get() = !eventRecord && nodeNum != null && hops == USABLE_HOPS && reject == null
+
+        /** true — служебная запись не-пакет (event=…: map-snapshot/arrow-trace/…). */
+        val eventRecord: Boolean
+            get() = snapshot || event != null
 
         /** §9: walking segment membership is decided by speed. */
         val walking: Boolean
@@ -292,12 +380,15 @@ object SessionReplay {
             if (line.isEmpty()) continue
             val t = readLong(line, "t") ?: continue
             val event = readString(line, "event")
-            if (event == "map-snapshot") {
+            val parsed = if (event == "map-snapshot") {
                 val snap = readString(line, "mapSnapshot")
-                out += parseSnapshot(t, snap)
+                parseSnapshot(t, snap)
             } else {
-                out += parsePacket(t, line)
+                parsePacket(t, line)
             }
+            // Любая запись с event != null (arrow-trace, link-lost, …) — не
+            // пакет: поля bearing/bearingSource там ВЫВОД движка, а не вход.
+            out += if (event != null) parsed.copy(event = event) else parsed
         }
         return out
     }
@@ -910,4 +1001,305 @@ object SessionReplay {
             from = at + 1
         }
     }
+
+    // ── v5.2: full-engine tick replay ───────────────────────────────────────
+
+    /**
+     * v5.2 test-only: full-engine tick replay of a field log.
+     *
+     * Unlike [simulate] (which reads the arrow only at usable packets), this
+     * harness drives the real [NavigatorEngine] at a 1 s cadence between log
+     * events. It is the counterfactual engine needed to prove that the v5.2
+     * single-writer regime eliminates the legacy writer's bearing teleports.
+     *
+     * Event ordering is exactly as specified:
+     *  - map-snapshot lines feed [NavigatorEngine.onOwnFix] with the log's own
+     *    lat/lon, accuracyM = 10f, tsMs = t — but ONLY when the snapshot's own
+     *    fix is fresh (age ≤ 45 s, same budget as [NavigatorEngine.ownFresh]):
+     *    a stale snapshot is rejected by the engine itself, so feeding it only
+     *    burns ticks;
+     *  - packet lines feed [NavigatorEngine.setHeading] then [NavigatorEngine.onSample];
+     *  - every packet is followed by one [NavigatorEngine.debugTick];
+     *  - between events the tick cadence is ADAPTIVE: gap ≤ 30 s → 1 s ticks,
+     *    gap > 30 s → a single tick of the whole gap (a trip/parking tail is
+     *    never materialised second by second).
+     *
+     * The [HotColdTracker.feed] invariant is preserved: only [onSample] feeds
+     * the tracker, so gap ticks do not double-feed it.
+     *
+     * The sim window is bounded by the beacon's own clusters
+     * ([packetClusters]): each inter-packet gap > [CLUSTER_GAP_MS] splits the
+     * log into clusters (вечерний/парковочный). [simulateEngine] runs ONE
+     * cluster window [clusterStartMs, clusterEndMs +
+     * [ACTIVE_WINDOW_TAIL_MS]]; packet-less tails are not replayed at all —
+     * a multi-hour field log finishes in seconds of wall time.
+     * [simulateEngineClusters] maps every cluster.
+     *
+     * Metrics are computed over the cluster's ACTIVE window: the first to the
+     * last beacon packet of the cluster. [slewViolations] is the v5.2.1
+     * sampling-independent metric (see [EngineReport]).
+     */
+    fun simulateEngine(
+        jsonl: String,
+        flags: SimFlags,
+        clusterStartMs: Long = Long.MIN_VALUE,
+        clusterEndMs: Long = Long.MAX_VALUE,
+    ): EngineReport {
+        val events = parse(jsonl)
+        val engine = NavigatorEngine()
+        engine.zonedArbiterOverride = flags.singleWriter
+        engine.selectedNode = events.firstNotNullOfOrNull { it.nodeNum }
+
+        /* v5.3: окно реплея ограничено пакетам маяка: хвост после последнего
+           пакета (поездка/стоянка без пакетов) не прогоняется вовсе. */
+        val firstPacket = events.firstOrNull { !it.eventRecord }
+        val lastPacket = events.lastOrNull { !it.eventRecord }
+        if (firstPacket == null || lastPacket == null) {
+            return EngineReport(
+                flags = flags,
+                slewViolations = 0,
+                flipFlops = 0,
+                nullOscillation = 0,
+                arrowShare = null,
+                activeWindowMs = 0L,
+                ticks = 0,
+            )
+        }
+        val clusterLo = maxOf(firstPacket.t, clusterStartMs)
+        val clusterHi = minOf(lastPacket.t, clusterEndMs)
+        if (clusterLo > clusterHi) {
+            return EngineReport(
+                flags = flags,
+                slewViolations = 0,
+                flipFlops = 0,
+                nullOscillation = 0,
+                arrowShare = null,
+                activeWindowMs = 0L,
+                ticks = 0,
+            )
+        }
+        val windowEndMs = clusterHi + ACTIVE_WINDOW_TAIL_MS
+        val simEvents = events.filter { it.t in clusterLo..windowEndMs }
+
+        var lastEventMs: Long? = null
+        var firstPacketMs: Long? = null
+        var lastPacketMs: Long? = null
+        var ticks = 0
+        /* v5.3 perf-диагностика: сколько раз реально прошёл рейт-лимит
+           (SPATIAL_FIX_INTERVAL_MS) — сверяется с часами симуляции. */
+        var spatialRecomputes = 0
+        var lastSpatialTickMs = -1L
+
+        /* v5.2.1 метрика: sampling-independent. Последовательные тики с
+           non-null bearing: violation только при 0 < dt ≤ SLEW_MAX_DT_MS и
+           rate > лимит (90°/с — лишь при dist > 120°). Гэп > 5 с (в т.ч.
+           коллапснутый) — НЕ violation; >120° через коллапснутый гэп —
+           отдельный диагностический счётчик teleportsAcrossGap. */
+        var slewViolations = 0
+        var teleportsAcrossGap = 0
+        var flipFlops = 0
+        var nullOscillation = 0
+        var arrowTicks = 0
+        var activeTicks = 0
+
+        var lastBearing: Double? = null
+        var lastBearingMs: Long? = null
+        /* v5.2.1 §4: серия вывода стрелки для отчёта (только в активном
+           окне, только non-null). */
+        val bearingSeries = ArrayList<BearingPoint>(2048)
+
+        // flip-flop state machine
+        var lastTurnMs: Long? = null
+        var lastTurnDir: Int = 0
+
+        // null-oscillation state
+        var lastNonNullMs: Long? = null
+
+        fun tick(nowMs: Long) {
+            if (nowMs <= 0L) return
+            engine.debugTick(nowMs)
+            ticks++
+            val prevSpatial = lastSpatialTickMs
+            if (prevSpatial < 0L ||
+                nowMs - prevSpatial >= NavigatorEngine.SPATIAL_FIX_INTERVAL_MS
+            ) {
+                lastSpatialTickMs = nowMs
+                spatialRecomputes++
+            }
+            val b = engine.state().bearingDeg
+            val fp = firstPacketMs
+            val lp = lastPacketMs
+            val inActive = fp != null && lp != null && nowMs >= fp && nowMs <= lp
+            if (inActive) {
+                activeTicks++
+                if (b != null) {
+                    arrowTicks++
+                    if (lastBearing != null) {
+                        val dtMs = (nowMs - (lastBearingMs ?: nowMs)).coerceAtLeast(0L)
+                        val delta = abs(Geo.angularDistance(lastBearing!!, b))
+                        val slewDps = if (delta > 120.0) 90.0 else NavigatorEngine.BEARING_MAX_SLEW_DPS
+                        if (dtMs in 1L..SLEW_MAX_DT_MS) {
+                            val rate = delta * 1000.0 / dtMs
+                            if (rate > slewDps) slewViolations++
+                        } else if (dtMs > SLEW_MAX_DT_MS && delta > 120.0) {
+                            teleportsAcrossGap++
+                        }
+                        // flip-flop: >120° turn, back within 30 s
+                        val dir = if (b > lastBearing!!) 1 else -1
+                        if (delta > 120.0) {
+                            if (lastTurnMs != null && nowMs - lastTurnMs!! < 30_000L &&
+                                lastTurnDir != 0 && dir != lastTurnDir
+                            ) {
+                                flipFlops++
+                            }
+                            lastTurnMs = nowMs
+                            lastTurnDir = dir
+                        }
+                    }
+                    lastNonNullMs = nowMs
+                    bearingSeries += BearingPoint(nowMs, b, engine.bearingSourceDebug)
+                } else {
+                    if (lastNonNullMs != null && nowMs - lastNonNullMs < 5_000L) {
+                        nullOscillation++
+                    }
+                }
+                lastBearing = b
+                lastBearingMs = nowMs
+            }
+        }
+
+        fun advanceTo(targetMs: Long) {
+            val from = lastEventMs
+            if (from == null) {
+                lastEventMs = targetMs
+                return
+            }
+            val gap = targetMs - from
+            if (gap > ADAPTIVE_GAP_MS) {
+                /* Длинная пауза (поездка/стоянка между эпизодами): один тик на
+                   величину gap, а не тысячи секунд по одному. */
+                tick(from + gap)
+            } else {
+                var t = from + 1_000L
+                while (t < targetMs) {
+                    tick(t)
+                    t += 1_000L
+                }
+            }
+            lastEventMs = targetMs
+        }
+
+        for (ev in simEvents) {
+            advanceTo(ev.t)
+            /* v5.3: стрелки/arrow-trace-строки (bearing/bearingSource в полях
+               записи) — ВЫВОД движка, не вход: как состояние не кормим и
+               тик не материализуем; только сдвигаем часовой якорь. */
+            if (ev.event != null) {
+                lastEventMs = ev.t
+                continue
+            }
+            if (ev.snapshot) {
+                /* v5.3: протухший own (age > 45 с) в onOwnFix НЕ подаётся —
+                   движок отбросил бы его ownFresh-гейтом; тики не тратим.
+                   age == null (в срезе нет поля) — подаём как прежде. */
+                val age = ev.ownAgeS
+                val freshEnough = age == null || age * 1000.0 <= OWN_SNAPSHOT_MAX_AGE_MS.toDouble()
+                val oLat = ev.ownLat
+                val oLon = ev.ownLon
+                if (freshEnough && oLat != null && oLon != null) {
+                    engine.onOwnFix(
+                        OwnFix(
+                            lat = oLat,
+                            lon = oLon,
+                            accuracyM = 10.0f,
+                            speedMps = 0.0f,
+                            tsMs = ev.t,
+                        ),
+                    )
+                }
+            } else {
+                if (firstPacketMs == null) firstPacketMs = ev.t
+                lastPacketMs = ev.t
+                ev.heading?.let { engine.setHeading(it, wallClockMs = ev.t, accuracy = 3) }
+                val node = ev.nodeNum
+                if (node != null && ev.rssi != null) {
+                    engine.onSample(
+                        MeshSample(
+                            nodeNum = node,
+                            rssiDb = ev.rssi.toInt(),
+                            snr = ev.snr,
+                            hops = ev.hops ?: 0,
+                            viaMqtt = false,
+                            portNum = 0,
+                            position = null,
+                            rxTimeSec = ev.t / 1000L,
+                            packetId = ev.packetId?.toInt() ?: 0,
+                        ),
+                        nowMs = ev.t,
+                    )
+                }
+                tick(ev.t)
+            }
+        }
+
+        val activeWindowMs = if (firstPacketMs != null && lastPacketMs != null) {
+            lastPacketMs - firstPacketMs
+        } else {
+            0L
+        }
+
+        return EngineReport(
+            flags = flags,
+            slewViolations = slewViolations,
+            flipFlops = flipFlops,
+            nullOscillation = nullOscillation,
+            arrowShare = if (activeTicks > 0) arrowTicks.toDouble() / activeTicks else null,
+            activeWindowMs = activeWindowMs,
+            ticks = ticks,
+            spatialRecomputes = spatialRecomputes,
+            teleportsAcrossGap = teleportsAcrossGap,
+            clusterStartMs = clusterLo,
+            clusterEndMs = clusterHi,
+            bearingSeries = bearingSeries,
+        )
+    }
+
+    /**
+     * v5.3: хвост окна реплея после последнего пакета маяка (мс): движку
+     * нужно время, чтобы дожить hold/TTL-состояния, но бесконечные хвосты
+     * поездки/стоянки не материализуются.
+     */
+    const val ACTIVE_WINDOW_TAIL_MS = 300_000L
+
+    /**
+     * v5.3: порог адаптивного тика: gap между событиями больше этого значения
+     * — один тик на величину gap (не 1-секундная сетка).
+     */
+    const val ADAPTIVE_GAP_MS = 30_000L
+
+    /**
+     * v5.3: бюджет свежести own-среза map-snapshot, мс — тот же, что
+     * [NavigatorEngine.OWN_FIX_MAX_AGE_MS]; протухший срез в движок не путём.
+     */
+    const val OWN_SNAPSHOT_MAX_AGE_MS = 45_000L
+
+    /**
+     * v5.3 §1: межпакетный гэп больше этого значения разрывает лог на
+     * кластеры активности маяка (вечерний/парковочный): 30 минут.
+     */
+    const val CLUSTER_GAP_MS = 1_800_000L
+
+    /**
+     * v5.3 metric v5.2.1: slew-метрика sampling-independent — между
+     * последовательными тиками с non-null bearing учитываются только переходы
+     * 0 < dt ≤ 5 с. Гэп > 5 с (в т.ч. коллапснутый адаптивным тиком) — не slew.
+     */
+    const val SLEW_MAX_DT_MS = 5_000L
+
+    /**
+     * v5.3 §4: симуляция ВСЕГО лога — список per-cluster отчётов
+     * ([packetClusters] × [simulateEngine]). Один отчёт = один кластер.
+     */
+    fun simulateEngineClusters(jsonl: String, flags: SimFlags): List<EngineReport> =
+        packetClusters(jsonl).map { simulateEngine(jsonl, flags, it[0], it[1]) }
 }

@@ -147,6 +147,19 @@ class NavigatorEngine {
         private set
 
     /**
+     * v5.2 test-only runtime override for the single arrow writer / regime
+     * arbiter. When non-null, it replaces [ZONED_ARBITER] for this engine
+     * instance; production code never sets it.
+     */
+    @VisibleForTesting
+    var zonedArbiterOverride: Boolean? = null
+
+    /** Effective regime/single-writer switch for this engine instance. */
+    @VisibleForTesting
+    val zonedArbiterEnabled: Boolean
+        get() = zonedArbiterOverride ?: ZONED_ARBITER
+
+    /**
      * B5/Т2: магнитометр деградировал ПО ДАННЫМ (норма поля вне ±40 % от
      * модели либо «шумит»std окна) — MagneticHealth в сервисе.
      * SENSOR_STATUS на Xiaomi/LineageOS застревает в 3 и не ловит это.
@@ -2017,7 +2030,12 @@ class NavigatorEngine {
                 /* Рейт-лимит сброшен: nowMs − 0 ≥ SPATIAL_FIX_INTERVAL_MS —
                    пересчёт пройдёт в этом же вызове, fix строится уже по
                    свежей половине журнала. */
-                lastSpatialFixMs = 0L
+                /* v5.3: сброс рейт-лимита пересчёта — не чаще SPATIAL_FIX_INTERVAL_MS.
+                   При lastSpatialFixMs == 0 пересчёт и так разрешён гейтом ниже, подмена
+                   не нужна; в реплее (часы лога) прежняя подмена 0 разрешала сетку
+                   SpatialLocator на КАЖДОМ subsequent-тике. В проде lastSpatialFixMs —
+                   wall-clock того же процесса: поведение байт-в-байт прежнее. */
+                if (lastSpatialFixMs != 0L) lastSpatialFixMs = nowMs - SPATIAL_FIX_INTERVAL_MS
                 lastZoneReexpandMs = nowMs
                 val fastTxt = fast?.let { "%.1f".format(it) } ?: "null"
                 lastZoneReexpandSummary = "zone-reexpand;dist=${"%.1f".format(distToFix)}" +
@@ -2323,7 +2341,7 @@ class NavigatorEngine {
             Log.w(TAG, "mode: $prevMode→$mode sFast=$sFast sm=$sm dist=$dist foundStreak=$foundRssiStreak closeExit=$closeExitStreak downgrade=$downgradeStreak")
         }
         /* v5 P0: regime-слой поверх FSM. [mode] только ЧИТАЕТСЯ, не пишется (§1). */
-        if (ZONED_ARBITER) updateRegime(nowMs)
+        if (zonedArbiterEnabled) updateRegime(nowMs)
 
         // Пеленг: сырое направление от текущего источника — единый писатель
         // [publishBearing] в конце recompute применяет гистерезис источника
@@ -2390,11 +2408,11 @@ class NavigatorEngine {
            единственное исключение из инвалидации, здесь обязано уступить:
            RF-источник больше не отражает реальность). */
         if (linkLost) invalidateArrowHold("link-lost")
-        val heldArrow = if (ZONED_ARBITER) regimeArrow(liveArrow, nowMs) else liveArrow
+        val heldArrow = if (zonedArbiterEnabled) regimeArrow(liveArrow, nowMs) else liveArrow
         /* Держим — источник этого тика НЕ живой, поэтому hotcold-путь
            «немедленно скрыть при null» к удержанию не применяется: иначе
            FLAT/насыщение гасили бы стрелку ровно там, где она нужнее всего. */
-        val holding = ZONED_ARBITER && arrowHold != ArrowHold.NONE
+        val holding = zonedArbiterEnabled && arrowHold != ArrowHold.NONE
         /* v5.2 §1: единый писатель без обходных подмен. В HOT_COLD-ветке и AUTO
            (ZONED_ARBITER == true) направление и источник приходят СТРОГО из
            RegimeArbiter.decideArrow (через [regimeArrow] → [regimeSource]):
