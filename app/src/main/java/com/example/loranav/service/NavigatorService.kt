@@ -262,6 +262,7 @@ class NavigatorService : Service() {
         super.onCreate()
         usb = MeshtasticUsb(this)
         startSessionLog()
+        armArrowTraceSink()
         createChannel()
         wireFlows()
         startTicker()
@@ -557,6 +558,10 @@ class NavigatorService : Service() {
             if (nodeNum == null) {
                 flushSessionLogFile()
             } else {
+                // v5.2 §3 (спека v5.1 §3.5): авто-пассив — выбор узла-маяка
+                // заводит пассивный сбор «живой модели круга» без нажатия
+                // кнопки (дефолт false в движке).
+                engine.autoPassiveCollect = true
                 // v5.3: Ensure GPS is running before starting ping loop.
                 if (!gpsStarted) {
                     Log.w(TAG, "selectNode: GPS not started, starting now")
@@ -1208,6 +1213,15 @@ class NavigatorService : Service() {
         }.onFailure { Log.w(TAG, "sessionLog: старт не удался: ${it.message}") }
     }
 
+    /**
+     * v5.2 §3: ARROW_TRACE движка → событие "arrow-trace" в полевом .jsonl —
+     * все переключения источников стрелки и дельты углов видны без adb.
+     * Ставится один раз при создании сервиса.
+     */
+    private fun armArrowTraceSink() {
+        engine.arrowTraceSink = { traceLine -> logSessionEvent("arrow-trace", traceLine) }
+    }
+
     /** Закрыть файл сессии. Вызывается только на [logDispatcher] или из onDestroy. */
     private fun closeSessionLogFile() {
         runCatching { logFile?.flush() }
@@ -1251,6 +1265,15 @@ class NavigatorService : Service() {
             scanPhase = engine.logScanPhaseName,
             binsFilled = engine.scanDebugFilledBins,
             gate = engine.logScanGateName,
+            // ── v5.2 §3: полная диагностика regime-слоя на каждом пакете ──
+            regime = engine.logRegimeName,
+            arrowHold = engine.logArrowHoldName,
+            holdAgeMs = engine.logHoldAgeMs,
+            compassUntrusted = engine.logCompassUntrusted,
+            tiltUntrusted = engine.logTiltUntrusted,
+            headingAccuracy = engine.logHeadingAccuracy,
+            gradientReliable = engine.logGradientReliable,
+            hotColdBaseM = engine.logHotColdBaseM,
         )
         val line = sessionLog.entry(
             nodeNum = sample.nodeNum.toLong(),
@@ -1543,7 +1566,7 @@ class NavigatorService : Service() {
      * Задача A: ключевое событие (link-lost и т.п.) в JSONL-лог сессии —
      * та же сериализация, что и у пакетов (Dispatchers.IO, буферизованно).
      */
-    private fun logSessionEvent(event: String) {
+    private fun logSessionEvent(event: String, detail: String? = null) {
         val line = sessionLog.serialize(
             SessionLog.Entry(
                 tMs = System.currentTimeMillis(),
@@ -1552,6 +1575,10 @@ class NavigatorService : Service() {
                 bearingDeg = engine.logBearingDeg,
                 bearingSource = engine.logBearingSource,
                 event = event,
+                // v5.2 §3: payload события (ARROW_TRACE-строка) — отдельное
+                // поле trace; у остальных событий detail == null и поле
+                // не сериализуется.
+                trace = detail,
             ),
         )
         scope.launch(logDispatcher) {

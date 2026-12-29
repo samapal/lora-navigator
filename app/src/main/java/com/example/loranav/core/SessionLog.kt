@@ -55,6 +55,31 @@ class SessionLog {
          * Сериализуется только когда non-null.
          */
         val hotCold: String? = null,
+
+        // ── v5.2 §3: полная диагностика regime-слоя на каждом пакете ──
+
+        /** Текущий Regime (BOOTSTRAP/ZONE_GUIDE/NEAR_ZONE/PROXIMITY). */
+        val regime: String? = null,
+        /** Чем держится стрелка (NONE/LAST/COURSE/PEAK). */
+        val arrowHold: String? = null,
+        /** Возраст удержания, мс (0 — удержания нет). */
+        val holdAgeMs: Long? = null,
+        /** Компас недостоверен. */
+        val compassUntrusted: Boolean? = null,
+        /** Ось хвата (наклон) недостоверна — axisUntrusted. */
+        val tiltUntrusted: Boolean? = null,
+        /** Точность fusion-датчика курса (SENSOR_STATUS_*). */
+        val headingAccuracy: Int? = null,
+        /** Текущий градиент достоверен. */
+        val gradientReliable: Boolean? = null,
+        /** Медиана «холодного» окна HotCold-трекера, дБм. */
+        val hotColdBaseM: Double? = null,
+
+        /**
+         * v5.2 §3: payload события (ARROW_TRACE-строка для
+         * event="arrow-trace"). Сериализуется только когда non-null.
+         */
+        val trace: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -105,6 +130,16 @@ class SessionLog {
         str("reject", e.reject)
         str("burst", e.burst)
         str("hotCold", e.hotCold)
+        // ── v5.2 §3: диагностика regime-слоя ──
+        str("regime", e.regime)
+        str("arrowHold", e.arrowHold)
+        num("holdAgeMs", e.holdAgeMs)
+        e.compassUntrusted?.let { num("compassUntrusted", if (it) 1 else 0) }
+        e.tiltUntrusted?.let { num("tiltUntrusted", if (it) 1 else 0) }
+        num("headingAccuracy", e.headingAccuracy)
+        e.gradientReliable?.let { num("gradientReliable", if (it) 1 else 0) }
+        num("hotColdBaseM", e.hotColdBaseM)
+        str("trace", e.trace)
         return sb.toString()
     }
 
@@ -122,6 +157,16 @@ class SessionLog {
         val scanPhase: String? = null,
         val binsFilled: Int? = null,
         val gate: String? = null,
+
+        // ── v5.2 §3: диагностика regime-слоя ──
+        val regime: String? = null,
+        val arrowHold: String? = null,
+        val holdAgeMs: Long? = null,
+        val compassUntrusted: Boolean? = null,
+        val tiltUntrusted: Boolean? = null,
+        val headingAccuracy: Int? = null,
+        val gradientReliable: Boolean? = null,
+        val hotColdBaseM: Double? = null,
     )
 
     /** Собрать запись пакета из сырых радио-полей и снапшота контекста. */
@@ -163,6 +208,14 @@ class SessionLog {
         reject = reject,
         burst = burst,
         hotCold = hotCold,
+        regime = snap.regime,
+        arrowHold = snap.arrowHold,
+        holdAgeMs = snap.holdAgeMs,
+        compassUntrusted = snap.compassUntrusted,
+        tiltUntrusted = snap.tiltUntrusted,
+        headingAccuracy = snap.headingAccuracy,
+        gradientReliable = snap.gradientReliable,
+        hotColdBaseM = snap.hotColdBaseM,
     )
 
     companion object {

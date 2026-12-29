@@ -1023,8 +1023,14 @@
       counters.push('БИНЫ ' + nav.scanBinsFilled + '/' + (nav.scanBinsTotal || 8) +
         ' · осталось ~' + etaMin + ' мин' + pace);
     }
-    /* Источник стрелки: видно, КЕМ сейчас ведётся пеленг (прозрачность T5/T7). */
-    var srcNames = { 'scan-target': 'СТОП-И-СМОТРИ', 'nav': 'НАВИГАЦИЯ', 'blind': 'СЛЕПОЙ' };
+    /* Источник стрелки: видно, КЕМ сейчас ведётся пеленг (прозрачность T5/T7).
+       v5.2: добавочные display-строки для новых regime-меток decision.source. */
+    var srcNames = { 'scan-target': 'СТОП-И-СМОТРИ', 'nav': 'НАВИГАЦИЯ', 'blind': 'СЛЕПОЙ',
+      'hotcold-approach': 'ТЕПЛЕЕ (ХОДЬБА)', 'hotcold-recede': 'ХОЛОДНЕЕ (ВОЗВРАТ)',
+      'gradient': 'ГРАДИЕНТ', 'zone': 'ЗОНА', 'zone-near': 'ЗОНА (БЛИЗКО)',
+      'prox-cell': 'ПИК РЯДОМ', 'latch': 'УДЕРЖАНИЕ', 'scan-manual': 'СКАН 360°',
+      'scan-passive': 'ПАССИВНЫЙ КРУГ', 'passive': 'ПАССИВНЫЙ КРУГ',
+      'scan-running': 'СТОП-И-СМОТРИ', 'beacon-gps': 'GPS МАЯКА', 'rays': 'ЛУЧИ' };
     if (nav.bearingSource) counters.push('источник: ' + (srcNames[nav.bearingSource] || nav.bearingSource));
 
     /* Живой относительный сектор: φ модели − курс. Обновляется каждый кадр —

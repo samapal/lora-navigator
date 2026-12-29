@@ -9,6 +9,7 @@ import com.example.loranav.core.Regime
 import com.example.loranav.core.RegimeArbiter
 import com.example.loranav.core.Scan360
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -563,4 +564,56 @@ class PassiveScanGateTest {
             reliable = true,
             shadowModel = false,
         )
+
+    // ── v5.2 §3: autoPassiveCollect (спека v5.1 §3.5) ────────────────────────
+
+    @Test
+    fun `autoPassiveCollect defaults to false`() {
+        val e = NavigatorEngine()
+        assertFalse("дефолт false — advice-ассерты не меняются", e.autoPassiveCollect)
+    }
+
+    @Test
+    fun `autoPassiveCollect arms passive window on accepted direct packet`() {
+        // Спека v5.1 §3.5: узел выбран + флаг выставлен + прямой принятый
+        // пакет → scan.collecting становится true БЕЗ нажатия кнопки
+        // (blindMode не включался).
+        val e = NavigatorEngine()
+        e.selectedNode = node
+        e.setDebugNowMs(t0)
+        e.onOwnFix(fix(t0))
+        e.autoPassiveCollect = true
+        assertFalse("до пакета окна нет", e.scanDebugCollecting)
+
+        e.onSample(packet(rssiDb = -95, packetId = 1), nowMs = t0)
+        assertTrue("прямой пакет взвёл авто-пассив", e.scanDebugCollecting)
+    }
+
+    @Test
+    fun `autoPassiveCollect does not arm during RUNNING scan`() {
+        // RUNNING фаза не трогается: бины ведёт сам прогон, авто-пассив
+        // не должен заводить пассивное окно поверх RUNNING.
+        val e = NavigatorEngine()
+        e.selectedNode = node
+        e.setDebugNowMs(t0)
+        e.onOwnFix(fix(t0))
+        e.autoPassiveCollect = true
+        e.startDebugScan(t0 + 500L)
+        assertEquals("скан в RUNNING", Scan360.Phase.RUNNING.name, e.state().scanPhase)
+
+        e.onSample(packet(rssiDb = -95, packetId = 1), nowMs = t0 + 1_000L)
+        assertFalse("RUNNING блокирует авто-пассив", e.scanDebugCollecting)
+    }
+
+    @Test
+    fun `autoPassiveCollect not armed without flag`() {
+        // Флаг false (дефолт) — прямой пакет НЕ взводит окно:
+        // existing поведение blindMode-пути не изменилось.
+        val e = NavigatorEngine()
+        e.selectedNode = node
+        e.setDebugNowMs(t0)
+        e.onOwnFix(fix(t0))
+        e.onSample(packet(rssiDb = -95, packetId = 1), nowMs = t0)
+        assertFalse("без флага окно не заводится", e.scanDebugCollecting)
+    }
 }

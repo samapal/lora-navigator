@@ -984,4 +984,90 @@ class ZonedArbitrationTest {
     fun `ray fix tracker type is not referenced by the arbiter`() {
         assertNotNull(RayFix.Ray(45.0, 35.0, 90.0, 0.5, T0 / 1000L))
     }
+
+    // ── v5.2 §2: гейтованный резерв zone-near в NEAR_ZONE ────────────────────
+
+    @Test
+    fun `zone-near fallback leads when all four gates pass`() {
+        // Все 4 условия: зона информативна, dist ≥ 10 м,
+        // σ ≤ max(20, 0.5·dist) (15 ≤ 20), fastS ≥ −72 → резерв ведёт.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 15.0),
+                zoneSigmaM = 15.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertEquals("zone-near", d.source)
+        // Центр зоны к северу → азимут ≈ 0°.
+        assertEquals(0.0, Geo.angularDistance(d.bearing!!, 0.0), 1.0)
+    }
+
+    @Test
+    fun `zone-near fallback blocked by phantom sigma (log 28-12 case 20-47)`() {
+        // Фантом из кейса 20:47: σ непропорциональна дистанции.
+        // dist = 20 м → max(20, 0.5·20) = 20; σ = 40 м > 20 → ЗАПРЕЩЁН.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 20.0, sigmaM = 40.0),
+                zoneSigmaM = 40.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertNull("фантомная σ > max(20, 0.5·dist) запрещает zone-near", d.bearing)
+        assertEquals("none", d.source)
+    }
+
+    @Test
+    fun `zone-near fallback blocked by empty centre dist under 35 fastS under -72`() {
+        // «Пустой центр»: dist = 20 м (< 35) И fastS = −85 дБм (< −72),
+        // при этом σ проходит гейт (5 ≤ max(20, 10)) — резерв запрещён.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -85.0,
+                spatialFix = zone(distM = 20.0, sigmaM = 5.0),
+                zoneSigmaM = 5.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertNull("пустой центр (dist<35 и fastS<-72) запрещает zone-near", d.bearing)
+        assertEquals("none", d.source)
+    }
+
+    @Test
+    fun `zone-near fallback allowed at far dist despite weak signal`() {
+        // Гейт 4 эластичен: dist ≥ 35 м снимает veto даже при fastS < −72.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -85.0,
+                spatialFix = zone(distM = 40.0, sigmaM = 20.0),
+                zoneSigmaM = 20.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertEquals("zone-near", d.source)
+    }
+
+    @Test
+    fun `zone-near fallback blocked when zone uninformative`() {
+        // Гейт 1: зона не информативна — резерв запрещён,
+        // даже если остальные условия выполнены.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 15.0, informative = false),
+                zoneSigmaM = 15.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertNull("неинформативная зона запрещает zone-near", d.bearing)
+        assertEquals("none", d.source)
+    }
 }

@@ -404,8 +404,9 @@ object RegimeArbiter {
 
     /**
      * NEAR_ZONE (§4.2): [RUNNING как сейчас] → свежий ручной скан → HotCold →
-     * пассив → hold. Градиент не ведёт: в ближней зоне уровень локален и
-     * честнее, чем пространственный наклон по короткой базе.
+     * пассив → [v5.2: гейтованный резерв zone-near] → hold. Градиент не
+     * ведёт: в ближней зоне уровень локален и честнее, чем пространственный
+     * наклон по короткой базе.
      */
     private fun nearZone(inputs: ArrowInputs): ArrowDecision {
         // RUNNING: стрелку ведёт computeBearing (целевой бин) — regime-слой
@@ -424,6 +425,36 @@ object RegimeArbiter {
         inputs.passiveBearingDeg?.let {
             return ArrowDecision(bearing = it, source = "passive", regime = Regime.NEAR_ZONE)
         }
+        /* v5.2 §2: ГЕЙТОВАННЫЙ резерв на центр зелёной области. Полевой лог
+           28.12 (кейс 20:47): при мёртвых HotCold/скане в NEAR_ZONE фолбэк на
+           spatialFix вёл стрелку на фантомный центр («σ = 15 м при дистанции
+           180 м»). Разрешаем резерв ТОЛЬКО при одновременном выполнении 4
+           условий:
+           1. зона информативна и не зеркальна (zoneInformative);
+           2. dist != null && dist ≥ 10 м (вектор own→центр не вырожден);
+           3. σ ≤ max(20 м, 0.5·dist) — защита от фантомов;
+           4. нет признаков «пустого центра»: fastS == null || fastS ≥ −72 дБм
+              ИЛИ dist ≥ 35 м. */
+        val znDist = inputs.zoneDistM
+        val znSigma = inputs.zoneSigmaM
+        val znFastS = inputs.fastS
+        if (inputs.zoneInformative && znDist != null && znDist >= ZONE_NEAR_MIN_DIST_M &&
+            znSigma != null && znSigma <= maxOf(ZONE_NEAR_SIGMA_FLOOR_M, ZONE_NEAR_SIGMA_RATIO * znDist) &&
+            ((znFastS == null || znFastS >= ZONE_NEAR_EMPTY_CENTER_DBM) ||
+                znDist >= ZONE_NEAR_EMPTY_CENTER_DIST_M)
+        ) {
+            val znO = inputs.ownPair
+            val znF = inputs.spatialFix
+            if (znO != null && znF != null) {
+                return ArrowDecision(
+                    bearing = Geo.bearing(znO.first, znO.second, znF.lat, znF.lon),
+                    source = "zone-near",
+                    regime = Regime.NEAR_ZONE,
+                )
+            }
+        }
+        // Условия не выполнены — штатный hold/null (безусловное удержание
+        // spatialFix в NEAR_ZONE запрещено).
         return ArrowDecision(bearing = null, source = "none", regime = Regime.NEAR_ZONE)
     }
 
@@ -507,6 +538,21 @@ object RegimeArbiter {
 
     /** Минимальная скорость, при которой APPROACH ведёт стрелку по курсу, м/с. */
     const val APPROACH_MIN_SPEED_MPS = 0.5
+
+    /** v5.2 §2: минимальная own→центр дистанция для резерва zone-near, м. */
+    const val ZONE_NEAR_MIN_DIST_M = 10.0
+
+    /** v5.2 §2: нижняя планка σ для гейта фантомов zone-near, м. */
+    const val ZONE_NEAR_SIGMA_FLOOR_M = 20.0
+
+    /** v5.2 §2: доля дистанции в σ-гейте фантомов zone-near (0.5·dist). */
+    const val ZONE_NEAR_SIGMA_RATIO = 0.5
+
+    /** v5.2 §2: уровень «пустого центра» zone-near, дБм. */
+    const val ZONE_NEAR_EMPTY_CENTER_DBM = -72.0
+
+    /** v5.2 §2: дистанция, при которой «пустой центр» уже неvet-ится, м. */
+    const val ZONE_NEAR_EMPTY_CENTER_DIST_M = 35.0
 }
 
 private fun maxOf(a: Double, b: Double): Double = if (a > b) a else b

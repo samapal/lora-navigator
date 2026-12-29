@@ -561,6 +561,9 @@ class NavigatorEngine {
     /** true — текущий [Scan360.result] является пассивным (passive=true). */
     val scanDebugPassiveResult: Boolean get() = scan.result?.passive == true
 
+    /** v5.2 §3: заведено ли пассивное окно сбора — тесты авто-пассива. */
+    val scanDebugCollecting: Boolean get() = scan.collecting
+
     /** Заполненные бины пассивного окна — для теста сброса. */
     val scanDebugFilledBins: Int get() = scan.filledBins()
 
@@ -583,6 +586,39 @@ class NavigatorEngine {
 
     /** ω курса (°/с) по кольцу азимута скана — для JSONL-логгера. */
     val logHeadingOmegaDps: Double? get() = scan.omegaNow()
+
+    // ── v5.2 §3: диагностика regime-слоя для JSONL-логгера ────────────────
+
+    /** Текущий Regime — для JSONL-логгера. */
+    val logRegimeName: String get() = regime.name
+
+    /** Чем держится стрелка (NONE|LAST|COURSE|PEAK) — для JSONL-логгера. */
+    val logArrowHoldName: String get() = arrowHold.name
+
+    /** Возраст удержания, мс — для JSONL-логгера. */
+    val logHoldAgeMs: Long get() = holdAgeMs
+
+    /** Компас недостоверен — для JSONL-логгера. */
+    val logCompassUntrusted: Boolean get() = compassUntrusted
+
+    /** Ось хвата недостоверна (телефон не горизонтально) — для JSONL-логгера. */
+    val logTiltUntrusted: Boolean get() = axisUntrusted
+
+    /** Точность fusion-датчика курса (SENSOR_STATUS_*) — для JSONL-логгера. */
+    val logHeadingAccuracy: Int? get() = headingAccuracy
+
+    /** Текущий градиент достоверен — для JSONL-логгера. */
+    val logGradientReliable: Boolean
+        get() = gradient.estimate(calibration.sigmaR, debugNowMs ?: System.currentTimeMillis())?.reliable == true
+
+    /** База HotCold-трекера (медиана «холодного» окна), дБм — для JSONL. */
+    val logHotColdBaseM: Double? get() = hotColdTracker.prevMedianDb
+
+    /**
+     * v5.2 §3: приём строк ARROW_TRACE сервисом (событие "arrow-trace" в
+     * SessionLog). Ставится [NavigatorService]; в юнит-тестах не задан.
+     */
+    var arrowTraceSink: ((String) -> Unit)? = null
 
     /** Порог старения пассивного окна (max(20, acc·1.5)) — тесты T1.3. */
     val scanDebugDriftThresholdM: Double get() = scan.driftThresholdM
@@ -1658,6 +1694,24 @@ class NavigatorEngine {
            blocks cells, pathM == null puts the tracker into TIME mode windows;
            it must NOT be reset on turns or stops. */
         if (s.hops == 0 && sampleRejectReason == null) {
+            /* v5.2 §3 (спека v5.1 §3.5): авто-пассив — узел выбран,
+               blind-предикат выключен, ведомый прогон не идёт: пассивный
+               сбор «живой модели круга» заводится на принятом прямом пакете
+               без нажатия кнопки. RUNNING фаза не трогается (её бины ведёт
+               сам прогон). */
+            if (autoPassiveCollect && selectedNode != null && !blindMode &&
+                scan.phase != Scan360.Phase.RUNNING
+            ) {
+                val oAp = own
+                if (!scan.collecting && oAp != null && oAp.accuracyM <= 35.0f) {
+                    scan.startCollecting(
+                        nowMs = nowMs,
+                        lat = oAp.lat,
+                        lon = oAp.lon,
+                        accuracyM = oAp.accuracyM,
+                    )
+                }
+            }
             lastSampleDirect = true
             val fresh = ownForNav
             /* v5.1 (§3.3): координаты в клетку передаём ТОЛЬКО при
@@ -2341,9 +2395,25 @@ class NavigatorEngine {
            «немедленно скрыть при null» к удержанию не применяется: иначе
            FLAT/насыщение гасили бы стрелку ровно там, где она нужнее всего. */
         val holding = ZONED_ARBITER && arrowHold != ArrowHold.NONE
+        /* v5.2 §1: единый писатель без обходных подмен. В HOT_COLD-ветке и AUTO
+           (ZONED_ARBITER == true) направление и источник приходят СТРОГО из
+           RegimeArbiter.decideArrow (через [regimeArrow] → [regimeSource]):
+           slew 30°/с (90°/с при |Δ|>120°) и regime-snap применяются ко всем
+           переходам без исключения. sourceOverride == "hotcold" остаётся
+           маркером «hotcold-источник мёртв → скрыть немедленно».
+           Legacy-путь computeBearing/updateBlind («nav»/«blind») работает
+           как прежде для SCAN_360 и ZONED_ARBITER == false. */
         when {
             holding -> publishBearing(heldArrow, nowMs)
-            hotColdAuthoritative -> publishBearing(heldArrow, nowMs, sourceOverride = "hotcold")
+            /* v5.2 §1: live-азимут публикуется БЕЗ подмены источника —
+               bearingSource берётся из regimeSource (decision.source).
+               sourceOverride == "hotcold" остаётся только для raw == null
+               (немедленное скрытие мёртвого hotcold-источника). */
+            hotColdAuthoritative ->
+                publishBearing(
+                    heldArrow, nowMs,
+                    sourceOverride = if (heldArrow == null) "hotcold" else null,
+                )
             else -> publishBearing(heldArrow, nowMs)
         }
 
@@ -2515,6 +2585,25 @@ class NavigatorEngine {
 
     /** v5 P0: чем именно держим стрелку сейчас (NONE — держим не чем). */
     private var arrowHold: ArrowHold = ArrowHold.NONE
+
+    /**
+     * v5.2 §1: источник решения [RegimeArbiter.decideArrow] последнего тика
+     * (decision.source либо hold-причина). В HOT_COLD-ветке и AUTO при
+     * включённом ZONED_ARBITER [publishBearing] публикует bearingSource
+     * СТРОГО из него: конкретный источник («hotcold-approach», «zone», «gradient», …)
+     * вместо legacy-меток «nav»/«blind»/«hotcold», и любой переход обязан пройти
+     * через единый писатель со slew-limit и regime-snap.
+     */
+    private var regimeSource: String? = null
+
+    /**
+     * v5.2 §3 (спека v5.1 §3.5): авто-пассив — пассивный сбор «живой модели
+     * круга» заводится БЕЗ нажатия кнопки, когда узел выбран
+     * ([NavigatorService.selectNode] ставит true) и включается на принятом
+     * прямом пакете при !blind-предикате и !RUNNING. Дефолт false —
+     * поведение существующих advice-ассертов не меняется.
+     */
+    var autoPassiveCollect: Boolean = false
 
     /** v5 P0: серия прямых пакетов ≥ −45 дБм подряд (вход PROXIMITY). */
     private var regimeProxEnterStreak = 0
@@ -2794,6 +2883,10 @@ class NavigatorEngine {
            прошлого тика и приклеился к adviceText повторно. */
         regimeAdvice = null
         if (scan.phase == Scan360.Phase.RUNNING) {
+            /* v5.2 §1: RUNNING-источник пишется явно — publishBearing в RUNNING
+               делает early-return, и без этой строки bearingSource осталась бы
+               от ДО-RUNNING legacy-источника («nav»/«blind»). */
+            regimeSource = bearingSource ?: "scan-running"
             return live
         }
         val decision = RegimeArbiter.decideArrow(arrowInputs(nowMs, live), regime, nowMs)
@@ -2840,11 +2933,16 @@ class NavigatorEngine {
             lastValidArrowBearing = chosen
             lastValidArrowMs = nowMs
             arrowHold = ArrowHold.NONE
+            /* v5.2 §1: источник решения для publishBearing. В BOOTSTRAP при
+               null-мнении decider'а ведёт legacy-живой азимут — там остаётся
+               прежнее имя источника (publishBearing выводит его сам). */
+            regimeSource = decision.source
             return chosen
         }
         val hold = lastValidArrowBearing
         if (hold == null) {
             arrowHold = ArrowHold.NONE
+            regimeSource = decision.source
             return null
         }
         if (nowMs - lastValidArrowMs > holdBudgetMs()) {
@@ -2858,6 +2956,9 @@ class NavigatorEngine {
             return null
         }
         arrowHold = ArrowHold.LAST
+        /* v5.2 §1: удержание подписывается источником РЕШЕНИЯ (decision.source),
+           а не legacy-меткой прошлого живого источника. */
+        regimeSource = decision.source
         return hold
     }
 
@@ -2911,10 +3012,13 @@ class NavigatorEngine {
                 bearingSmooth = null
                 bearingSource = null
                 sourceStreak = 0
-            } else if ((bearingSource == "blind" || bearingSource == "hotcold") &&
+            } else if ((bearingSource == "blind" || bearingSource == "hotcold" ||
+                    bearingSource?.startsWith("hotcold-") == true) &&
                 nowMs - lastRealBlindMs > 45_000L) {
                 /* Stale-arrow guard: blind bearing hasn't been real for 45 s —
-                   clear so the UI doesn't show a synthetic zig-zag direction. */
+                   clear so the UI doesn't show a synthetic zig-zag direction.
+                   v5.2: hotcold в regime-источниках ведёт под метками
+                   "hotcold-approach"/"hotcold-recede". */
                 bearing = null
                 bearingSmooth = null
                 bearingSource = null
@@ -2928,9 +3032,12 @@ class NavigatorEngine {
             // source switch stall (SOURCE_SWITCH_STREAK delay).
             return
         }
-        // Источник: слепой арбитраж переопределяет computeBearing — если
-        // blindRaw отличается от rawBearing, ведёт blind-арбитр.
-        val source = sourceOverride ?: if (blindArrowActive) "blind" else "nav"
+        // Источник: v5.2 §1 — единый писатель. В HOT_COLD-ветке и AUTO при
+        // включённом ZONED_ARBITER источник СТРОГО из regime-решения
+        // (regimeSource); legacy-метки "nav"/"blind" остались только для
+        // SCAN_360 и ZONED_ARBITER == false.
+        val source = sourceOverride ?: regimeSource
+            ?: if (blindArrowActive) "blind" else "nav"
         /* Задача A: при потере связи запрещены ВСЕ живые RF-источники
            (скан, градиент, blind-совет), но РАЗРЕШЕНЫ координатные оценки
            (GPS маяка, RayFix, SpatialLocator). computeBearing уже делает
@@ -3065,6 +3172,9 @@ class NavigatorEngine {
         arrowTrace.addLast(line)
         while (arrowTrace.size > 10) arrowTrace.removeFirst()
         Log.d(TAG, "ARROW_TRACE: $line")
+        // v5.2 §3: строка ARROW_TRACE видна и в полевом .jsonl —
+        // все переключения источников и дельты углов.
+        arrowTraceSink?.invoke(line)
     }
 
     /**
