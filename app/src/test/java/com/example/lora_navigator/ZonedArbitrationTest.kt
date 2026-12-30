@@ -761,11 +761,17 @@ class ZonedArbitrationTest {
 
     @Test
     fun `recede leads to bestCell when far enough`() {
+        // v5.3 confirmed U-turn gate: dist=12 < 30 → gridConfident=false,
+        // подтверждение даёт градиент (2-й источник, 0°). cell(): n=4 ≥ 3,
+        // lastUpdatedMs=T0 (возраст 0 ≤ 300_000). surplus = -70 - (-80) = 10 ≥ 6.
         val d = RegimeArbiter.decideArrow(
             inputs = own().copy(
                 hotColdState = HotColdTracker.State.RECEDE,
                 hotColdDeltaDb = -4.0,
+                smoothedS = -80.0,
                 bestCell = cell(distM = 12.0),
+                bestCellSurplusDb = 10.0,
+                gradient = gradient(bearingDeg = 0.0, baseM = 40.0, reliable = true),
             ),
             regime = Regime.BOOTSTRAP,
             nowMs = T0,

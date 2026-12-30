@@ -176,6 +176,96 @@ class HotColdGuidanceTest {
         return timeMs
     }
 
+    /**
+     * v5.3 §1: пик для подтверждённого RECEDE-разворота. [packets] пакетов
+     * на 2-метровых шагах от (45°, 35°) на восток, уровень падает на
+     * [stepDb] дБ от [firstDb] — все позиции внутри одной 10-метровой
+     * сеточной клетки (lonStep ≈ 10 м при 45° с.ш.), поэтому пик
+     * набирает n = packets ≥ 3. Каждый own-фикс предшествует пакету;
+     * шаг 2 м < 5 м, поэтому ownFrozen не срабатывает.
+     */
+    private fun feedRecedePeakPath(
+        engine: NavigatorEngine,
+        nowMs: Long,
+        packetStart: Int,
+        packets: Int = 6,
+        firstDb: Int = -80,
+        stepDb: Int = -3,
+        courseDeg: Float = 90f,
+    ): Long {
+        var timeMs = nowMs
+        engine.setHeading(courseDeg.toDouble(), wallClockMs = timeMs, accuracy = 3)
+        engine.onOwnFix(fix(45.0, 35.0, timeMs, speedMps = 2f, courseDeg = courseDeg))
+        var packetId = packetStart
+        repeat(packets) { i ->
+            timeMs += 6_000L
+            val pathM = (i + 1) * 2.0
+            engine.onOwnFix(
+                fix(
+                    lat = 45.0,
+                    lon = 35.0 + pathM / (111_320.0 * kotlin.math.cos(Math.toRadians(45.0))),
+                    tsMs = timeMs,
+                    accuracyM = 5f,
+                    speedMps = 2f,
+                    courseDeg = courseDeg,
+                ),
+            )
+            engine.onSample(
+                beaconSample(
+                    rssiDb = firstDb + i * stepDb,
+                    snr = 10.0,
+                    packetId = packetId++,
+                ),
+                nowMs = timeMs,
+            )
+            engine.tick(nowMs = timeMs)
+        }
+        return timeMs
+    }
+
+    /**
+     * v5.3 §1: уход от пика. Продолжает путь на восток от 12 м до 44 м
+     * (32 м, 16 шагов по 2 м), уровень падает на [stepDb] дБ от
+     * [firstDb] — own удаляется от пиковой клетки на ≥ 30 м, а уровень
+     * падает ещё на ≥ 10 дБ от медианы пика (путь gridConfident).
+     */
+    private fun feedRecedeDeparturePath(
+        engine: NavigatorEngine,
+        startMs: Long,
+        packetStart: Int,
+        steps: Int = 16,
+        firstDb: Int = -98,
+        stepDb: Int = -3,
+        courseDeg: Float = 90f,
+    ): Long {
+        var timeMs = startMs
+        var packetId = packetStart
+        repeat(steps) { i ->
+            timeMs += 6_000L
+            val pathM = 14.0 + i * 2.0
+            engine.onOwnFix(
+                fix(
+                    lat = 45.0,
+                    lon = 35.0 + pathM / (111_320.0 * kotlin.math.cos(Math.toRadians(45.0))),
+                    tsMs = timeMs,
+                    accuracyM = 5f,
+                    speedMps = 2f,
+                    courseDeg = courseDeg,
+                ),
+            )
+            engine.onSample(
+                beaconSample(
+                    rssiDb = firstDb + i * stepDb,
+                    snr = 10.0,
+                    packetId = packetId++,
+                ),
+                nowMs = timeMs,
+            )
+            engine.tick(nowMs = timeMs)
+        }
+        return timeMs
+    }
+
     @Test
     fun approachWhenSignalRises4DbPer25m() {
         val tracker = HotColdTracker()
@@ -413,13 +503,24 @@ class HotColdGuidanceTest {
         val recedeEngine = NavigatorEngine()
         recedeEngine.selectedNode = node
         recedeEngine.setBlindMode(true)
-        // Зеркальный сценарий: тот же путь, но уровень падает.
-        var recedeMs = feedClosedLoopPath(
+        // v5.3 §1: confirmed U-turn gate — разворот только при подтверждении.
+        // Первая фаза: 6 пакетов по 2 м (12 м пути), шаг −3.0 дБ — один пик
+        // в одной 10-метровой клетке (n=6 ≥ 3). Падение −3 дБ/пакет даёт Δ
+        // окон ≥ 9 дБ → RECEDE уже на 4-м пакете, а flip-гейт подтверждает
+        // смену на 2-й подряд RECEDE-дельте.
+        var recedeMs = feedRecedePeakPath(
             engine = recedeEngine,
             nowMs = 1_000L,
             packetStart = 40,
-            signalStepDb = -2.0,
-            courseDeg = 90f,
+        )
+        // Вторая фаза: own уходит от пика на ≥ 30 м (32 м, 16 шагов по 2 м).
+        // Уровень −80 − 3·k → smoothedS ≈ −100+ дБм, surplus пик→сейчас
+        // ≥ 10 дБ (путь gridConfident: dist ≥ 30 м И surplus ≥ 10 дБ,
+        // второй источник не нужен). Пакеты каждые 6 с.
+        recedeMs = feedRecedeDeparturePath(
+            engine = recedeEngine,
+            startMs = recedeMs,
+            packetStart = 100,
         )
         // Ticks must stay within LINK_WARN_MS of the last packet so
         // updateLinkState() does not reset the HotColdTracker before the
