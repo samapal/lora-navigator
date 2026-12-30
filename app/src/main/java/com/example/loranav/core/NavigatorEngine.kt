@@ -1281,6 +1281,34 @@ class NavigatorEngine {
         append(";phi=").append("%.0f".format(r.bearingDeg))
         append(";contrastDb=").append("%.1f".format(2.0 * r.depthDb))
         append(";conf=").append("%.2f".format(r.confidence))
+        /* v5.5 (ФИКС 3): честный исход скана — «стрелка ведёт» засчитывается
+           ТОЛЬКО если φ прошёл тот же гейт, что и ветка явного SCAN_360 DONE
+           в [updateBlind]. Иначе утверждение «стрелка ведёт» было бы неправдой. */
+        if (r.coveredSectors < PASSIVE_MIN_BINS) {
+            append(";outcome=бинов_мало;note=")
+            append("СКАН 360°: бинов ").append(r.coveredSectors).append('/').append(r.totalSectors)
+            append(" <").append(PASSIVE_MIN_BINS).append(" — доберите секторы")
+        } else if (r.shadowSuspect) {
+            append(";outcome=отклонён_ось_тела;note=")
+            append("СКАН 360°: пик ").append("%.0f".format(r.bearingDeg))
+            append("°, но ось тела ±180° — СТРЕЛКА НЕ ИЗМЕНЕНА, повторите со сдвигом 20–30 м")
+        } else if (r.confidence <= BlindLocator.SCAN_MIN_CONFIDENCE) {
+            append(";outcome=отклонён_низкая_уверенность;note=")
+            append("СКАН 360°: пик ").append("%.0f".format(r.bearingDeg))
+            append("°, но низкая уверенность ").append("%.2f".format(r.confidence))
+            append(" — СТРЕЛКА НЕ ИЗМЕНЕНА, повторите со сдвигом 20–30 м")
+        } else {
+            val estM = smoothedRssi?.let {
+                if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+            }
+            if (scanManualResultStale(estM)) {
+                append(";outcome=отклонён_ушли_от_точки;note=")
+                append("СКАН 360°: пик ").append("%.0f".format(r.bearingDeg))
+                append("°, но ушли от точки — СТРЕЛКА НЕ ИЗМЕНЕНА, повторите со сдвигом 20–30 м")
+            } else {
+                append(";outcome=учтён_стрелка_ведёт")
+            }
+        }
         val bins = scan.binCount
         val sector = 360.0 / bins
         for (b in 0 until bins) {
@@ -1935,7 +1963,12 @@ class NavigatorEngine {
             // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
             // Immediate arrow snap: bypass SOURCE_SWITCH_STREAK for first publish.
             val r2 = scan.result
-            if (r2 != null && r2.gate != Scan360.Gate.LOW) {
+            // v5.5 (ФИКС 2b): обход SOURCE_SWITCH_STREAK не взводится для
+            // отклонённого скана (ось тела / низкая уверенность).
+            if (r2 != null && r2.gate != Scan360.Gate.LOW &&
+                !r2.shadowSuspect &&
+                r2.confidence > BlindLocator.SCAN_MIN_CONFIDENCE
+            ) {
                 scanJustFinished = true
             }
             onScanFinished()
@@ -3451,10 +3484,30 @@ class NavigatorEngine {
                 }
                 if (scan.phase == Scan360.Phase.DONE) {
                     val scanRes = scan.result
-                    if (scanRes != null && scanRes.gate != Scan360.Gate.LOW && !compassUntrusted) {
+                    /* v5.5 (ФИКС 2): parity с гейтами computeBearing/updateBlind —
+                       явный SCAN_360 не должен публиковать φ, который AUTO-ветка
+                       отклонила бы (ось тела / низкая уверенность / уход от точки). */
+                    val scanEstM = smoothedRssi?.let {
+                        if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+                    }
+                    if (scanRes != null && scanRes.gate != Scan360.Gate.LOW && !compassUntrusted &&
+                        !scanRes.shadowSuspect &&
+                        scanRes.confidence > BlindLocator.SCAN_MIN_CONFIDENCE &&
+                        !scanManualResultStale(scanEstM)
+                    ) {
                         blindNote = "СКАН 360° завершён — φ=${"%.0f".format(scanRes.bearingDeg)}°"
                         blindArrowActive = true
                         return scanRes.bearingDeg
+                    }
+                    if (scanRes != null && scanRes.gate != Scan360.Gate.LOW) {
+                        val reason = when {
+                            scanRes.shadowSuspect -> "ось тела ±180°"
+                            scanRes.confidence <= BlindLocator.SCAN_MIN_CONFIDENCE ->
+                                "низкая уверенность ${"%.2f".format(scanRes.confidence)}"
+                            else -> "ушли от точки скана"
+                        }
+                        blindNote = "СКАН 360°: φ=${"%.0f".format(scanRes.bearingDeg)}°, но $reason — " +
+                            "СТРЕЛКА НЕ ИЗМЕНЕНА, повторите со сдвигом 20–30 м"
                     }
                     blindArrowActive = false
                     return null
@@ -4339,7 +4392,31 @@ class NavigatorEngine {
                     "направление уточняется по мере прохода; СКАН 360° не обязателен]"
             }
         } else ""
-        return base + scanHint + shadowHint + passiveHint + ownNote
+        /* v5.5 (ФИКС 3): честный исход DONE — при явно отклонённом φ (gate
+           пройден, но провален гейт явного SCAN_360) печатаем причину
+           вместо gateHint: «стрелка ведёт» при отклонённом φ было бы неправдой. */
+        val doneHint = if (scan.phase == Scan360.Phase.DONE) {
+            val r3 = scan.result
+            val sm3 = smoothedRssi
+            val estM = sm3?.let {
+                if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+            }
+            if (r3 != null && r3.gate != Scan360.Gate.LOW &&
+                (r3.coveredSectors >= PASSIVE_MIN_BINS) &&
+                (r3.shadowSuspect || r3.confidence <= BlindLocator.SCAN_MIN_CONFIDENCE ||
+                    scanManualResultStale(estM))
+            ) {
+                val reason = when {
+                    r3.shadowSuspect -> "ось тела ±180°"
+                    r3.confidence <= BlindLocator.SCAN_MIN_CONFIDENCE ->
+                        "низкая уверенность ${"%.2f".format(r3.confidence)}"
+                    else -> "ушли от точки"
+                }
+                " [СКАН 360°: φ=${"%.0f".format(r3.bearingDeg)}°, но $reason — " +
+                    "СТРЕЛКА НЕ ИЗМЕНЕНА, повторите со сдвигом 20–30 м]"
+            } else ""
+        } else ""
+        return base + scanHint + doneHint + shadowHint + passiveHint + ownNote
     }
 
     /** Пояснение ворота уверенности для advice (стрелка при gate ≥ MEDIUM). */

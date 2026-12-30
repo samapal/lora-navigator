@@ -255,6 +255,11 @@ object RegimeArbiter {
 
         // ── ZONE_GUIDE: own свеж, зона информативна, dist ≥ 2σ ──
         if (!inputs.ownFresh) return Regime.BOOTSTRAP
+        // v5.5: симметричный гистерезис — на подходе 1.5σ…2σ не проваливаемся в
+        // BOOTSTRAP (поле 30.12 20:06: зона есть, стрелку увёл градиент).
+        if (currentRegime == Regime.ZONE_GUIDE && zoneOk && dist != null && dist >= 10.0) {
+            return Regime.ZONE_GUIDE
+        }
         if (zoneOk && dist != null &&
             dist > maxOf(2.0 * (inputs.spatialFix?.sigmaM ?: 0.0), NavigatorEngine.REGIME_FAR_ENTER_MIN_M)
         ) {

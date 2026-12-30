@@ -408,6 +408,82 @@ class ZonedArbitrationTest {
         assertEquals(Regime.NEAR_ZONE, r)
     }
 
+    // ── v5.5: симметричный гистерезис ZONE_GUIDE (поле 30.12 20:06) ────────
+
+    @Test
+    fun `hysteresis holds ZONE_GUIDE inside the approaching band`() {
+        // σ = 28 м → 2σ = 56 м > dist = 50 м: при обычном входе это
+        // «серая полоса» (dist ≤ 2σ), но текущий режим ZONE_GUIDE держится.
+        val r = RegimeArbiter.decideRegime(
+            inputs = own().copy(
+                spatialFix = zone(distM = 50.0, sigmaM = 28.0),
+            ),
+            nowMs = T0,
+            currentRegime = Regime.ZONE_GUIDE,
+            proxEnterStreak = 0,
+            proxExitStreak = 0,
+            nearRssiStreak = 0,
+        )
+        assertEquals(Regime.ZONE_GUIDE, r)
+    }
+
+    @Test
+    fun `hysteresis holds ZONE_GUIDE inside the band with weak rssi`() {
+        // Та же полоса при fastS = −82: гистерезис не смотрит на RSSI
+        // (NEAR-гистерезис выше не сработал: dist 50 м > 1.5σ = 42 м).
+        val r = RegimeArbiter.decideRegime(
+            inputs = own().copy(
+                fastS = -82.0,
+                spatialFix = zone(distM = 50.0, sigmaM = 28.0),
+            ),
+            nowMs = T0,
+            currentRegime = Regime.ZONE_GUIDE,
+            proxEnterStreak = 0,
+            proxExitStreak = 0,
+            nearRssiStreak = 0,
+        )
+        assertEquals(Regime.ZONE_GUIDE, r)
+    }
+
+    @Test
+    fun `hysteresis does not hold ZONE_GUIDE without own fix`() {
+        // ownFresh == false → BOOTSTRAP независимо от гистерезиса (§4):
+        // направление на зону без своей позиции не имеет смысла.
+        val r = RegimeArbiter.decideRegime(
+            inputs = own().copy(
+                ownFresh = false,
+                spatialFix = zone(distM = 50.0, sigmaM = 28.0),
+            ),
+            nowMs = T0,
+            currentRegime = Regime.ZONE_GUIDE,
+            proxEnterStreak = 0,
+            proxExitStreak = 0,
+            nearRssiStreak = 0,
+        )
+        assertEquals(Regime.BOOTSTRAP, r)
+    }
+
+    @Test
+    fun `hysteresis does not hold ZONE_GUIDE when dist below 10 m`() {
+        // dist = 5 м < 10 м — гистерезис ZONE_GUIDE НЕ удерживается.
+        // Дальнейший исход определяет NEAR-ветka ВЫШЕ по порядку (инвариант
+        // задачи): при fastS = −82 < −75 RSSI-геометрия NEAR veto-нута и
+        // fall-through даёт BOOTSTRAP; чистый геометрия-вход (dist ≤ 1.5σ)
+        // при fastS ≥ −75 забрал бы NEAR_ZONE — это НЕ гистерезис ZONE_GUIDE.
+        val r = RegimeArbiter.decideRegime(
+            inputs = own().copy(
+                fastS = -82.0,
+                spatialFix = zone(distM = 5.0, sigmaM = 28.0),
+            ),
+            nowMs = T0,
+            currentRegime = Regime.ZONE_GUIDE,
+            proxEnterStreak = 0,
+            proxExitStreak = 0,
+            nearRssiStreak = 0,
+        )
+        assertEquals(Regime.BOOTSTRAP, r)
+    }
+
     // ── decideArrow: приоритеты источников по режимам ────────────────────────
 
     @Test

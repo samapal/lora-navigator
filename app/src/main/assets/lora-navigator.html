@@ -81,7 +81,9 @@ button:hover{border-color:var(--am)}button:active,button.on{background:var(--ol)
      Жёлтый «МАЯК МОЛЧИТ N с» / красный «НЕТ СВЯЗИ · N с — ВЕРНИТЕСЬ ПО ТРЕКУ».
      Заполняется bridge.js из s.nav.* (linkWarn/linkLost/rssiAge). -->
 <div id="linkbadge" style="display:none;margin:2px 0 4px;padding:4px 8px;border:1px solid #ff2a2a;color:#ff2a2a;font-weight:bold;text-align:center"></div>
-<div id="modebadge">РЕЖИМ: —</div>
+<!-- v5.5 (ФИКС 4.1): плашка скрыта — компактный индикатор режима живёт
+     в строке «НАВИГАТОР» (#ag, токен «· АРБ: …»). Тег и CSS сохранены. -->
+<div id="modebadge" style="display:none">РЕЖИМ: —</div>
 <div id="holdbadge" style="display:none"></div>
 <!-- H: состояние GPS-подписки + счётчик точек журнада ходьбы (перемещён
      в sticky-строку, v5.3 §3) — «GPS: фиксы приходят» не уходит под

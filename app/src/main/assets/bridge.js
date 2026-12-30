@@ -76,6 +76,10 @@
   var scanStartPending = false;
   var scanRunningToastShown = false;
   var lastAbortSeen = null;
+  /* v5.5 (ФИКС 3): edge-detect перехода RUNNING → не-RUNNING для честного
+     итога скана в статусе (один тост на прогон). */
+  var lastScanPhase = null;
+  var scanDoneSeen = false;
   /* Единственный писатель состояния кнопки СКАН 360°: кнопка и подсказка
      следуют за ФАКТИЧЕСКИМ scanPhase native, а не за кликом. Отказ движка
      (scanAbortReason при scanPhase!=RUNNING) показываем явно — раньше режим
@@ -1034,7 +1038,26 @@
       if (lastAbortSeen) {
         LN.status('СКАН 360° НЕ ЗАПУЩЕН: ' + lastAbortSeen.toUpperCase());
       }
-      if (nav.scanBearing != null) scanTxt = '\nПИК 360°: ' + Math.round(nav.scanBearing) + '°';
+      if (nav.scanBearing != null) {
+        /* v5.5 (ФИКС 3): честный исход DONE в UI-статусе. Статус ставим
+           ОДИН РАЗ на переход в не-RUNNING (edge-detect), чтобы не спамить;
+           «учтён в поиске» без прохода гейта не утверждаем никогда. */
+        if (!scanDoneSeen && lastScanPhase === 'RUNNING') {
+          var adv = nav.advice || '';
+          var diag = (nav.scanDiag || '') + ' ' + adv;
+          var binsM = diag.match(/бины[= ](\d+)\/(\d+)/);
+          if (adv.indexOf('СТРЕЛКА НЕ ИЗМЕНЕНА') >= 0) {
+            LN.status(adv.toUpperCase());
+          } else if (binsM && parseInt(binsM[1], 10) < 5) {
+            LN.status('СКАН 360°: бинов ' + binsM[1] + '/' + binsM[2] + ' <5 — доберите секторы');
+          } else if (nav.scanBearing != null) {
+            LN.status('СКАН 360°: пик ' + Math.round(nav.scanBearing) + '° — стрелка ведёт по скану');
+          }
+        }
+        scanDoneSeen = true;
+      }
+      lastScanPhase = nav.scanPhase;
+      if (nav.scanPhase === 'RUNNING') scanDoneSeen = false;
       setScanHint('');
     }
     /* Счётчики источников направления ОТДЕЛЬНО (T7). Формат плана:
@@ -1068,6 +1091,10 @@
       'scan-passive': 'ПАССИВНЫЙ КРУГ', 'passive': 'ПАССИВНЫЙ КРУГ',
       'scan-running': 'СТОП-И-СМОТРИ', 'beacon-gps': 'GPS МАЯКА', 'rays': 'ЛУЧИ' };
     if (nav.bearingSource) counters.push('источник: ' + (srcNames[nav.bearingSource] || nav.bearingSource));
+    /* v5.5 (ФИКС 4.2): компактный токен режима — полевая диагностика режима
+       сохраняется после скрытия плашки #modebadge. Только display-строка. */
+    var regimeTok = { BOOTSTRAP: 'ПОИСК', ZONE_GUIDE: 'ЗОНА', NEAR_ZONE: 'БЛИЖНЯЯ', PROXIMITY: 'У ЦЕЛИ' };
+    if (nav.regime) counters.push('· АРБ: ' + (regimeTok[nav.regime] || nav.regime));
 
     /* Живой относительный сектор: φ модели − курс. Обновляется каждый кадр —
        при повороте на месте пакетов НЕТ, а «сзади → сбоку» должно смениться
