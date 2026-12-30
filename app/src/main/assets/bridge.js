@@ -914,13 +914,30 @@
         b.textContent = 'ТЕПЛЕЕ' + dTxt + ' — идите прямо';
         b.style.borderColor = '#2de05f'; b.style.color = '#2de05f';
       } else if (st === 'RECEDE') {
-        b.textContent = 'ХОЛОДНЕЕ' + dTxt + ' — развернитесь';
-        b.style.borderColor = '#ff2a2a'; b.style.color = '#ff2a2a';
+        /* v5.3 §1: разворот НЕ ведётся вслепую — стрелку держит hold,
+           текст честный (parity с blindNote движка). */
+        b.textContent = 'ХОЛОДНЕЕ' + dTxt + ' — разворот не подтверждён';
+        b.style.borderColor = '#d9a13b'; b.style.color = '#d9a13b';
       } else {
         b.textContent = 'РОВНО' + dTxt + ' — пройдите 25 м прямо или СКАН 360°';
         b.style.borderColor = '#ffb020'; b.style.color = '#ffb020';
       }
       b.style.display = 'block';
+    })();
+
+    /* v5.3 §3: бейдж отклонения координат маяка — когда beacon.reject != null,
+       пользователю видно, что координаты маяка НЕ приняты (Δ-тест/кросс-
+       валидация) и GO_TO к ним не включится. Display-строка, геометрию не
+       трогаем. */
+    (function updateBeaconRejectBadge() {
+      var b = $('beaconRejectBadge');
+      if (!b) return;
+      if (nav.beaconReject) {
+        b.textContent = 'КООРДИНАТЫ МАЯКА ОТКЛОНЕНЫ: ' + nav.beaconReject;
+        b.style.display = 'block';
+      } else {
+        b.style.display = 'none';
+      }
     })();
 
     /* Задача A: подсветка трека на карте при linkLost (drawMap читает флаг).

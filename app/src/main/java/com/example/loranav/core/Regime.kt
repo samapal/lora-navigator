@@ -124,6 +124,13 @@ data class ArrowInputs(
 
     /** σ зоны SpatialLocator, м (null — зоны нет). */
     val zoneSigmaM: Double? = null,
+
+    /**
+     * v5.3 §1: surplus — контраст bestCell над сглаженным уровнем текущего
+     * замера (bestCell.medianSdb − smoothedS, дБ; null — smoothedS нет).
+     * Используется ТОЛЬКО гейтом подтверждённого RECEDE-разворота в [hotCold].
+     */
+    val bestCellSurplusDb: Double? = null,
 ) {
     /** own-координаты парой или null. */
     val ownPair: Pair<Double, Double>?
@@ -495,8 +502,44 @@ object RegimeArbiter {
                 val c = inputs.bestCell ?: return null
                 val d = inputs.bestCellDistM ?: return null
                 if (d < NavigatorEngine.PROXIMITY_MIN_CELL_DIST_M) return null
+                /* v5.3 §1: ПОДТВЕРЖДЁННЫЙ разворот вместо RECEDE-рулетки.
+                   Раньше ветка вела стрелку на bestCell безусловно — шумовая
+                   дельта разворачивала оператора на ~180°. Теперь стрелка на
+                   bestCell только при ВСЕХ условиях разом; иначе bearing =
+                   null — стрелка уходит в янтарное удержание (hold).
+                   ДОП-1: hotCold() не вызывается в Regime.PROXIMITY (там
+                   proximity() со своим коридором
+                   PROXIMITY_MIN_CELL_DIST_M…FOUND_BEST_CELL_MAX_DIST_M),
+                   поэтому гейт dist ≥ RECEDE_CONFIRM_MIN_DIST_M здесь не
+                   конфликтует с PROXIMITY и держится безусловно. */
+                // 1) клетка пика набрана (≥ RECEDE_CONFIRM_MIN_N замеров);
+                if (c.n < RECEDE_CONFIRM_MIN_N) return null
+                // 2) вне «под ногами»;
+                if (d < RECEDE_CONFIRM_MIN_DIST_M) return null
+                // 3) клетка не старше 5 мин;
+                if (inputs.nowMs - c.lastUpdatedMs > RECEDE_CONFIRM_MAX_CELL_AGE_MS) return null
+                // 4) контраст пика над текущим уровнем ≥ RECEDE_CONFIRM_SURPLUS_DB;
+                val surplus = inputs.bestCellSurplusDb
+                if (inputs.smoothedS == null || surplus == null ||
+                    surplus < RECEDE_CONFIRM_SURPLUS_DB
+                ) return null
+                // 5) подтверждение ВТОРЫМ источником: азимут на bestCell
+                //    согласуется (разнос ≤ 60°) с зоной / лучами /
+                //    градиентом (reliable) / пассивом (в входах уже гейтнут
+                //    движком на coveredSectors ≥ 5), ЛИБО физика сетки:
+                //    dist ≥ 30 м и surplus ≥ 10 дБ.
+                val cellBrg = Geo.bearing(o.first, o.second, c.latCenter, c.lonCenter)
+                val corroborated = listOfNotNull(
+                    inputs.spatialFix?.let { f -> Geo.bearing(o.first, o.second, f.lat, f.lon) },
+                    inputs.rayBearingDeg,
+                    inputs.gradient?.takeIf { it.reliable }?.bearingDeg,
+                    inputs.passiveBearingDeg,
+                ).any { Geo.angularDistance(cellBrg, it) <= RECEDE_CONFIRM_AGREE_DEG }
+                val gridConfident = d >= RECEDE_CONFIRM_GRID_DIST_M &&
+                    surplus >= RECEDE_CONFIRM_GRID_SURPLUS_DB
+                if (!corroborated && !gridConfident) return null
                 return ArrowDecision(
-                    bearing = Geo.bearing(o.first, o.second, c.latCenter, c.lonCenter),
+                    bearing = cellBrg,
                     source = "hotcold-recede",
                     regime = Regime.BOOTSTRAP,
                 )
@@ -553,6 +596,32 @@ object RegimeArbiter {
 
     /** v5.2 §2: дистанция, при которой «пустой центр» уже неvet-ится, м. */
     const val ZONE_NEAR_EMPTY_CENTER_DIST_M = 35.0
+
+    // ── v5.3 §1: гейты ПОДТВЕРЖДЁННОГО RECEDE-разворота ──────────────────────
+    //
+    // Все семь — параметры гейта в ветке RECEDE [hotCold]. Шумовая дельта
+    // больше не разворачивает стрелку на ~180° без подтверждения.
+
+    /** v5.3 §1: минимальное число замеров в клетке пика. */
+    const val RECEDE_CONFIRM_MIN_N = 3
+
+    /** v5.3 §1: минимальная own→bestCell дистанция (вне PROXIMITY-вырождения), м. */
+    const val RECEDE_CONFIRM_MIN_DIST_M = 8.0
+
+    /** v5.3 §1: максимальный возраст клетки пика, мс (5 мин). */
+    const val RECEDE_CONFIRM_MAX_CELL_AGE_MS = 300_000L
+
+    /** v5.3 §1: минимальный контраст bestCell над smoothedS, дБ. */
+    const val RECEDE_CONFIRM_SURPLUS_DB = 6.0
+
+    /** v5.3 §1: допуск согласования азимута со вторым источником, °. */
+    const val RECEDE_CONFIRM_AGREE_DEG = 60.0
+
+    /** v5.3 §1: «физика сетки» — дистанция без второго источника, м. */
+    const val RECEDE_CONFIRM_GRID_DIST_M = 30.0
+
+    /** v5.3 §1: «физика сетки» — surplus без второго источника, дБ. */
+    const val RECEDE_CONFIRM_GRID_SURPLUS_DB = 10.0
 }
 
 private fun maxOf(a: Double, b: Double): Double = if (a > b) a else b

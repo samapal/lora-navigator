@@ -72,8 +72,18 @@ class SessionLog {
         val headingAccuracy: Int? = null,
         /** Текущий градиент достоверен. */
         val gradientReliable: Boolean? = null,
-        /** Медиана «холодного» окна HotCold-трекера, дБм. */
-        val hotColdBaseM: Double? = null,
+        /**
+         * v5.1 долг: медиана «холодного» окна HotCold-трекера, дБм.
+         * Переименовано из hotColdBaseM — туда всегда писался УРОВЕНЬ в дБм
+         * ([NavigatorEngine.logHotColdBaseM] = prevMedianDb), а не база в метрах.
+         */
+        val hotColdPrevDb: Double? = null,
+
+        /** v5.3: число замеров в клетке bestCell — диагностика гейта разворота. */
+        val bestCellN: Int? = null,
+
+        /** v5.3: контраст bestCell над текущим сглаженным уровнем, дБ. */
+        val bestCellSurplusDb: Double? = null,
 
         /**
          * v5.2 §3: payload события (ARROW_TRACE-строка для
@@ -138,7 +148,9 @@ class SessionLog {
         e.tiltUntrusted?.let { num("tiltUntrusted", if (it) 1 else 0) }
         num("headingAccuracy", e.headingAccuracy)
         e.gradientReliable?.let { num("gradientReliable", if (it) 1 else 0) }
-        num("hotColdBaseM", e.hotColdBaseM)
+        num("hotColdPrevDb", e.hotColdPrevDb)
+        num("bestCellN", e.bestCellN)
+        num("bestCellSurplusDb", e.bestCellSurplusDb)
         str("trace", e.trace)
         return sb.toString()
     }
@@ -166,7 +178,12 @@ class SessionLog {
         val tiltUntrusted: Boolean? = null,
         val headingAccuracy: Int? = null,
         val gradientReliable: Boolean? = null,
-        val hotColdBaseM: Double? = null,
+        /** v5.1 долг: медиана «холодного» окна, дБм (бывшее hotColdBaseM). */
+        val hotColdPrevDb: Double? = null,
+        /** v5.3: замеров в клетке bestCell. */
+        val bestCellN: Int? = null,
+        /** v5.3: surplus bestCell над smoothedS, дБ. */
+        val bestCellSurplusDb: Double? = null,
     )
 
     /** Собрать запись пакета из сырых радио-полей и снапшота контекста. */
@@ -215,7 +232,9 @@ class SessionLog {
         tiltUntrusted = snap.tiltUntrusted,
         headingAccuracy = snap.headingAccuracy,
         gradientReliable = snap.gradientReliable,
-        hotColdBaseM = snap.hotColdBaseM,
+        hotColdPrevDb = snap.hotColdPrevDb,
+        bestCellN = snap.bestCellN,
+        bestCellSurplusDb = snap.bestCellSurplusDb,
     )
 
     companion object {

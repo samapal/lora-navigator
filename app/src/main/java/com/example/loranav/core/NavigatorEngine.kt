@@ -3297,6 +3297,22 @@ class NavigatorEngine {
                     hotColdStateForUi = hcState.name
                     hotColdDeltaForUi = hcDelta
 
+                    /* v5.3 §2: ШУМОВОЙ ПОЛ. Уровень ниже RSSI_EST_FLOOR_DBM
+                       (−140 дБм) — данные неинформативны: hotcold-кандидат
+                       (обе ветки APPROACH/RECEDE) не ведёт стрелку, градиент
+                       и пассив тоже (входы [debugSnapshot] гасятся ниже).
+                       ZONE_GUIDE остаётся активен — координатный источник
+                       по накопленным точкам журнала не зависит от уровня. */
+                    val belowNoiseFloor = smoothedRssi != null &&
+                        smoothedRssi < RSSI_EST_FLOOR_DBM
+                    if (belowNoiseFloor) {
+                        val sFloor = smoothedRssi!!
+                        blindNote = "СИГНАЛ НИЖЕ ШУМОВОГО ПОЛА (${"%.0f".format(sFloor)} дБм): " +
+                            "данные неинформативны — ведёт координатная зона (если есть)"
+                        hotColdArrowActive = false
+                        return null
+                    }
+
                     /* Saturation: the target is within a few metres — the diagram is
                        flat by physics, so the only useful action is to pivot in place
                        and look for the peak. Never advise "РОВНО — смените направление". */
@@ -3317,23 +3333,51 @@ class NavigatorEngine {
                             hotColdArrowActive = false
                             return null
                         }
-                        /* RECEDE + a bestCell further than 15 m: the grid says where the
-                           stronger signal was — walk back to it. */
+                        /* v5.3 §1/§3: RECEDE ведёт стрелку на bestCell ТОЛЬКО
+                           при подтверждённом развороте — тот же гейт, что в
+                           [RegimeArbiter.hotCold] (n ≥ 3, dist ≥ 8 м, клетка
+                           не старше 5 мин, surplus ≥ 6 дБ и подтверждение
+                           вторым источником: согласованный азимут зоны/лучей/
+                           градиента/пассива ЛИБО dist ≥ 30 м + surplus ≥ 10 дБ).
+                           Иначе стрелку держит regime-hold (yanтарное
+                           удержание), advice честно говорит «НЕ подтверждён». */
                         hcState == HotColdTracker.State.RECEDE -> {
-                            val brg = o?.let { ob ->
-                                best?.takeIf { best.distanceM(ob.lat, ob.lon) > BEST_CELL_MIN_DIST_M }?.let {
-                                    Geo.bearing(ob.lat, ob.lon, it.latCenter, it.lonCenter)
-                                }
-                            }
-                            if (brg != null) {
-                                blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — возврат к точке пика " +
-                                    "(~${"%.0f".format(best!!.distanceM(o!!.lat, o!!.lon))} м)"
+                            val ob = o
+                            val confirmed = if (ob != null && best != null &&
+                                best.n >= RegimeArbiter.RECEDE_CONFIRM_MIN_N &&
+                                best.distanceM(ob.lat, ob.lon) >= RegimeArbiter.RECEDE_CONFIRM_MIN_DIST_M &&
+                                nowMs - best.lastUpdatedMs <= RegimeArbiter.RECEDE_CONFIRM_MAX_CELL_AGE_MS &&
+                                smoothedRssi != null &&
+                                best.medianSdb - smoothedRssi >= RegimeArbiter.RECEDE_CONFIRM_SURPLUS_DB
+                            ) {
+                                val cellBrg = Geo.bearing(ob.lat, ob.lon, best.latCenter, best.lonCenter)
+                                val cellDist = best.distanceM(ob.lat, ob.lon)
+                                val surplus = best.medianSdb - smoothedRssi
+                                val corroborated = listOfNotNull(
+                                    spatialFix?.takeIf { spatialFix!!.informative && !spatialFix!!.bimodal }
+                                        ?.let { Geo.bearing(ob.lat, ob.lon, it.lat, it.lon) },
+                                    raySolution?.takeIf { rayFix.size() >= 3 &&
+                                        raySolution!!.sigmaMajorM <= 150.0 &&
+                                        raySolution!!.baseSpreadDeg >= 30.0 }?.let {
+                                        blindLocator.bearingToFix(ob.lat, ob.lon, it, true)
+                                    },
+                                    grad?.takeIf { it.reliable && !compassUntrusted }?.bearingDeg,
+                                    passiveBearingForArrow(),
+                                ).any { Geo.angularDistance(cellBrg, it) <= RegimeArbiter.RECEDE_CONFIRM_AGREE_DEG }
+                                val gridConfident = cellDist >= RegimeArbiter.RECEDE_CONFIRM_GRID_DIST_M &&
+                                    surplus >= RegimeArbiter.RECEDE_CONFIRM_GRID_SURPLUS_DB
+                                if (corroborated || gridConfident) cellBrg else null
+                            } else null
+                            if (confirmed != null) {
+                                val distM = best!!.distanceM(o!!.lat, o!!.lon)
+                                blindNote = "РАЗВОРОТ к пику ~${"%.0f".format(distM)} м (подтверждён зоной/градиентом)"
                                 blindArrowActive = true
                                 hotColdArrowActive = true
                                 lastRealBlindMs = nowMs
-                                return brg
+                                return confirmed
                             }
-                            blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — вернитесь по своему следу"
+                            blindNote = "ХОЛОДНЕЕ (${"%.1f".format(hcDelta)} дБ) — разворот НЕ подтверждён: " +
+                                "остановитесь, змейка ±2 м или СКАН 360°; стрелка держит последнее направление"
                             hotColdArrowActive = false
                             return null
                         }
@@ -3605,7 +3649,10 @@ class NavigatorEngine {
         rayCount = rayFix.size(),
         scanResult = scan.result,
         scanPhase = scan.phase.name,
-        gradient = gradient.estimate(calibration.sigmaR, nowMs),
+        /* v5.3 §2: шумовой пол — gradient не ведёт стрелку, если уровень
+           ниже RSSI_EST_FLOOR_DBM (данные неинформативны). */
+        gradient = gradient.estimate(calibration.sigmaR, nowMs)
+            .takeUnless { smoothedRssi != null && smoothedRssi < RSSI_EST_FLOOR_DBM },
         bestCell = hotColdTracker.bestCell(nowMs),
         /* v5.1 (§3.6): анти-флик — hotcold-кандидат стрелки глушится
            (hotColdState = null во входах), пока смена направления не
@@ -3613,7 +3660,10 @@ class NavigatorEngine {
            ЧИСТОЕ чтение гейта (allowed): серия двигается только тиком
            ([updateRegime] → observe). UI-плашка (hotColdStateForUi) и
            внутренние счётчики НЕ тронуты (правка 2). */
-        hotColdState = hotColdTracker.state.takeIf { hotColdFlipGate.allowed(it) },
+        hotColdState = hotColdTracker.state.takeIf {
+            hotColdFlipGate.allowed(it) &&
+                !(smoothedRssi != null && smoothedRssi < RSSI_EST_FLOOR_DBM)
+        },
         hotColdDeltaDb = hotColdTracker.deltaDb,
         linkWarn = linkWarn,
         linkLost = linkLost,
@@ -3629,12 +3679,18 @@ class NavigatorEngine {
         // их в чистом слое означало бы две реализации, которые разъедутся.
         beaconBearingDeg = beaconBearingForArrow(beacon.currentFix(nowMs), own, nowMs),
         manualScanBearingDeg = manualScanBearingForArrow(nowMs),
-        passiveBearingDeg = passiveBearingForArrow(),
+        /* v5.3 §2: шумовой пол. Уровень ниже RSSI_EST_FLOOR_DBM (−140 дБм):
+           RF-уровневые источники (gradient/passive/hotcold-вход) неинформативны
+           и НЕ ведут стрелку; координатные (zone/rays/beacon-gps/manual) —
+           живут. ZONE_GUIDE как режим целиком остаётся активен. */
+        passiveBearingDeg = passiveBearingForArrow()
+            .takeUnless { smoothedRssi != null && smoothedRssi < RSSI_EST_FLOOR_DBM },
         rayBearingDeg = raySolution?.takeIf { own != null }?.let {
             Geo.bearing(own!!.lat, own!!.lon, it.lat, it.lon)
         },
         raySigmaM = raySolution?.sigmaMajorM,
         zoneSigmaM = spatialFix?.sigmaM,
+        bestCellSurplusDb = hotColdTracker.bestCell(nowMs)?.let { it.medianSdb - (smoothedRssi ?: Double.NaN) },
     )
 
     /**
@@ -3835,8 +3891,12 @@ class NavigatorEngine {
             //    на ходьбу (полевой провал: застывший scan.result перекрывал
             //    живой градиент). Теневой клин по-прежнему вето.
             grad != null && grad.reliable && !linkLost -> {
+                /* v5.3 §2: шумовой пол — градиент не ведёт стрелку при
+                   уровне ниже RSSI_EST_FLOOR_DBM (legacy-путь, тот же гейт,
+                   что в [debugSnapshot]). */
+                val floorVetoed = smoothedRssi != null && smoothedRssi < RSSI_EST_FLOOR_DBM
                 val range = estM ?: dist ?: Double.MAX_VALUE
-                if (range <= GRADIENT_CONE_M) {
+                if (!floorVetoed && range <= GRADIENT_CONE_M) {
                     val w = wedgeBearing
                     if (w != null && Geo.angularDistance(grad.bearingDeg, w) < 90.0) {
                         return null
@@ -4190,11 +4250,24 @@ class NavigatorEngine {
                 "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять. " +
                 "поворот всем корпусом; между замерами сместитесь на 20–30 см вбок."
         } else when (blindPhase) {
-            BlindLocator.Phase.NEEDS_SCAN ->
-                "ПОИСК ПО СИГНАЛУ: направление ещё не определено. " +
-                    "Нажмите СКАН 360° — ведомый обход по секторам: замирайте на команде стрелки, " +
-                    "между замерами сместитесь на 20–30 см вбок. " +
-                    "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять."
+            /* v5.3 §3: при ЖИВОЙ стрелке (bearing != null — живой источник,
+               не удержание: [lastRealBlindMs] свеж) фраза «направление
+               ещё не определено» противоречит картинке на экране и не
+               печатается: blindPhase мог отстать от реального источника. */
+            BlindLocator.Phase.NEEDS_SCAN -> {
+                val liveArrow = bearing != null && !linkLost &&
+                    (nowMs() - lastRealBlindMs) <= 45_000L
+                if (liveArrow) {
+                    "ПОИСК ПО СИГНАЛУ: стрелка ведёт — держите направление по ней, " +
+                        "между замерами сместитесь на 20–30 см вбок. " +
+                        "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять."
+                } else {
+                    "ПОИСК ПО СИГНАЛУ: направление ещё не определено. " +
+                        "Нажмите СКАН 360° — ведомый обход по секторам: замирайте на команде стрелки, " +
+                        "между замерами сместитесь на 20–30 см вбок. " +
+                        "Держите телефон перед собой горизонтально (верхним торцом по направлению движения), антенна вертикально; хват не менять."
+                }
+            }
             BlindLocator.Phase.FOLLOW_BEARING ->
                 "ПОИСК ПО СИГНАЛУ: " + blindNote +
                     " Идите змейкой ±2 м по стрелке, сравнивая уровень после каждого шага. " +

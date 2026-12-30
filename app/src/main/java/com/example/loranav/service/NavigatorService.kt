@@ -37,7 +37,8 @@ import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
 import java.io.File
-import java.io.FileWriter
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1186,8 +1187,12 @@ class NavigatorService : Service() {
 
     // ── T1.6: JSONL-логгер сессии ──────────────────────────────────────────
 
-    /** Открытый файл текущей сессии (filesDir/logs/session-<ts>.jsonl). */
-    private var logFile: FileWriter? = null
+    /**
+     * Открытый файл текущей сессии (filesDir/logs/session-<ts>.jsonl).
+     * v5.1 долг: [java.io.Writer] поверх OutputStreamWriter с явной UTF-8
+     * (FileWriter кодировал платформенной дефолтной — кириллица ломалась).
+     */
+    private var logFile: java.io.Writer? = null
     private var logBytes = 0L
 
     /**
@@ -1208,7 +1213,10 @@ class NavigatorService : Service() {
             rotateSessionLogs(dir)
             val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
             val f = File(dir, "session-$ts.jsonl")
-            logFile = FileWriter(f, true)
+            // v5.1 долг: ЯВНАЯ UTF-8 — иначе кириллица в reject= (дефолтная
+            // кодировка FileWriter на части прошивок — ASCII/Latin-1)
+            // превращается в кракозябры в полевом логе.
+            logFile = OutputStreamWriter(f.outputStream(), StandardCharsets.UTF_8)
             logBytes = f.length()
         }.onFailure { Log.w(TAG, "sessionLog: старт не удался: ${it.message}") }
     }
@@ -1252,6 +1260,9 @@ class NavigatorService : Service() {
     /** Записать один пакет (строка JSONL). Буферизованно на Dispatchers.IO. */
     private fun logPacket(sample: com.example.loranav.core.MeshSample) {
         val now = System.currentTimeMillis()
+        // v5.3: bestCell снимается ОДИН раз — n и surplus обязаны описывать
+        // ту же клетку, что и остальная строка лога.
+        val best = engine.hotColdTracker.bestCell(now)
         val snap = SessionLog.Snapshot(
             headingDeg = engine.headingDeg,
             omegaDps = engine.logHeadingOmegaDps,
@@ -1273,7 +1284,14 @@ class NavigatorService : Service() {
             tiltUntrusted = engine.logTiltUntrusted,
             headingAccuracy = engine.logHeadingAccuracy,
             gradientReliable = engine.logGradientReliable,
-            hotColdBaseM = engine.logHotColdBaseM,
+            // v5.1 долг: поле называлось hotColdBaseM, но сюда всегда писался
+            // УРОВЕНЬ prevMedianDb в дБм — переименовано в hotColdPrevDb.
+            hotColdPrevDb = engine.logHotColdBaseM,
+            // v5.3: диагностика гейта подтверждённого разворота.
+            bestCellN = best?.n,
+            bestCellSurplusDb = best?.let { c ->
+                engine.state().rssiDb?.let { c.medianSdb - it }
+            },
         )
         val line = sessionLog.entry(
             nodeNum = sample.nodeNum.toLong(),
@@ -1316,9 +1334,25 @@ class NavigatorService : Service() {
     /** A7: момент последнего пуша UI из samples.collect — рейт-лимит коалесцирования. */
     private var lastSamplePushMs = 0L
 
+    /**
+     * v5.3 (ДОП-2): момент последнего ЛЮБОГО пакета выбранного узла из
+     * samples.collect — ключ троттлинга map-snapshot. НЕ engine.linkLost:
+     * resetForNode() (авто-сброс ниже) обнуляет rawSAtMs/linkLost → после
+     * авто-сброса интервал вернулся бы к 5 с и двухчасовой хвост остался бы.
+     * После авто-сброса пакетов нет вообще → lastAnyPacketMs стареет →
+     * троттлинг 30 с живёт.
+     */
+    @Volatile
+    private var lastAnyPacketMs = 0L
+
     private fun wireFlows() {
         scope.launch {
             link.samples.collect { sample ->
+                // ДОП-2: любой пакет выбранного узла обновляет якорь
+                // троттлинга map-snapshot (независимо от linkLost).
+                if (sample.nodeNum.toLong() == engine.selectedNode) {
+                    lastAnyPacketMs = System.currentTimeMillis()
+                }
                 engine.onSample(sample)
                 // T1.6: JSONL — только пакеты выбранного маяка; сырые поля
                 // пакета + снимок контекста движка. Пишется и при выключенном
@@ -1418,6 +1452,20 @@ class NavigatorService : Service() {
                    disconnect) автоматический: фаза скана перестаёт быть
                    RUNNING → следующий тик перезапускает петлю с 12 с. */
                 applyPingCadence(sel)
+                /* v5.3 (долг v5.1): АВТО-СБРОС сессии. CLOSE/FOUND при 300 с
+                   тишины — режим мертва (маяк либо ушёл, либо выключен): не
+                   держим пользователя в «ЦЕЛЬ РЯДОМ» без данных. Сброс =
+                   selectNode(null) + событие в лог. GPS и BLE НЕ трогаем
+                   (inвариант v5.3: они живут до onDestroy). */
+                if (sel != null &&
+                    !engine.scanRunningNow &&
+                    engine.logModeName in listOf("CLOSE", "FOUND") &&
+                    (engine.rssiAgeMs ?: 0L) > SESSION_AUTO_RESET_AGE_MS
+                ) {
+                    Log.w(TAG, "session: авто-сброс маяка $sel — ${engine.logModeName} при тишине >300 с")
+                    logSessionEvent("session-auto-reset", "mode=${engine.logModeName} ageMs=${engine.rssiAgeMs}")
+                    selectNode(null)
+                }
                 /* v5.3: GPS self-heal — if beacon selected and GPS subscription died
                    (e.g. provider toggle, FGS type downgrade), restart it. Rate-limited
                    via gpsSelfHealLogMs to avoid log spam. This was the root cause of
@@ -1630,6 +1678,12 @@ class NavigatorService : Service() {
     /** R7: рейт-лимит снимков картового модуля, мс. */
     private var lastMapSnapshotMs = 0L
 
+    /** v5.3: интервал map-snapshot при молчании эфира (linkLost / авто-сброс), мс. */
+    private val MAP_SNAPSHOT_IDLE_INTERVAL_MS = 30_000L
+
+    /** v5.3: авто-сброс маяка после 300 с тишины в CLOSE/FOUND. */
+    private val SESSION_AUTO_RESET_AGE_MS = 300_000L
+
     /**
      * R7: JSONL-снимок {t, plotApprox, ownPos+age, target, targetValid,
      * deltaFailStreak, regionSource}. Нативный аналог plotCenter = ownDisplay:
@@ -1639,7 +1693,14 @@ class NavigatorService : Service() {
      */
     private fun maybeLogMapSnapshot() {
         val now = System.currentTimeMillis()
-        if (now - lastMapSnapshotMs < 5_000L) return
+        /* v5.3 (ДОП-2): троттлинг 30 с при потере связи ИЛИ после авто-сброса
+           (пакетов нет — lastAnyPacketMs стареет дольше LINK_LOST_MS).
+           Ключ НЕ engine.linkLost: resetForNode() обнуляет linkLost сразу
+           после авто-сброса, и интервал вернулся бы к 5 с. */
+        val idle = engine.linkLost ||
+            (lastAnyPacketMs > 0L && now - lastAnyPacketMs > NavigatorEngine.LINK_LOST_MS)
+        val interval = if (idle) MAP_SNAPSHOT_IDLE_INTERVAL_MS else 5_000L
+        if (now - lastMapSnapshotMs < interval) return
         lastMapSnapshotMs = now
         val st = engine.state()
         val own = engine.ownDisplay
