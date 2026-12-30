@@ -1238,6 +1238,13 @@ class NavigatorEngine {
 
     /** Set the explicit arrow mode (HOT_COLD, SCAN_360, AUTO). */
     fun setArrowMode(mode: ArrowMode) {
+        /* v5.4 FIX 2.1: выход из SCAN_360 — оператор сменил режим стрелки,
+           а скан ещё RUNNING. Abort БЕЗ фантомного DONE-пеленга
+           (stopScan360/finish здесь запрещены); ручной результат не трогаем. */
+        if (mode != ArrowMode.SCAN_360 && scan.phase == Scan360.Phase.RUNNING) {
+            scan.abort("ОТМЕНА ОПЕРАТОРОМ")
+            scanPrompt = null
+        }
         arrowMode = mode
         // Reset hot/cold tracker on mode change
         hotColdTracker.reset()
@@ -3006,6 +3013,25 @@ class NavigatorEngine {
      */
     private fun publishBearing(raw: Double?, nowMs: Long, sourceOverride: String? = null) {
         if (scan.phase == Scan360.Phase.RUNNING) {
+            /* v5.4 FIX 1.1: явный SCAN_360 — стрелка НЕМЕДЛЕННО ведёт на
+               целевой сектор (scanPrompt.targetDeg): команда оператору,
+               публикация без EMA/slew и без гистерезиса источника.
+               lastValidFoundBearing* НЕ трогаем: сектор — команда оператору,
+               а не пеленг на маяк; FOUND-якорь скан не обновляет.
+               HOT_COLD/AUTO: прежний early-return ниже — без изменений. */
+            if (arrowMode == ArrowMode.SCAN_360) {
+                val tgt = scanPrompt?.targetDeg
+                if (tgt != null) {
+                    val prev = bearing
+                    bearing = tgt
+                    bearingSmooth = tgt
+                    bearingSmoothMs = nowMs
+                    bearingSource = "scan-target"
+                    sourceStreak = 0
+                    traceArrow(nowMs, "scan-target", prev, false)
+                }
+                return
+            }
             /* Hotfix 0.3: скан RUNNING больше НЕ пишет bearing.
                scanPrompt.targetDeg уходит в NavState.scanTargetBearingDeg
                (UI-кольцо секторов), но стрелка ведёт прежним источником.

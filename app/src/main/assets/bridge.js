@@ -145,6 +145,13 @@
 
   /* ── Arrow Mode and Layer Toggle functions ─────────────────────────────── */
   LN.setArrowMode = function(mode) {
+    /* v5.4 FIX 2.2: повторный клик по SCAN_360 (или клик, когда скан уже
+       идёт) — выход: переключаемся на HOT_COLD и НЕ шлём scan360Start.
+       Фактический выход подтверждается нативным scanPhase != RUNNING. */
+    if (mode === 'SCAN_360' && (LN._arrowMode === 'SCAN_360' || LN._scanRunning)) {
+      LN.setArrowMode('HOT_COLD');
+      return;
+    }
     cmd('arrowMode', mode);
     // Update button states
     var modes = ['modeHotCold', 'modeScan360', 'modeAuto'];
@@ -585,6 +592,15 @@
     LN._arrowHold = nav ? (nav.arrowHold || 'NONE') : LN._arrowHold;
     LN._holdAgeMs = nav ? (nav.holdAgeMs || 0) : LN._holdAgeMs;
     LN._ownFresh = nav ? (nav.ownFresh !== false) : LN._ownFresh;
+    /* v5.4 FIX 2.2: последнее известное состояние режима/скана — для
+       toggle-выхода из SCAN_360 в LN.setArrowMode. */
+    LN._arrowMode = (nav && nav.arrowMode) || LN._arrowMode;
+    LN._scanRunning = nav ? (nav.scanPhase === 'RUNNING') : LN._scanRunning;
+    /* v5.4 FIX 1.3: целевой угол скана для дуги компаса — тот же nav-ключ,
+       что и в подсказках ниже (nav.scanTargetBearing, см. tgtBrg);
+       null когда скан не RUNNING. */
+    LN._scanTargetDeg = (nav && nav.scanPhase === 'RUNNING' && nav.scanTargetBearing != null)
+      ? nav.scanTargetBearing : null;
     /* Статус линка — только при изменении: иначе он затирает сообщение
        «МАЯК: … — иду по пеленгу» каждую секунду (tick приходит часто). */
     if (s.connection && s.connection !== lastConn) {
@@ -730,6 +746,9 @@
     (function updateArrowHoldBadge() {
       var b = $('holdbadge');
       if (!b) return;
+      /* v5.4 FIX 1.3: во время скана бейдж удержания скрыт — стрелку ведёт
+         команда «ЗАМИРАЙТЕ на N°», удержание пеленга здесь бессмысленно. */
+      if (nav.scanPhase === 'RUNNING') { b.style.display = 'none'; return; }
       var hold = LN._arrowHold || 'NONE';
       var ageSec = Math.max(0, Math.round((LN._holdAgeMs || 0) / 1000));
       var msg = null, color = '#d9a13b';
