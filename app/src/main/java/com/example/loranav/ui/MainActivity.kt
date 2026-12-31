@@ -726,21 +726,16 @@ class MainActivity : AppCompatActivity() {
             intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE) ?: return
         val um = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
         if (um.hasPermission(device)) {
-            connectFirstUsbPort()
+            // v5.8 ч.2: БЕЗУСЛОВНЫЙ авто-коннект убран. Разрешение выдано —
+            // сообщаем оператору и подсвечиваем кнопку «Heltec (USB)»: подключение
+            // только по явной команде пользователя (решение внутри сервиса идёт
+            // через TransportPolicy: TOAST_AVAILABLE / ATOMIC_SWITCH).
+            toast("USB-пеленгатор подключён — нажмите «Heltec (USB)» для связи")
+            postToWeb("window.LN&&LN.onUsbAttached&&LN.onUsbAttached()")
         } else {
             val granted = service?.usbManager()?.requestPermission(device) ?: false
             if (!granted) toast("Разрешите доступ к USB-устройству")
         }
-    }
-
-    private fun connectFirstUsbPort() {
-        val ports = service?.usbManager()?.listPorts().orEmpty()
-        val port = ports.firstOrNull()
-        if (port == null) {
-            toast("USB-порт не найден")
-            return
-        }
-        service?.connectUsb(port.name)
     }
 
     private fun toast(msg: String) =

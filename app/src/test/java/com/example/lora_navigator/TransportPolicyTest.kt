@@ -1,0 +1,102 @@
+package com.example.lora_navigator
+
+import com.example.loranav.core.TransportPolicy
+import com.example.loranav.core.TransportPolicy.Action
+import com.example.loranav.core.TransportPolicy.Transport
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class TransportPolicyTest {
+
+    private fun decide(
+        statusConnected: Boolean,
+        lock: Transport? = null,
+        hardLock: Boolean = false,
+        retryCount: Int = 0,
+        otherAttached: Boolean = false,
+        otherEnumerated: Boolean = false,
+    ) = TransportPolicy.transportDecision(
+        statusConnected, lock, hardLock, retryCount, otherAttached, otherEnumerated,
+    )
+
+    @Test
+    fun `connected plus other attached proposes switch, never connects`() {
+        // Линк по BLE, USB воткнут → ТОЛЬКО предложение перейти на USB.
+        assertEquals(
+            Action.TOAST_AVAILABLE(Transport.USB),
+            decide(statusConnected = true, lock = Transport.BLE, otherAttached = true),
+        )
+        assertEquals(
+            Action.TOAST_AVAILABLE(Transport.BLE),
+            decide(statusConnected = true, lock = Transport.USB, otherAttached = true),
+        )
+    }
+
+    @Test
+    fun `connected without other attached does nothing`() {
+        assertEquals(
+            Action.NONE,
+            decide(statusConnected = true, lock = Transport.BLE, otherAttached = false),
+        )
+    }
+
+    @Test
+    fun `disconnected hard lock retry while enumerated and under limit`() {
+        // retry 0..2 → RETRY_SAME; hard-lock не даёт уводить на другой транспорт.
+        for (n in 0 until 3) {
+            assertEquals(
+                "retryCount=$n",
+                Action.RETRY_SAME,
+                decide(
+                    statusConnected = false, lock = Transport.USB,
+                    hardLock = true, retryCount = n,
+                    otherAttached = true, otherEnumerated = true,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `retry exhausted then NONE`() {
+        // retry исчерпан (== MAX) → NONE; оператор разберётся сам.
+        assertEquals(
+            Action.NONE,
+            decide(
+                statusConnected = false, lock = Transport.USB, hardLock = true,
+                retryCount = TransportPolicy.MAX_RETRY_SAME,
+                otherAttached = true, otherEnumerated = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `disconnected soft lock leaves operator alone`() {
+        assertEquals(
+            Action.NONE,
+            decide(
+                statusConnected = false, lock = Transport.BLE, hardLock = false,
+                otherAttached = true, otherEnumerated = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `no lock and other attached proposes available transport`() {
+        // Стартовая ситуация: лока нет, USB воткнут → предлагаем USB.
+        assertEquals(
+            Action.TOAST_AVAILABLE(Transport.USB),
+            decide(
+                statusConnected = false, lock = null,
+                otherAttached = true, otherEnumerated = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `nothing happening does nothing`() {
+        assertEquals(
+            Action.NONE,
+            decide(statusConnected = false, lock = null, otherAttached = false),
+        )
+    }
+}

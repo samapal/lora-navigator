@@ -37,6 +37,7 @@ import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
 import com.example.loranav.core.SpatialLocator
+import com.example.loranav.core.TransportPolicy
 import java.io.File
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
@@ -164,6 +165,16 @@ class NavigatorService : Service() {
     private val sessionLog = SessionLog()
     /** Active BLE/USB transport for packet and event telemetry. */
     private var sessionTransport: String? = null
+
+    /**
+     * v5.8 ч.2: политика взаимного исключения транспортов.
+     * manualLock — выбранный оператором транспорт; hardLock — подтверждён
+     * факт связи (link.ownNode != null); usbRetryCount — подряд неудачи
+     * retry того же транспорта (лимит TransportPolicy.MAX_RETRY_SAME).
+     */
+    private var manualLock: TransportPolicy.Transport? = null
+    private var hardLock: Boolean = false
+    private var usbRetryCount: Int = 0
 
     /**
      * Азимут: лёгкий поток на 10–20 Гц (стрелка компаса не дёргается), отдельно
@@ -305,6 +316,12 @@ class NavigatorService : Service() {
             var lastBondedKey: String? = null
             while (true) {
                 if (autoConnectStopped) return@launch
+                // v5.8 ч.2: оператор явно выбрал USB — автоподключение к BLE
+                // не навязываемся (взаимное исключение на уровне приложения).
+                if (manualLock == TransportPolicy.Transport.USB) {
+                    delay(5_000)
+                    continue
+                }
                 val status = link.status.value
                 val bondedNow = RadioTransports.bondedBle(this@NavigatorService).map { it.address }
                 if (com.example.loranav.BuildConfig.DEBUG) {
@@ -479,6 +496,10 @@ class NavigatorService : Service() {
     // ── Публичные команды (вызываются из Activity через binder) ─────────────
 
     fun connectBleByAddress(address: String) = runIo {
+        // v5.8 ч.2: soft-lock BLE — автоподключение bonded больше не уводит
+        // оператора на другой транспорт; hardLock ставится по link.ownNode.
+        manualLock = TransportPolicy.Transport.BLE
+        usbRetryCount = 0
         val (identity, provider) = RadioTransports.bleByAddress(address)
         link.connect(identity, provider, "BLE $address")
     }
@@ -516,21 +537,125 @@ class NavigatorService : Service() {
         }
     }
 
-    /** Список USB-портов пеленгатора (для кнопки «USB, если Bluetooth выключен»). */
+    /**
+     * Список USB-портов пеленгатора (кнопка «Heltec (USB)»). v5.8 ч.2:
+     * БЕЗУСЛОВНЫЙ авто-коннект убран — если линк жив, решение идёт через
+     * [TransportPolicy] (TOAST_AVAILABLE / ATOMIC_SWITCH), не коннект в лоб.
+     * Пустой список = предложение проверить OTG/разрешение (toast в Activity).
+     */
     fun listUsbPorts() {
         val ports = usb.listPorts()
         onUsbPorts?.invoke(ports.map { it.name })
-        if (ports.isNotEmpty()) connectUsb(ports.first().name)
+        if (ports.isEmpty()) return
+        val decision = TransportPolicy.transportDecision(
+            statusConnected = link.status.value is LinkManager.Status.Connected,
+            lock = manualLock,
+            hardLock = hardLock,
+            retryCount = usbRetryCount,
+            otherAttached = true,
+            otherEnumerated = true,
+        )
+        when (decision) {
+            is TransportPolicy.Action.TOAST_AVAILABLE -> toast(
+                "Второй транспорт доступен: «ПЕРЕЙТИ НА ${decision.transport.name}»",
+            )
+            is TransportPolicy.Action.ATOMIC_SWITCH ->
+                atomicSwitchTransport(TransportPolicy.Transport.USB, ports.first().name)
+            else -> connectUsb(ports.first().name)
+        }
     }
 
     fun connectUsb(portName: String) = runIo {
+        // v5.8 ч.2: soft-lock USB (hard-lock придёт по link.ownNode != null).
+        manualLock = TransportPolicy.Transport.USB
+        usbRetryCount = 0
         val (identity, provider) = RadioTransports.usbSerial(this@NavigatorService, portName)
         link.connect(identity, provider, "USB $portName")
     }
 
     fun disconnect() = runIo {
         autoConnectStopped = true
+        // v5.8 ч.2: ручной disconnect снимает оба лока — оператор разорвал связь,
+        // политика больше не считает транспорт «своим».
+        manualLock = null
+        hardLock = false
+        usbRetryCount = 0
         link.disconnect()
+    }
+
+    /**
+     * v5.8 ч.2: атомарный switch транспорта в ОДНОМ scope.launch на потоке
+     * движка: disconnect → ждём Disconnected (таймаут 2.5 с, но connect
+     * в ЛЮБОМ случае — на MIUI/Xiaomi disconnect+close идёт 1.5–2.5 с,
+     * TimeoutCancellationException оборвал бы switch) → connect(new).
+     * Лок ставится НЕ здесь, а коллектором link.status по факту Connected
+     * нового транспорта.
+     */
+    private fun atomicSwitchTransport(target: TransportPolicy.Transport, portName: String) {
+        pushUiState(connection = "ПЕРЕКЛЮЧЕНИЕ ТРАНСПОРТА…")
+        scope.launch {
+            runCatching {
+                link.disconnect()
+                withTimeoutOrNull(2_500) {
+                    link.status.first { it is LinkManager.Status.Disconnected }
+                }
+                when (target) {
+                    TransportPolicy.Transport.USB -> {
+                        val (identity, provider) =
+                            RadioTransports.usbSerial(this@NavigatorService, portName)
+                        link.connect(identity, provider, "USB $portName")
+                    }
+                    TransportPolicy.Transport.BLE -> {
+                        val address = findBondedRadio() ?: run {
+                            toast("BLE-станция не найдена в эфире")
+                            return@launch
+                        }
+                        val (identity, provider) = RadioTransports.bleByAddress(address)
+                        link.connect(identity, provider, "BLE $address")
+                    }
+                }
+            }.onFailure { toast("switch: ${it.message}") }
+        }
+    }
+
+    /**
+     * v5.8 ч.2: retry того же транспорта: до 3 попыток с задержкой 3 с,
+     * только при hardLock + второй транспорт проenumerated (решение из
+     * TransportPolicy.RETRY_SAME); по исчерпании — сброс счётчика.
+     */
+    private fun retrySameTransport() {
+        val target = manualLock ?: return
+        scope.launch {
+            while (usbRetryCount < TransportPolicy.MAX_RETRY_SAME) {
+                delay(3_000)
+                usbRetryCount++
+                if (link.status.value is LinkManager.Status.Connected) return@launch
+                when (target) {
+                    TransportPolicy.Transport.USB -> {
+                        val port = usb.listPorts().firstOrNull()?.name
+                        if (port == null) {
+                            // Порт пропал: retry исчерпан — сбрасываем счётчик.
+                            usbRetryCount = TransportPolicy.MAX_RETRY_SAME
+                            hardLock = false
+                            return@launch
+                        }
+                        val (identity, provider) =
+                            RadioTransports.usbSerial(this@NavigatorService, port)
+                        link.connect(identity, provider, "USB $port")
+                    }
+                    TransportPolicy.Transport.BLE -> {
+                        val address = findBondedRadio()
+                        if (address == null) {
+                            usbRetryCount = TransportPolicy.MAX_RETRY_SAME
+                            hardLock = false
+                            return@launch
+                        }
+                        val (identity, provider) = RadioTransports.bleByAddress(address)
+                        link.connect(identity, provider, "BLE $address")
+                    }
+                }
+            }
+        }
     }
 
     /* C3: публичные команды приходят из Activity (main-поток), а движок живёт
@@ -1420,6 +1545,32 @@ class NavigatorService : Service() {
                     "BLE" -> NavigatorEngine.RX_LATENCY_BLE_MS
                     "USB" -> NavigatorEngine.RX_LATENCY_USB_MS
                     else -> 0L
+                }
+                /* v5.8 ч.2: hard-lock — первый факт связи с узлом (ownNode != null)
+                   после Connected делает транспорт «своим»: автоподключение и
+                   второй транспорт не должны уводить оператора. Снимается в
+                   disconnect() и по исчерпании retry. Лок нового транспорта при
+                   атомарном switch ставится ЗДЕСЬ (по факту Connected), а не
+                   сразу после вызова connect(). */
+                when (st) {
+                    is LinkManager.Status.Connected -> {
+                        val connectedTransport = when {
+                            label?.startsWith("USB") == true -> TransportPolicy.Transport.USB
+                            label?.startsWith("BLE") == true -> TransportPolicy.Transport.BLE
+                            else -> manualLock
+                        }
+                        manualLock = connectedTransport
+                        usbRetryCount = 0
+                        if (link.ownNode.value != null) hardLock = true
+                    }
+                    is LinkManager.Status.Disconnected -> {
+                        // Линк умер: если был hard-lock на этот транспорт —
+                        // разрешаем RETRY_SAME (до 3 попыток с задержкой 3 с).
+                        if (hardLock && usbRetryCount < TransportPolicy.MAX_RETRY_SAME) {
+                            retrySameTransport()
+                        }
+                    }
+                    else -> Unit
                 }
                 /* G7: при переходе в Connected перезапускаем пинг-петлю выбранного
                    узла — она могла умереть при реконнекте: позиции не приходят,

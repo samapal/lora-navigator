@@ -506,7 +506,25 @@
       var msg = conn ? ('BLE не подключён — ' + conn) : 'BLE не подключён — нажмите BLE для поиска станции';
       if (info) { info.textContent = msg; info.style.color = ''; }
     }
+    /* v5.8 ч.2: подпись кнопки ВТОРОГО транспорта по факту Connected.
+       Линк по BLE → «ПЕРЕЙТИ НА USB»; по USB (connection «USB …») →
+       «ПЕРЕЙТИ НА BLE». Кнопка видна (см. display-снятие выше). */
+    if (ser) {
+      if (b && b.connected) {
+        ser.textContent = 'ПЕРЕЙТИ НА USB';
+      } else if (conn.indexOf('USB') === 0) {
+        ser.textContent = 'ПЕРЕЙТИ НА BLE';
+      } else {
+        ser.textContent = 'Heltec (USB)';
+      }
+    }
   }
+
+  /* v5.8 ч.2: авто-коннекта по attach больше нет — нативный код только
+     сообщает, что USB-пеленгатор на месте; подключаем по явной кнопке. */
+  LN.onUsbAttached = function () {
+    if (ser) { ser.textContent = 'ПЕРЕЙТИ НА USB'; LN.status('USB-пеленгатор на месте — нажмите «ПЕРЕЙТИ НА USB»'); }
+  };
 
   /* «ИСКАТЬ» (панель 01): показать живой онлайн-список.
      Нативный обработчик в lora-navigator.html вызывает pick(v) при непустом поле,
