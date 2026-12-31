@@ -37,10 +37,14 @@ class SpatialLocatorTest {
         val rnd = Random(seed)
         val out = mutableListOf<SpatialLog.Entry>()
         for (i in 0 until points) {
-            val ang = 2.0 * Math.PI * i / points
-            // Смещение цели в ENU → lat/lon точки замера.
-            val e = radiusM * kotlin.math.cos(ang)
-            val north = radiusM * kotlin.math.sin(ang)
+            // v2 contract: varying radius/lateral offset provides 2D track
+            // geometry and >= 12 dB dynamic range; pure rings are rejected.
+            val frac = if (points == 1) 0.0 else i.toDouble() / (points - 1)
+            val ang = 2.0 * Math.PI * 2.0 * frac
+            val r = radiusM * (0.25 + 0.75 * frac)
+            val lateralM = radiusM * 0.25 * 0.3 * kotlin.math.sin(2.0 * Math.PI * 1.3 * frac)
+            val e = r * kotlin.math.cos(ang) + lateralM
+            val north = r * kotlin.math.sin(ang)
             val lat = targetLat + north / 110540.0
             val lon = targetLon + e / (111320.0 * kotlin.math.cos(Math.toRadians(targetLat)))
             val d = max(Geo.distance(lat, lon, targetLat, targetLon), 1.0)
