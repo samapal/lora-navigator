@@ -956,7 +956,20 @@
       var b = $('beaconRejectBadge');
       if (!b) return;
       if (nav.beaconReject) {
-        b.textContent = 'КООРДИНАТЫ МАЯКА ОТКЛОНЕНЫ: ' + nav.beaconReject;
+        /* v5.6 WP-5: короткий текст бейджа — раньше печатался сырой
+           toString() всей позиции. Извлекаем source=/sats= регуляркой;
+           если не вышло — первые 60 символов с многоточием.
+           Display-only: движок и содержимое nav.beaconReject не трогаем. */
+        var rej = String(nav.beaconReject);
+        var srcM = rej.match(/source=(\w+)/);
+        var satsM = rej.match(/sats=(\d+)/);
+        if (srcM || satsM) {
+          b.textContent = 'КООРДИНАТЫ МАЯКА ОТКЛОНЕНЫ: source=' +
+            (srcM ? srcM[1] : '?') + ', sats=' + (satsM ? satsM[1] : '?');
+        } else {
+          b.textContent = 'КООРДИНАТЫ МАЯКА ОТКЛОНЕНЫ: ' +
+            (rej.length > 60 ? rej.substring(0, 60) + '…' : rej);
+        }
         b.style.display = 'block';
       } else {
         b.style.display = 'none';

@@ -1152,4 +1152,49 @@ class ZonedArbitrationTest {
         assertNull("неинформативная зона запрещает zone-near", d.bearing)
         assertEquals("none", d.source)
     }
-}
+
+    // ── v5.6 WP-2: NEAR-veto на курс против тесной зелёной зоны ─────────────
+
+    @Test
+    fun `near course veto hands guidance to zone-near against tight zone`() {
+        // Полевой кейс 30.12 20:07: NEAR_ZONE, зона к северу (σ = 20 м ≤ 50,
+        // dist = 25 м ≥ 10), курс 150° — расход с направлением на зону 150° > 90°.
+        // hotcold-approach отклоняется, стрелку ведёт резерв zone-near.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 20.0),
+                zoneSigmaM = 20.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                hotColdDeltaDb = 4.0,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 150.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertEquals("veto курса обязан отдать управление zone-near", "zone-near", d.source)
+        // Центр зоны к северу → азимут ≈ 0°, а НЕ курс 150°.
+        assertEquals(0.0, Geo.angularDistance(d.bearing!!, 0.0), 1.0)
+    }
+
+    @Test
+    fun `near course veto keeps hotcold-approach when course agrees with zone`() {
+        // Контроль: тот же APPROACH, но курс совпадает с направлением на зону
+        // (расхождение 20° ≤ 90°) — veto НЕ срабатывает, курс ведёт как прежде.
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 30.0),
+                zoneSigmaM = 30.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                hotColdDeltaDb = 4.0,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 20.0,
+            ),
+            regime = Regime.NEAR_ZONE,
+            nowMs = T0,
+        )
+        assertEquals("согласный курс не veto-ится", "hotcold-approach", d.source)
+        assertEquals(20.0, d.bearing!!, 1e-9)
+    }}

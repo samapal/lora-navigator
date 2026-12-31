@@ -36,6 +36,7 @@ import com.example.loranav.core.Geo
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
+import com.example.loranav.core.SpatialLocator
 import java.io.File
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
@@ -1466,6 +1467,21 @@ class NavigatorService : Service() {
                     logSessionEvent("session-auto-reset", "mode=${engine.logModeName} ageMs=${engine.rssiAgeMs}")
                     selectNode(null)
                 }
+                /* v5.7: independent GPS re-registration watchdog. A live
+                   subscription with no fix for >90 s is restarted, but a repeat
+                   within 60 s is suppressed. This deliberately does not depend
+                   on whether a beacon is selected. */
+                val nowMs = System.currentTimeMillis()
+                if (SpatialLocator.shouldReregisterGps(
+                        gpsStarted, engine.lastOwnFixMs, nowMs, lastReregMs
+                    )
+                ) {
+                    Log.w(TAG, "gps: re-register watchdog — last fix is stale")
+                    stopGps()
+                    startGps()
+                    lastReregMs = nowMs
+                    logSessionEvent("gps-reregister")
+                }
                 /* v5.3: GPS self-heal — if beacon selected and GPS subscription died
                    (e.g. provider toggle, FGS type downgrade), restart it. Rate-limited
                    via gpsSelfHealLogMs to avoid log spam. This was the root cause of
@@ -1738,6 +1754,9 @@ class NavigatorService : Service() {
     /** GPS-листENER уже зарегистрирован — повторные попытки не нужны. */
     private var gpsStarted = false
 
+    /** v5.7: last independent GPS re-registration, for the 60 s cooldown. */
+    private var lastReregMs = 0L
+
     /** v5.3: Rate-limit for GPS self-heal log in ticker (avoid spam). */
     @Volatile
     private var gpsSelfHealLogMs = 0L
@@ -1940,9 +1959,12 @@ class NavigatorService : Service() {
         GpsState.OK -> "GPS: фиксы приходят"
         GpsState.STALE_FIX -> {
             val ageS = (System.currentTimeMillis() - engine.lastOwnFixMs) / 1000
-            val acc = engine.own?.accuracyM?.let { "${"%.0f".format(it)} м" } ?: "—"
-            val ptsBlocked = if (engine.spatialLogSize == 0) " (точки не копятся: acc=$acc)" else ""
-            "GPS: фиксы устарели ${ageS} с — подписка жива? выйдите на открытое место$ptsBlocked"
+            val suffix = SpatialLocator.staleFixSuffix(
+                selected = engine.selectedNode != null,
+                accM = engine.own?.accuracyM,
+                points = engine.spatialLogSize,
+            )
+            "GPS: фиксы устарели $ageS с — подписка жива? выйдите на открытоe место$suffix"
         }
     }
 

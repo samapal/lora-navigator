@@ -140,6 +140,28 @@ object SpatialLocator {
     )
 
     /** Минимум точек журнала для оценки. */
+    /**
+     * Honest suffix for stale-fix diagnostics: explains why spatial points
+     * are not accumulating when the beacon is selected but accuracy is poor.
+     */
+    fun staleFixSuffix(selected: Boolean, accM: Float?, points: Int): String {
+        if (!selected) return " (маяк не выбран)"
+        if (points == 0 && accM != null && accM > 35) {
+            return " (точки не копятся: acc=${"%.0f".format(accM)} м)"
+        }
+        return ""
+    }
+
+    /** Independent GPS watchdog: restart only after a stale fix and cooldown. */
+    fun shouldReregisterGps(
+        gpsStarted: Boolean,
+        lastFixMs: Long,
+        nowMs: Long,
+        lastReregMs: Long,
+    ): Boolean = gpsStarted && lastFixMs > 0 &&
+        nowMs - lastFixMs > 90_000L && nowMs - lastReregMs > 60_000L
+
+    /** Минимум точок журнала для оценки. */
     const val MIN_POINTS = 20
 
     /** Минимальный разнос базы, м: меньше — оценка вырождена. */

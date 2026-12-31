@@ -1,9 +1,10 @@
 package com.example.lora_navigator
 
 import com.example.loranav.core.Geo
-import com.example.loranav.core.SpatialLog
 import com.example.loranav.core.SpatialLocator
+import com.example.loranav.core.SpatialLog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -87,6 +88,57 @@ class SpatialLocatorTest {
         assertNotNull(fix)
         val err = Geo.distance(fix!!.lat, fix.lon, targetLat, targetLon)
         assertTrue("ошибка при шуме 2 дБ: ${err} м", err <= 100.0)
+    }
+
+    @Test
+    fun staleFixSuffixExplainsUnselectedBeacon() {
+        assertEquals(
+            " (маяк не выбран)",
+            SpatialLocator.staleFixSuffix(selected = false, accM = 50f, points = 0),
+        )
+    }
+
+    @Test
+    fun staleFixSuffixExplainsPoorAccuracyBlockingPoints() {
+        assertEquals(
+            " (точки не копятся: acc=50 м)",
+            SpatialLocator.staleFixSuffix(selected = true, accM = 50f, points = 0),
+        )
+    }
+
+    @Test
+    fun staleFixSuffixIsEmptyForHealthyState() {
+        assertEquals("", SpatialLocator.staleFixSuffix(selected = true, accM = 20f, points = 0))
+        assertEquals("", SpatialLocator.staleFixSuffix(selected = true, accM = 50f, points = 1))
+        assertEquals("", SpatialLocator.staleFixSuffix(selected = true, accM = null, points = 0))
+    }
+
+    @Test
+    fun gpsWatchdogRestartsAfter154Seconds() {
+        val lastFix = 1_000_000L
+        val now = lastFix + 154_000L
+        assertTrue(
+            SpatialLocator.shouldReregisterGps(
+                gpsStarted = true,
+                lastFixMs = lastFix,
+                nowMs = now,
+                lastReregMs = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun gpsWatchdogCooldownSuppressesImmediateRepeat() {
+        val lastFix = 1_000_000L
+        val lastRereg = lastFix + 154_000L
+        assertFalse(
+            SpatialLocator.shouldReregisterGps(
+                gpsStarted = true,
+                lastFixMs = lastFix,
+                nowMs = lastRereg + 30_000L,
+                lastReregMs = lastRereg,
+            ),
+        )
     }
 
     /** Кольцо журнала вытесняет старые записи (T3.1: без децимации — прежнее поведение). */

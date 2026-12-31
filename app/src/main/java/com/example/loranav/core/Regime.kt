@@ -433,7 +433,40 @@ object RegimeArbiter {
         inputs.manualScanBearingDeg?.let {
             return ArrowDecision(bearing = it, source = "scan-manual", regime = Regime.NEAR_ZONE)
         }
-        hotCold(inputs)?.let { return it.copy(regime = Regime.NEAR_ZONE) }
+        /* v5.6 WP-2: NEAR-veto на курс против ТЕСНОЙ информативной зоны.
+           Полевой кейс 30.12 20:07 (разнос 171°): внутри NEAR_ZONE при обходе
+           тесной зелёной зоны кандидат hotcold-approach вёл стрелку по курсу
+           оператора, даже когда курс уводил В СТОРОНУ от центра зоны.
+           Если зона информативна и точна (σ ≤ 50 м), вектор own→центр не
+           вырожден (dist ≥ 10 м), а курс расходится с направлением на зону
+           более чем на 90° — APPROACH отклоняется (null), и управление
+           переходит к резерву zone-near (или удержанию), а не к курсу. */
+        val vetO = inputs.ownPair
+        val vetF = inputs.spatialFix
+        var nearCourseVetoed = false
+        if (inputs.zoneInformative && vetO != null && vetF != null) {
+            val vetSigma = inputs.zoneSigmaM
+            val vetDist = inputs.zoneDistM
+            val vetCourse = inputs.ownCourseDeg
+            if (vetSigma != null && vetSigma <= NEAR_VETO_ZONE_SIGMA_M &&
+                vetDist != null && vetDist >= ZONE_NEAR_MIN_DIST_M &&
+                vetCourse != null
+            ) {
+                val vetZoneBrg = Geo.bearing(vetO.first, vetO.second, vetF.lat, vetF.lon)
+                if (Geo.angularDistance(vetCourse, vetZoneBrg) > NEAR_VETO_COURSE_DIVERGENCE_DEG) {
+                    val hc = hotCold(inputs)
+                    if (hc != null && hc.source == "hotcold-approach") {
+                        // Veto rejects the APPROACH candidate: control
+                        // passes to the zone-near fallback below (or hold),
+                        // not to the operator course.
+                        nearCourseVetoed = true
+                    }
+                }
+            }
+        }
+        if (!nearCourseVetoed) {
+            hotCold(inputs)?.let { return it.copy(regime = Regime.NEAR_ZONE) }
+        }
         inputs.passiveBearingDeg?.let {
             return ArrowDecision(bearing = it, source = "passive", regime = Regime.NEAR_ZONE)
         }
@@ -601,6 +634,12 @@ object RegimeArbiter {
 
     /** v5.2 §2: дистанция, при которой «пустой центр» уже неvet-ится, м. */
     const val ZONE_NEAR_EMPTY_CENTER_DIST_M = 35.0
+
+    /** v5.6 WP-2: σ тесной зелёной зоны для NEAR-veto на курс, м. */
+    const val NEAR_VETO_ZONE_SIGMA_M = 50.0
+
+    /** v5.6 WP-2: угловой порог расхождения курса с направлением на зону, °. */
+    const val NEAR_VETO_COURSE_DIVERGENCE_DEG = 90.0
 
     // ── v5.3 §1: гейты ПОДТВЕРЖДЁННОГО RECEDE-разворота ──────────────────────
     //

@@ -1953,12 +1953,31 @@ class NavigatorEngine {
                pre-scan values so UI doesn't show last visited bin center
                as scan result. */
             val r = scan.result
-            if (r != null && r.gate == Scan360.Gate.LOW) {
-                bearing = preScanBearing
-                bearingSmooth = preScanBearing
-                bearingSource = preScanBearingSource
-                sourceStreak = 0
-                Log.w(TAG, "scan360: DONE LOW gate — reverted bearing to pre-scan state")
+            /* v5.6 WP-1: revert also when DONE is EXPLICITLY rejected by the
+               SCAN_360 gate (LOW gate ИЛИ shadowSuspect ИЛИ confidence ≤
+               SCAN_MIN_CONFIDENCE ИЛИ scanManualResultStale) — тот же набор,
+               что в ветке ArrowMode.SCAN_360 в [updateBlind]. Полевой дефект
+               v5.5: отклонённый φ не публиковался, но bearing оставался на
+               центре последнего visited-бина, а через 20 с REGIME_HOLD_TTL_MS
+               стрелка гасла в «НЕТ ПЕЛЕНГА» вместо возврата к до-скановому
+               пеленгу. Якорь lastValidArrowMs НЕ трогаем — таймеры не
+               стекаются (§3). */
+            if (r != null) {
+                val revertEstM = smoothedRssi?.let {
+                    if (it > RssiCalibration.SATURATION_DBM) null else calibration.distanceFrom(it)
+                }
+                val rejectedDone = r.gate == Scan360.Gate.LOW ||
+                    (arrowMode == ArrowMode.SCAN_360 && !compassUntrusted &&
+                        (r.shadowSuspect ||
+                            r.confidence <= BlindLocator.SCAN_MIN_CONFIDENCE ||
+                            scanManualResultStale(revertEstM)))
+                if (rejectedDone) {
+                    bearing = preScanBearing
+                    bearingSmooth = preScanBearing
+                    bearingSource = preScanBearingSource
+                    sourceStreak = 0
+                    Log.w(TAG, "scan360: DONE rejected — reverted bearing to pre-scan state")
+                }
             }
             // DONE → луч RayFix; стрелка из scanBearing появится в recompute.
             // Immediate arrow snap: bypass SOURCE_SWITCH_STREAK for first publish.
