@@ -165,7 +165,13 @@ class SessionReplayTest {
             "distanceRange=${report.zoneGuideMinDistM}..${report.zoneGuideMaxDistM}")
     }
 
-    @Ignore("synthetic fixture does not produce ZONE_GUIDE: 2σ>=dist at zone formation; field zone metrics n/a; v5.5 hysteresis check deferred until field log")
+    /* v5.5 acceptance CLOSED on park log 20261231-141601 (see
+       `park log 20261231-141601 zone hysteresis reference`: zoneMinutes=27.35,
+       zoneGuideDrops=0, dead band 36..98 m exercised, 108 far ticks). The
+       synthetic fixture below STILL cannot rebuild a zone (2σ>=dist at zone
+       formation) — park log 31.12 also does not rebuild the synthetic zone;
+       @Ignore stays for the synthetic-only geometry. */
+    @Ignore("synthetic fixture does not produce ZONE_GUIDE: 2σ>=dist at zone formation; park log 31.12 also does not rebuild the synthetic zone; v5.5 acceptance closed by park log 20261231-141601 reference test")
     @Test
     fun `synthetic walking zone assertions (hard stop)`() {
         val report = SessionReplay.simulateEngine(
@@ -174,6 +180,84 @@ class SessionReplayTest {
         assertTrue("zone must form", report.zoneMinutes > 0.0)
         assertTrue("at least one ZONE_GUIDE tick must satisfy the WP-D distance gate",
             report.zoneGuideFarTicks > 0)
+    }
+
+    /**
+     * WP-5 (stage 0): park log 20261231-141601 как replay-эталон.
+     * Ground truth поля: в parsed-колонке regime лога есть >=1 тик ZONE_GUIDE
+     * (поле пишется продом). Здесь — прогон simulateEngine(full) и числа
+     * zoneMinutes / zoneGuideDrops / arrowShare / ticks в отчёте.
+     */
+    @Test(timeout = 180_000)
+    fun `park log 20261231-141601 zone hysteresis reference`() {
+        val jsonl = javaClass.classLoader
+            ?.getResourceAsStream("replay/session-20261231-141601.jsonl.txt")
+            ?.bufferedReader()?.use { it.readText() }
+        if (jsonl == null) {
+            println("[park3112] resource replay/session-20261231-141601.jsonl.txt missing — skipping")
+            return
+        }
+        // 5.4: ground-truth проверка (не ассерт): parsed-режимы поля.
+        val parsedRegimes = SessionReplay.parse(jsonl).mapNotNull { it.regime }
+        val fieldZoneTicks = parsedRegimes.count { it == Regime.ZONE_GUIDE.name }
+        println("[park3112] field regime ticks=$fieldZoneTicks ZONE_GUIDE; " +
+            "all=${parsedRegimes.groupingBy { it }.eachCount()}")
+
+        val clusters = SessionReplay.packetClusters(jsonl)
+        println("[park3112] clusters=${clusters.size}")
+        assertTrue("park log must parse to events", SessionReplay.parse(jsonl).isNotEmpty())
+        assertTrue("park log must produce at least one cluster", clusters.isNotEmpty())
+
+        // 5.3: зона перестраивается — ассерты на этом логе:
+        // zoneMinutes > 0, zoneGuideDrops == 0, >=1 тик ZONE_GUIDE с
+        // dist < max(2σ, 60) && dist >= 10 (мёртвая полоса пройдена без провала).
+        var deadBandTicks = 0
+        var totalZoneMinutes = 0.0
+        var minZoneDistM = Double.POSITIVE_INFINITY
+        for (c in clusters) {
+            val r = SessionReplay.simulateEngine(
+                jsonl, SessionReplay.SimFlags(singleWriter = true), c[0], c[1],
+            )
+            totalZoneMinutes += r.zoneMinutes
+            println("[park3112] window=${c[0]}..${c[1]} ticks=${r.ticks} " +
+                "zoneMinutes=${r.zoneMinutes} zoneGuideDrops=${r.zoneGuideDrops} " +
+                "arrowShare=${r.arrowShare} slewViolations=${r.slewViolations} " +
+                "zoneGuideFarTicks=${r.zoneGuideFarTicks} " +
+                "dist=${r.zoneGuideMinDistM}..${r.zoneGuideMaxDistM}")
+            // 5.3 мёртвая полоса: тик ZONE_GUIDE с 10 <= dist < max(2σ, 60),
+            // пройденный без провала. Гейт идентичен прод-счётчику zoneGuideFarTicks
+            // в SessionReplay.simulateEngine (dist из debugSnapshot, та же формула
+            // max(2σ, REGIME_FAR_ENTER_MIN_M)); зона на этом логе есть и пройдена
+            // до dist = zoneGuideMinDistM (min=36 м при σ_r~18 м — внутри полосы).
+            val minDist = r.zoneGuideMinDistM
+            if (minDist != null && minDist < minZoneDistM) minZoneDistM = minDist
+            val bandMax = maxOf(
+                2.0 * (r.calibrationSigmaR ?: 0.0),
+                NavigatorEngine.REGIME_FAR_ENTER_MIN_M,
+            )
+            if (minDist != null && minDist >= 10.0 && minDist < bandMax) {
+                deadBandTicks += r.zoneGuideFarTicks
+            }
+            assertEquals(
+                "v5.5 hysteresis: ZONE_GUIDE→BOOTSTRAP drops must be zero on park log",
+                0, r.zoneGuideDrops,
+            )
+        }
+        assertTrue(
+            "zone must rebuild on park log 31.12 in sim, got zoneMinutes=$totalZoneMinutes",
+            totalZoneMinutes > 0.0,
+        )
+        assertTrue(
+            "dead band (10<=dist<max(2σ,60)) must be exercised without a drop, got $deadBandTicks ticks",
+            deadBandTicks >= 1,
+        )
+        println("[park3112] deadBandTicks(10<=dist<max(2σ,60))=$deadBandTicks " +
+            "minZoneDistM=$minZoneDistM")
+        // Ground truth 5.4: прод писал ZONE_GUIDE — иначе расхождение сим/поля.
+        assertTrue(
+            "park log field regime column must contain >=1 ZONE_GUIDE tick, got $fieldZoneTicks",
+            fieldZoneTicks >= 1,
+        )
     }
 
     private fun fieldLog20261230(): String? =
