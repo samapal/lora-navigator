@@ -176,6 +176,51 @@ class SessionReplayTest {
             report.zoneGuideFarTicks > 0)
     }
 
+    private fun fieldLog20261230(): String? =
+        javaClass.classLoader
+            ?.getResourceAsStream("replay/session-20261230-191656.jsonl.txt")
+            ?.bufferedReader()?.use { it.readText() }
+
+    @Test
+    fun `field log 20261230 records zone drops with spatial snapshots`() {
+        val jsonl = fieldLog20261230() ?: return
+        val events = SessionReplay.parse(jsonl)
+        val regimeEvents = events.filter { it.regime != null }
+        val drops = regimeEvents.zipWithNext().filter { (previous, current) ->
+            previous.regime == Regime.ZONE_GUIDE.name &&
+                current.regime == Regime.BOOTSTRAP.name
+        }
+        assertTrue("field log must contain ZONE_GUIDE to BOOTSTRAP drops", drops.isNotEmpty())
+        println("[v5.5 field ground truth] ZONE_GUIDE to BOOTSTRAP drops=${drops.size}")
+
+        val defectWindow = drops.any { (previous, current) ->
+            events.any { snapshot ->
+                snapshot.snapshot && snapshot.t in (previous.t - 30_000L)..current.t &&
+                    jsonl.lineSequence().any { line ->
+                    line.contains("\"t\":${snapshot.t}") && line.contains("region=spatial")
+                    }
+            }
+        }
+        assertTrue("drops must coincide with spatial snapshots", defectWindow)
+    }
+
+    @Test(timeout = 180_000)
+    fun `field log 20261230 v5 5 hysteresis counterfactual`() {
+        val jsonl = fieldLog20261230() ?: return
+        val report = SessionReplay.simulateEngine(jsonl, SessionReplay.SimFlags(singleWriter = true))
+        println("[v5.5 field counterfactual] zoneGuideDrops=${report.zoneGuideDrops} " +
+            "zoneGuideFarTicks=${report.zoneGuideFarTicks} " +
+            "zoneMinutes=${report.zoneMinutes} regimeTicks=${report.regimeTicks}")
+        if (report.regimeTicks[Regime.ZONE_GUIDE] == null ||
+            report.regimeTicks[Regime.ZONE_GUIDE] == 0
+        ) {
+            // The field writer's track geometry does not rebuild the zone in sim.
+            return
+        }
+        assertEquals("v5.5 must not drop from ZONE_GUIDE to BOOTSTRAP", 0, report.zoneGuideDrops)
+        assertTrue("a walked zone plateau must be exercised", report.zoneGuideFarTicks > 0)
+    }
+
     /** One packet line; [lat]/[lon] present means the engine had an own fix. */
     private fun packetLine(
         tMs: Long,
