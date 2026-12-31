@@ -1197,4 +1197,77 @@ class ZonedArbitrationTest {
         )
         assertEquals("согласный курс не veto-ится", "hotcold-approach", d.source)
         assertEquals(20.0, d.bearing!!, 1e-9)
-    }}
+    }
+
+    @Test
+    fun `bootstrap approach veto guides to tight zone when course points away`() {
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 20.0),
+                zoneSigmaM = 20.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 200.0,
+            ),
+            regime = Regime.BOOTSTRAP,
+            nowMs = T0,
+        )
+        assertEquals("zone-near", d.source)
+        assertEquals(0.0, Geo.angularDistance(d.bearing!!, 0.0), 1.0)
+    }
+
+    @Test
+    fun `bootstrap approach keeps course when it agrees with tight zone`() {
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 20.0),
+                zoneSigmaM = 20.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 30.0,
+            ),
+            regime = Regime.BOOTSTRAP,
+            nowMs = T0,
+        )
+        assertEquals("hotcold-approach", d.source)
+        assertEquals(30.0, d.bearing!!, 1e-9)
+    }
+
+    @Test
+    fun `bootstrap approach veto does not apply to uninformative zone`() {
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 25.0, sigmaM = 20.0, informative = false),
+                zoneSigmaM = 20.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 200.0,
+            ),
+            regime = Regime.BOOTSTRAP,
+            nowMs = T0,
+        )
+        assertEquals("hotcold-approach", d.source)
+        assertEquals(200.0, d.bearing!!, 1e-9)
+    }
+
+    @Test
+    fun `bootstrap approach veto does not apply beyond tight zone distance`() {
+        val d = RegimeArbiter.decideArrow(
+            inputs = own().copy(
+                fastS = -70.0,
+                spatialFix = zone(distM = 60.0, sigmaM = 20.0),
+                zoneSigmaM = 20.0,
+                hotColdState = HotColdTracker.State.APPROACH,
+                ownSpeedMps = 1.2,
+                ownCourseDeg = 200.0,
+            ),
+            regime = Regime.BOOTSTRAP,
+            nowMs = T0,
+        )
+        assertEquals("hotcold-approach", d.source)
+        assertEquals(200.0, d.bearing!!, 1e-9)
+    }
+}

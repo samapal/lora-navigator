@@ -433,37 +433,14 @@ object RegimeArbiter {
         inputs.manualScanBearingDeg?.let {
             return ArrowDecision(bearing = it, source = "scan-manual", regime = Regime.NEAR_ZONE)
         }
-        /* v5.6 WP-2: NEAR-veto на курс против ТЕСНОЙ информативной зоны.
-           Полевой кейс 30.12 20:07 (разнос 171°): внутри NEAR_ZONE при обходе
-           тесной зелёной зоны кандидат hotcold-approach вёл стрелку по курсу
-           оператора, даже когда курс уводил В СТОРОНУ от центра зоны.
-           Если зона информативна и точна (σ ≤ 50 м), вектор own→центр не
-           вырожден (dist ≥ 10 м), а курс расходится с направлением на зону
-           более чем на 90° — APPROACH отклоняется (null), и управление
-           переходит к резерву zone-near (или удержанию), а не к курсу. */
-        val vetO = inputs.ownPair
-        val vetF = inputs.spatialFix
-        var nearCourseVetoed = false
-        if (inputs.zoneInformative && vetO != null && vetF != null) {
-            val vetSigma = inputs.zoneSigmaM
-            val vetDist = inputs.zoneDistM
-            val vetCourse = inputs.ownCourseDeg
-            if (vetSigma != null && vetSigma <= NEAR_VETO_ZONE_SIGMA_M &&
-                vetDist != null && vetDist >= ZONE_NEAR_MIN_DIST_M &&
-                vetCourse != null
-            ) {
-                val vetZoneBrg = Geo.bearing(vetO.first, vetO.second, vetF.lat, vetF.lon)
-                if (Geo.angularDistance(vetCourse, vetZoneBrg) > NEAR_VETO_COURSE_DIVERGENCE_DEG) {
-                    val hc = hotCold(inputs)
-                    if (hc != null && hc.source == "hotcold-approach") {
-                        // Veto rejects the APPROACH candidate: control
-                        // passes to the zone-near fallback below (or hold),
-                        // not to the operator course.
-                        nearCourseVetoed = true
-                    }
-                }
-            }
-        }
+        val vetCourse = inputs.ownCourseDeg
+        val vetDist = inputs.zoneDistM
+        val vetSigma = inputs.zoneSigmaM
+        val nearCourseVetoed = vetCourse != null && vetDist != null && vetSigma != null &&
+            vetSigma <= NEAR_VETO_ZONE_SIGMA_M && vetDist >= ZONE_NEAR_MIN_DIST_M &&
+            vetDist <= maxOf(1.5 * vetSigma, NavigatorEngine.REGIME_NEAR_ENTER_MIN_M) &&
+            Geo.angularDistance(vetCourse, tightZoneBearing(inputs) ?: vetCourse) >
+                NEAR_VETO_COURSE_DIVERGENCE_DEG
         if (!nearCourseVetoed) {
             hotCold(inputs)?.let { return it.copy(regime = Regime.NEAR_ZONE) }
         }
@@ -480,23 +457,8 @@ object RegimeArbiter {
            3. σ ≤ max(20 м, 0.5·dist) — защита от фантомов;
            4. нет признаков «пустого центра»: fastS == null || fastS ≥ −72 дБм
               ИЛИ dist ≥ 35 м. */
-        val znDist = inputs.zoneDistM
-        val znSigma = inputs.zoneSigmaM
-        val znFastS = inputs.fastS
-        if (inputs.zoneInformative && znDist != null && znDist >= ZONE_NEAR_MIN_DIST_M &&
-            znSigma != null && znSigma <= maxOf(ZONE_NEAR_SIGMA_FLOOR_M, ZONE_NEAR_SIGMA_RATIO * znDist) &&
-            ((znFastS == null || znFastS >= ZONE_NEAR_EMPTY_CENTER_DBM) ||
-                znDist >= ZONE_NEAR_EMPTY_CENTER_DIST_M)
-        ) {
-            val znO = inputs.ownPair
-            val znF = inputs.spatialFix
-            if (znO != null && znF != null) {
-                return ArrowDecision(
-                    bearing = Geo.bearing(znO.first, znO.second, znF.lat, znF.lon),
-                    source = "zone-near",
-                    regime = Regime.NEAR_ZONE,
-                )
-            }
+        tightZoneBearing(inputs)?.let {
+            return ArrowDecision(bearing = it, source = "zone-near", regime = Regime.NEAR_ZONE)
         }
         // Условия не выполнены — штатный hold/null (безусловное удержание
         // spatialFix в NEAR_ZONE запрещено).
@@ -508,6 +470,20 @@ object RegimeArbiter {
      * градиент (reliable, база ≥ 25 м, estM ≤ 250 м) → hold. Лучи и пассив
      * не ведут: базы для геометрии ещё нет.
      */
+    /** v5.2 §2: центр близной зоны, когда все четыре gates pass. */
+    private fun tightZoneBearing(inputs: ArrowInputs): Double? {
+        val dist = inputs.zoneDistM ?: return null
+        val sigma = inputs.zoneSigmaM ?: return null
+        val own = inputs.ownPair ?: return null
+        val fix = inputs.spatialFix ?: return null
+        if (!inputs.zoneInformative || dist < ZONE_NEAR_MIN_DIST_M ||
+            sigma > maxOf(ZONE_NEAR_SIGMA_FLOOR_M, ZONE_NEAR_SIGMA_RATIO * dist) ||
+            !((inputs.fastS == null || inputs.fastS >= ZONE_NEAR_EMPTY_CENTER_DBM) ||
+                dist >= ZONE_NEAR_EMPTY_CENTER_DIST_M)
+        ) return null
+        return Geo.bearing(own.first, own.second, fix.lat, fix.lon)
+    }
+
     private fun bootstrap(inputs: ArrowInputs): ArrowDecision {
         inputs.manualScanBearingDeg?.let {
             return ArrowDecision(bearing = it, source = "scan-manual", regime = Regime.BOOTSTRAP)
@@ -586,6 +562,22 @@ object RegimeArbiter {
                 if (inputs.speed <= APPROACH_MIN_SPEED_MPS) return null
                 if (inputs.compassUntrusted || inputs.headingSilent) return null
                 val course = inputs.ownCourseDeg ?: return null
+                val zoneBearing = tightZoneBearing(inputs)
+                val tightZoneDistanceOk = inputs.zoneDistM?.let {
+                    it <= maxOf(1.5 * (inputs.zoneSigmaM ?: 0.0),
+                        NavigatorEngine.REGIME_NEAR_ENTER_MIN_M)
+                } == true
+                if (zoneBearing != null && tightZoneDistanceOk &&
+                    Geo.angularDistance(course, zoneBearing) > NEAR_VETO_COURSE_DIVERGENCE_DEG
+                ) {
+                    return ArrowDecision(
+                        bearing = zoneBearing,
+                        source = "zone-near",
+                        regime = Regime.BOOTSTRAP,
+                        advice = "уровель растёт, но курс уводит от зоны " +
+            "(разнос ${"%.0f".format(Geo.angularDistance(course, zoneBearing))}°) — держите стрелку на зону",
+                    )
+                }
                 return ArrowDecision(
                     bearing = course,
                     source = "hotcold-approach",
