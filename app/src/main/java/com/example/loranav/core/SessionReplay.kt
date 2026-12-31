@@ -118,6 +118,47 @@ object SessionReplay {
          * стрелки внутри активного окна — для отчёта §4 и таксономии v5.3.
          */
         val bearingSeries: List<BearingPoint> = emptyList(),
+        /** Packet-oriented series retained for the existing slew metric. */
+        val packetBearingSeries: List<BearingPoint> = emptyList(),
+        /**
+         * v5.6 WP-3: инвариант «стрелка не выпадает из зоны» — число переходов
+         * режима ZONE_GUIDE → BOOTSTRAP при АКТИВНОЙ информативной зоне
+         * (zoneInformative == true && ownFresh == true на момент перехода).
+         * Ровно этот дефект зафиксирован в поле 30.12 (зона была, own был —
+         * режим всё равно падал в BOOTSTRAP и стрелка гасла).
+         */
+        val zoneGuideDrops: Int = 0,
+        /** WP-0 spatial-fix snapshot by zero-based packet index. */
+        val spatialFixByPacket: Map<Int, com.example.loranav.core.SpatialLocator.Fix?> = emptyMap(),
+        /** WP-0: active ticks per regime, including null-bearing ticks. */
+        val tickBearingSeries: List<TickBearingPoint> = emptyList(),
+        /** WP-0: число активних тиков по режим; null-bearing тики включявы. */
+        val regimeTicks: Map<Regime, Int> = emptyMap(),
+        /** WP-0: число активnih тиков с non-null bearing. */
+        val regimeBearingTicks: Map<Regime, Int> = emptyMap(),
+        /** WP-0: топ decision.source per regime; empty for legacy replay. */
+        val regimeDecisionSources: Map<Regime, List<Pair<String, Int>>> = emptyMap(),
+        /** WP-0: active ZONE_GUIDE ticks with null bearing. */
+        val zoneGuideNullBearingTicks: Int = 0,
+        /** WP-A: active bearing series size, including null-bearing points. */
+        val bearingSeriesSize: Int = 0,
+        /** Number of active ticks, including null-bearing points. */
+        val activeTickCount: Int = 0,
+        /** WP-0: minutes in ZONE_GUIDE during the active window. */
+        val zoneMinutes: Double = 0.0,
+        /** WP-A: counts and calibration used by the replay diagnostics. */
+        val eventCount: Int = 0,
+        val packetCount: Int = 0,
+        val snapshotCount: Int = 0,
+        val calibrationSigmaR: Double? = null,
+        val calibrationN: Double? = null,
+        val fittedN: Double? = null,
+        val firstInformativeRatio: Double? = null,
+        val zoneGuideFarTicks: Int = 0,
+        val zoneGuideMinDistM: Double? = null,
+        val zoneGuideMaxDistM: Double? = null,
+        /** WP-B: one row per beacon packet, captured after the packet tick. */
+        val packetDiagnostics: List<PacketDiagnostic> = emptyList(),
     )
 
     /**
@@ -125,7 +166,25 @@ object SessionReplay {
      * [t] — сим-время, [bearing] — опубликованный азимут, [source] — источник
      * (null — движок источника не сообщил).
      */
-    data class BearingPoint(val t: Long, val bearing: Double, val source: String?)
+    data class BearingPoint(val t: Long, val bearing: Double?, val source: String?)
+
+    /** WP-0 tick sample; bearing is nullable by design. */
+    data class TickBearingPoint(val t: Long, val bearing: Double?, val source: String?)
+
+    /** WP-B: spatial/regime inputs at one usable beacon packet. */
+    data class PacketDiagnostic(
+        val index: Int,
+        val t: Long,
+        val distM: Double?,
+        val sigmaM: Double?,
+        val informative: Boolean,
+        val bimodal: Boolean,
+        val zoneOk: Boolean,
+        val ownFresh: Boolean,
+        val fastS: Double?,
+        val regime: Regime,
+        val decisionSource: String?,
+    )
 
     /**
      * v5.3 §1: разбор сессии на кластеры активности маяка.
@@ -341,6 +400,8 @@ object SessionReplay {
         val hotCold: String? = null,
         val reject: String? = null,
         val burst: String? = null,
+        /** v5.6 WP-3: поле "regime" пакетной строки (BOOTSTRAP/ZONE_GUIDE/…). */
+        val regime: String? = null,
         // ── map-snapshot fields ──
         val ownLat: Double? = null,
         val ownLon: Double? = null,
@@ -417,6 +478,7 @@ object SessionReplay {
         hotCold = readString(line, "hotCold"),
         reject = readString(line, "reject"),
         burst = readString(line, "burst"),
+        regime = readString(line, "regime"),
     )
 
     /**
@@ -1078,12 +1140,34 @@ object SessionReplay {
                 ticks = 0,
             )
         }
+        val clusterPackets = events.filter {
+            !it.eventRecord && it.t >= clusterLo && it.t <= clusterHi
+        }
+        if (clusterPackets.isEmpty()) {
+            return EngineReport(
+                flags = flags,
+                slewViolations = 0,
+                flipFlops = 0,
+                nullOscillation = 0,
+                arrowShare = null,
+                activeWindowMs = 0L,
+                ticks = 0,
+            )
+        }
+        val firstPacketMs = clusterPackets.first().t
+        val lastPacketMs = clusterPackets.last().t
         val windowEndMs = clusterHi + ACTIVE_WINDOW_TAIL_MS
-        val simEvents = events.filter { it.t in clusterLo..windowEndMs }
+        val simEvents = events.filter { it.t >= clusterLo && it.t <= windowEndMs }
 
         var lastEventMs: Long? = null
-        var firstPacketMs: Long? = null
-        var lastPacketMs: Long? = null
+        var lastSnapshotOwn: Triple<Double, Double, Long>? = null
+        var lastBeacon: Pair<Double, Double>? = null
+        for (candidate in simEvents) {
+            if (candidate.snapshot && candidate.targetLat != null && candidate.targetLon != null) {
+                lastBeacon = candidate.targetLat to candidate.targetLon
+                break
+            }
+        }
         var ticks = 0
         /* v5.3 perf-диагностика: сколько раз реально прошёл рейт-лимит
            (SPATIAL_FIX_INTERVAL_MS) — сверяется с часами симуляции. */
@@ -1102,11 +1186,30 @@ object SessionReplay {
         var arrowTicks = 0
         var activeTicks = 0
 
+        /* v5.6 WP-3: счётчик инварианта zoneGuideDrops — переход ZONE_GUIDE →
+           BOOTSTRAP при активной информативной зоне (см. EngineReport). */
+        var zoneGuideDrops = 0
+        var prevRegimeForDrop = engine.currentRegime
+        val regimeTicks = HashMap<Regime, Int>()
+        val regimeBearingTicks = HashMap<Regime, Int>()
+        val regimeSources = HashMap<Regime, HashMap<String, Int>>()
+        var zoneGuideNullBearingTicks = 0
+        var zoneSpanMs = 0L
+        var zoneLastMs: Long? = null
+        var zoneGuideFarTicks = 0
+        var zoneGuideMinDistM = Double.POSITIVE_INFINITY
+        var zoneGuideMaxDistM = Double.NEGATIVE_INFINITY
+        val tickBearingSeries = ArrayList<TickBearingPoint>(2048)
+        val spatialFixByPacket = HashMap<Int, com.example.loranav.core.SpatialLocator.Fix?>()
+        val packetDiagnostics = ArrayList<PacketDiagnostic>()
+        var packetIndex = -1
+        var lastTickMs: Long? = null
+
         var lastBearing: Double? = null
         var lastBearingMs: Long? = null
         /* v5.2.1 §4: серия вывода стрелки для отчёта (только в активном
            окне, только non-null). */
-        val bearingSeries = ArrayList<BearingPoint>(2048)
+        val packetBearingSeries = ArrayList<BearingPoint>(2048)
 
         // flip-flop state machine
         var lastTurnMs: Long? = null
@@ -1116,9 +1219,53 @@ object SessionReplay {
         var lastNonNullMs: Long? = null
 
         fun tick(nowMs: Long) {
-            if (nowMs <= 0L) return
+            if (nowMs <= 0L || (lastTickMs != null && nowMs <= lastTickMs!!)) return
+            lastTickMs = nowMs
             engine.debugTick(nowMs)
             ticks++
+            /* v5.6 WP-3: фиксируем переход ZONE_GUIDE → BOOTSTRAP только при
+               активной информативной зоне: spatialFix информативен и own свеж.
+               Без этих условий штатный выход зоны по геометрии (own протух)
+               считался бы «дропом» и инвариант был бы недостижим. */
+            val regimeNow = engine.currentRegime
+            if (prevRegimeForDrop == Regime.ZONE_GUIDE && regimeNow == Regime.BOOTSTRAP) {
+                val snap = engine.debugSnapshot(nowMs)
+                if (snap.zoneInformative && snap.ownFresh) zoneGuideDrops++
+            }
+            prevRegimeForDrop = regimeNow
+            val b = engine.state().bearingDeg
+            val inActive = nowMs >= firstPacketMs && nowMs <= lastPacketMs
+            tickBearingSeries += TickBearingPoint(nowMs, b, engine.bearingSourceDebug)
+            if (inActive) {
+                regimeTicks[regimeNow] = (regimeTicks[regimeNow] ?: 0) + 1
+                val source = engine.bearingSourceDebug ?: "none"
+                val sources = regimeSources.getOrPut(regimeNow) { HashMap<String, Int>() }
+                sources[source] = (sources[source] ?: 0) + 1
+                if (b != null) {
+                    regimeBearingTicks[regimeNow] =
+                        (regimeBearingTicks[regimeNow] ?: 0) + 1
+                } else if (regimeNow == Regime.ZONE_GUIDE) {
+                    zoneGuideNullBearingTicks++
+                }
+                if (regimeNow == Regime.ZONE_GUIDE) {
+                    val inputs = engine.debugSnapshot(nowMs)
+                    val dist = inputs.zoneDistM
+                    val sigma = inputs.spatialFix?.sigmaM ?: 0.0
+                    if (dist != null && dist >= 10.0 &&
+        dist < kotlin.math.max(2.0 * sigma, NavigatorEngine.REGIME_FAR_ENTER_MIN_M)
+    ) {
+        zoneGuideFarTicks++
+        zoneGuideMinDistM = if (dist < zoneGuideMinDistM) dist else zoneGuideMinDistM
+        zoneGuideMaxDistM = if (dist > zoneGuideMaxDistM) dist else zoneGuideMaxDistM
+    }
+                    val lastZone = zoneLastMs
+                    zoneSpanMs += if (lastZone == null) 1_000L else
+                (nowMs - lastZone).coerceAtLeast(1_000L)
+                    zoneLastMs = nowMs
+                } else {
+                    zoneLastMs = null
+                }
+            }
             val prevSpatial = lastSpatialTickMs
             if (prevSpatial < 0L ||
                 nowMs - prevSpatial >= NavigatorEngine.SPATIAL_FIX_INTERVAL_MS
@@ -1126,10 +1273,6 @@ object SessionReplay {
                 lastSpatialTickMs = nowMs
                 spatialRecomputes++
             }
-            val b = engine.state().bearingDeg
-            val fp = firstPacketMs
-            val lp = lastPacketMs
-            val inActive = fp != null && lp != null && nowMs >= fp && nowMs <= lp
             if (inActive) {
                 activeTicks++
                 if (b != null) {
@@ -1157,7 +1300,6 @@ object SessionReplay {
                         }
                     }
                     lastNonNullMs = nowMs
-                    bearingSeries += BearingPoint(nowMs, b, engine.bearingSourceDebug)
                 } else {
                     if (lastNonNullMs != null && nowMs - lastNonNullMs < 5_000L) {
                         nullOscillation++
@@ -1169,16 +1311,11 @@ object SessionReplay {
         }
 
         fun advanceTo(targetMs: Long) {
-            val from = lastEventMs
-            if (from == null) {
-                lastEventMs = targetMs
-                return
-            }
+            val from = lastEventMs ?: return
             val gap = targetMs - from
+            if (gap <= 0L) return
             if (gap > ADAPTIVE_GAP_MS) {
-                /* Длинная пауза (поездка/стоянка между эпизодами): один тик на
-                   величину gap, а не тысячи секунд по одному. */
-                tick(from + gap)
+                tick(targetMs)
             } else {
                 var t = from + 1_000L
                 while (t < targetMs) {
@@ -1189,16 +1326,29 @@ object SessionReplay {
             lastEventMs = targetMs
         }
 
-        for (ev in simEvents) {
-            advanceTo(ev.t)
+        val eventCount = simEvents.size
+        val packetCount = simEvents.count { !it.eventRecord }
+        val snapshotCount = simEvents.count { it.snapshot }
+        var firstInformativeRatio: Double? = null
+        for ((index, ev) in simEvents.withIndex()) {
+            val sameTimestampAsPrevious = index > 0 && simEvents[index - 1].t == ev.t
+            if (!sameTimestampAsPrevious) {
+                if (lastEventMs == null) {
+                    lastEventMs = ev.t
+                } else {
+                    advanceTo(ev.t)
+                }
+            }
             /* v5.3: стрелки/arrow-trace-строки (bearing/bearingSource в полях
                записи) — ВЫВОД движка, не вход: как состояние не кормим и
                тик не материализуем; только сдвигаем часовой якорь. */
-            if (ev.event != null) {
-                lastEventMs = ev.t
-                continue
-            }
             if (ev.snapshot) {
+                engine.setDebugNowMs(ev.t)
+                val targetLat = ev.targetLat
+                val targetLon = ev.targetLon
+                if (targetLat != null && targetLon != null) {
+                    lastBeacon = targetLat to targetLon
+                }
                 /* v5.3: протухший own (age > 45 с) в onOwnFix НЕ подаётся —
                    движок отбросил бы его ownFresh-гейтом; тики не тратим.
                    age == null (в срезе нет поля) — подаём как прежде. */
@@ -1207,19 +1357,34 @@ object SessionReplay {
                 val oLat = ev.ownLat
                 val oLon = ev.ownLon
                 if (freshEnough && oLat != null && oLon != null) {
+                    val previous = lastSnapshotOwn
+                    val speed = previous?.let { (lat, lon, t) ->
+        val dt = ((ev.t - t) / 1000.0).coerceAtLeast(0.0)
+        if (dt > 0.0) {
+            (Geo.distance(lat, lon, oLat, oLon) / dt).coerceIn(0.0, 3.0)
+        } else 0.0
+    } ?: 0.0
+                    val course = previous?.let { (lat, lon, _) ->
+        if (speed >= 0.5 && Geo.distance(lat, lon, oLat, oLon) >= 5.0) {
+            Geo.bearing(lat, lon, oLat, oLon)
+        } else null
+    }
                     engine.onOwnFix(
-                        OwnFix(
-                            lat = oLat,
-                            lon = oLon,
-                            accuracyM = 10.0f,
-                            speedMps = 0.0f,
-                            tsMs = ev.t,
-                        ),
-                    )
+        OwnFix(
+            lat = oLat,
+            lon = oLon,
+            accuracyM = 10.0f,
+            speedMps = speed.toFloat(),
+            tsMs = ev.t,
+            courseDeg = course?.toFloat(),
+        ),
+    )
+                    lastSnapshotOwn = Triple(oLat, oLon, ev.t)
                 }
+                if (!sameTimestampAsPrevious) tick(ev.t)
             } else {
-                if (firstPacketMs == null) firstPacketMs = ev.t
-                lastPacketMs = ev.t
+                engine.setDebugNowMs(ev.t)
+                packetIndex++
                 ev.heading?.let { engine.setHeading(it, wallClockMs = ev.t, accuracy = 3) }
                 val node = ev.nodeNum
                 if (node != null && ev.rssi != null) {
@@ -1238,15 +1403,45 @@ object SessionReplay {
                         nowMs = ev.t,
                     )
                 }
-                tick(ev.t)
+                if (!sameTimestampAsPrevious) tick(ev.t)
+                val packetBearing = engine.state().bearingDeg
+                if (packetBearing != null) {
+                    packetBearingSeries += BearingPoint(ev.t, packetBearing, engine.bearingSourceDebug)
+                }
+                val inputs = engine.debugSnapshot(ev.t)
+                val fix = inputs.spatialFix
+                val zoneOk = inputs.zoneInformative &&
+                    (fix?.sigmaM ?: Double.MAX_VALUE) <= NavigatorEngine.SPATIAL_REGION_SIGMA_M
+                val ownLat = ev.lat ?: inputs.ownLat
+                val ownLon = ev.lon ?: inputs.ownLon
+                val beaconLat = ev.targetLat ?: lastBeacon?.first
+                val beaconLon = ev.targetLon ?: lastBeacon?.second
+                val distM = if (ownLat != null && ownLon != null &&
+                    beaconLat != null && beaconLon != null
+                ) {
+                    Geo.distance(ownLat, ownLon, beaconLat, beaconLon)
+                } else null
+                packetDiagnostics += PacketDiagnostic(
+                    index = packetIndex,
+                    t = ev.t,
+                    distM = distM,
+                    sigmaM = fix?.sigmaM,
+                    informative = fix?.informative == true,
+                    bimodal = fix?.bimodal == true,
+                    zoneOk = zoneOk,
+                    ownFresh = inputs.ownFresh,
+                    fastS = inputs.fastS,
+                    regime = engine.currentRegime,
+                    decisionSource = engine.bearingSourceDebug,
+                )
+                spatialFixByPacket[packetIndex] = fix
+                if (firstInformativeRatio == null && fix?.informative == true && distM != null) {
+                    firstInformativeRatio = 2.0 * fix.sigmaM / distM
+                }
             }
         }
 
-        val activeWindowMs = if (firstPacketMs != null && lastPacketMs != null) {
-            lastPacketMs - firstPacketMs
-        } else {
-            0L
-        }
+        val activeWindowMs = lastPacketMs - firstPacketMs
 
         return EngineReport(
             flags = flags,
@@ -1258,9 +1453,33 @@ object SessionReplay {
             ticks = ticks,
             spatialRecomputes = spatialRecomputes,
             teleportsAcrossGap = teleportsAcrossGap,
-            clusterStartMs = clusterLo,
-            clusterEndMs = clusterHi,
-            bearingSeries = bearingSeries,
+            clusterStartMs = firstPacketMs,
+            clusterEndMs = lastPacketMs,
+            bearingSeries = tickBearingSeries.map { BearingPoint(it.t, it.bearing, it.source) },
+            packetBearingSeries = packetBearingSeries,
+            tickBearingSeries = tickBearingSeries,
+            zoneGuideDrops = zoneGuideDrops,
+            regimeTicks = regimeTicks,
+            regimeBearingTicks = regimeBearingTicks,
+            regimeDecisionSources = regimeSources.mapValues { (_, sources) ->
+                sources.map { it.key to it.value }.sortedByDescending { it.second }.take(3)
+            },
+            zoneGuideNullBearingTicks = zoneGuideNullBearingTicks,
+            bearingSeriesSize = tickBearingSeries.size,
+            activeTickCount = activeTicks,
+            zoneMinutes = zoneSpanMs / 60_000.0,
+            spatialFixByPacket = spatialFixByPacket,
+            eventCount = eventCount,
+            packetCount = packetCount,
+            snapshotCount = snapshotCount,
+            calibrationSigmaR = engine.calibration.sigmaR,
+            calibrationN = engine.calibration.n,
+            fittedN = spatialFixByPacket.values.firstOrNull { it?.informative == true }?.n,
+            firstInformativeRatio = firstInformativeRatio,
+            packetDiagnostics = packetDiagnostics,
+            zoneGuideFarTicks = zoneGuideFarTicks,
+            zoneGuideMinDistM = if (zoneGuideFarTicks > 0) zoneGuideMinDistM else null,
+            zoneGuideMaxDistM = if (zoneGuideFarTicks > 0) zoneGuideMaxDistM else null,
         )
     }
 
