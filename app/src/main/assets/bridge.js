@@ -325,9 +325,8 @@
 
   var ser = $('ser');
   if (ser) {
-    /* «Пеленгатор USB» отключён: работаем только по BLE.
-       Код оставлен — раскомментировать и убрать display:none для включения. */
-    ser.style.display = 'none';
+    ser.style.display = '';
+    ser.onclick = function () { cmd('listUsbPorts'); };
   }
 
   /* Симуляторный браузерный движок ИИ отключён: нативный движок ведёт навигацию. */

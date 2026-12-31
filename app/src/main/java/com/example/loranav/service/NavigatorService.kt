@@ -162,6 +162,8 @@ class NavigatorService : Service() {
      * буферизованно на Dispatchers.IO; пишется и при выключенном экране).
      */
     private val sessionLog = SessionLog()
+    /** Active BLE/USB transport for packet and event telemetry. */
+    private var sessionTransport: String? = null
 
     /**
      * Азимут: лёгкий поток на 10–20 Гц (стрелка компаса не дёргается), отдельно
@@ -1277,7 +1279,8 @@ class NavigatorService : Service() {
             scanPhase = engine.logScanPhaseName,
             binsFilled = engine.scanDebugFilledBins,
             gate = engine.logScanGateName,
-            // ── v5.2 §3: полная диагностика regime-слоя на каждом пакете ──
+            transport = sessionTransport,
+            // ── v5.2 §3: полная диагностика regime-слоя на каждого пакете ──
             regime = engine.logRegimeName,
             arrowHold = engine.logArrowHoldName,
             holdAgeMs = engine.logHoldAgeMs,
@@ -1401,6 +1404,23 @@ class NavigatorService : Service() {
                 // «USB …» — проводной; всё остальное = нет BLE.
                 val label = (st as? LinkManager.Status.Connected)?.label
                 val isBle = label != null && label.startsWith("BLE")
+                val statusLabel = when (st) {
+                    is LinkManager.Status.Connected -> st.label
+                    is LinkManager.Status.Connecting -> st.label
+                    else -> null
+                }
+                val transport = when {
+                    statusLabel?.startsWith("BLE") == true -> "BLE"
+                    statusLabel?.startsWith("USB") == true -> "USB"
+                    st is LinkManager.Status.Disconnected -> null
+                    else -> sessionTransport
+                }
+                sessionTransport = transport
+                engine.rxLatencyOffsetMs = when (sessionTransport) {
+                    "BLE" -> NavigatorEngine.RX_LATENCY_BLE_MS
+                    "USB" -> NavigatorEngine.RX_LATENCY_USB_MS
+                    else -> 0L
+                }
                 /* G7: при переходе в Connected перезапускаем пинг-петлю выбранного
                    узла — она могла умереть при реконнекте: позиции не приходят,
                    а ручной «Обновить» пользователь может не знать. */
@@ -1639,6 +1659,7 @@ class NavigatorService : Service() {
                 bearingDeg = engine.logBearingDeg,
                 bearingSource = engine.logBearingSource,
                 event = event,
+                transport = sessionTransport,
                 // v5.2 §3: payload события (ARROW_TRACE-строка) — отдельное
                 // поле trace; у остальных событий detail == null и поле
                 // не сериализуется.
@@ -1740,6 +1761,7 @@ class NavigatorService : Service() {
             tMs = now,
             event = "map-snapshot",
             mapSnapshot = snap,
+            transport = sessionTransport,
         )
         val line = sessionLog.serialize(entry)
         scope.launch(logDispatcher) {

@@ -7,9 +7,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbManager
 import android.os.Build
+import com.example.loranav.core.isCdcAcmComposite
+import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
 import org.meshtastic.sdk.RadioTransport
 import org.meshtastic.sdk.transport.serial.AndroidUsbSerialPorts
 import org.meshtastic.sdk.transport.serial.SerialPortInfo
+import org.meshtastic.sdk.transport.serial.SerialPortTransport
 import org.meshtastic.sdk.transport.serial.isLikelyMeshtastic
 
 /**
@@ -27,10 +30,32 @@ class MeshtasticUsb(private val context: Context) {
     }
 
     /** Порты, похожие на Meshtastic (VID из MESHTASTIC_USB_VENDOR_IDS). */
-    fun listPorts(): List<SerialPortInfo> =
-        runCatching { AndroidUsbSerialPorts.list(context) }
+    fun listPorts(): List<SerialPortInfo> {
+        val probed = runCatching { AndroidUsbSerialPorts.list(context) }
             .getOrDefault(emptyList())
-            .filter { it.isLikelyMeshtastic() }
+        val ports = probed.filter { it.isLikelyMeshtastic() }
+        if (ports.isNotEmpty()) return ports
+        val manager = context.getSystemService(UsbManager::class.java) ?: return ports
+        return manager.deviceList.values.mapNotNull { device ->
+            if (device.vendorId != 9114 || device.productId != 17413) return@mapNotNull null
+            val interfaces = (0 until device.interfaceCount).map { index ->
+                val usbInterface = device.getInterface(index)
+                usbInterface.interfaceClass to usbInterface.interfaceSubclass
+            }
+            if (!isCdcAcmComposite(interfaces)) return@mapNotNull null
+            val driver = CdcAcmSerialDriver(device)
+            SerialPortInfo(
+                name = driver.device.deviceName,
+                description = driver.device.productName,
+                transport = SerialPortTransport.Usb,
+                usbVendorId = driver.device.vendorId,
+                usbProductId = driver.device.productId,
+                usbManufacturer = driver.device.manufacturerName,
+                usbProduct = driver.device.productName,
+                usbSerialNumber = runCatching { driver.device.serialNumber }.getOrNull(),
+            )
+        }
+    }
 
     /** Все USB-устройства, включая без права доступа (для диалога разрешения). */
     fun allUsbDevices() = context.getSystemService(UsbManager::class.java)?.deviceList?.values ?: emptyList()

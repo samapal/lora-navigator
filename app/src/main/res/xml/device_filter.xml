@@ -10,4 +10,6 @@
     <usb-device vendor-id="6790" />                     <!-- 0x1A86 -->
     <!-- FTDI -->
     <usb-device vendor-id="1027" />                     <!-- 0x0403 -->
+    <!-- Heltec T114 TinyUSB CDC -->
+    <usb-device vendor-id="9114" product-id="17413" />
 </resources>

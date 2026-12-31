@@ -50,9 +50,14 @@ class NavigatorEngine {
             saturateDb = RssiCalibration.SATURATION_DBM + 2.0,
             // T1.4: боевая компенсация задержки rx: T_air(LONG_FAST)/2 ≈ 290 мс
             // + BLE-доставка 100–200 мс ≈ 550 мс. Дефолт Config = 0 (тесты).
-            rxLatencyOffsetMs = 550L,
+            rxLatencyOffsetMs = RX_LATENCY_BLE_MS,
         ),
     )
+    /** Transport-specific receive latency used by [Scan360] attribution. */
+    var rxLatencyOffsetMs: Long
+        get() = scan.cfg.rxLatencyOffsetMs
+        set(value) { scan.cfg.rxLatencyOffsetMs = value }
+
     private val beacon = BeaconTracker()
 
     /** Выбранный узел-маяк (node num); остальные пакеты игнорируются. */
@@ -4640,6 +4645,10 @@ class NavigatorEngine {
         /** T2.1: периоды пинга (мс): 8 с ускоренный (во время скана), 12 с базовый. */
         const val SCAN_FAST_PING_PERIOD_MS = 8_000L
         const val SCAN_SLOW_PING_PERIOD_MS = 12_000L
+
+        /** Receive-delivery compensation for BLE and USB serial transports. */
+        const val RX_LATENCY_BLE_MS = 550L
+        const val RX_LATENCY_USB_MS = 300L
 
         /** Пакеты не выбранного узла — для редкой диагностики. */
         /** Радиус, внутри которого градиент на всенаправленных ещё что-то знает. */

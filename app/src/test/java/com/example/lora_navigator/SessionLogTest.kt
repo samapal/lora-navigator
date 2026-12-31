@@ -118,6 +118,23 @@ class SessionLogTest {
         assertFalse("mapSnapshot не пишется при null", hasField(json, "mapSnapshot"))
     }
 
+    @Test
+    fun transportRoundtrip() {
+        val log = SessionLog()
+        val entry = log.entry(
+            nodeNum = 1L,
+            packetId = null,
+            rssi = null,
+            snr = null,
+            sDb = null,
+            hops = 0,
+            nowMs = 1L,
+            snap = SessionLog.Snapshot(transport = "USB"),
+        )
+        assertEquals("USB", entry.transport)
+        assertTrue(log.serialize(entry).contains("\"transport\":\"USB\""))
+    }
+
     /** HotCold telemetry field: serialized when non-null, omitted when null. */
     @Test
     fun hotColdSerializesAndOmits() {

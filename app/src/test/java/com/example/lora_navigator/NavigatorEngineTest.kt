@@ -1912,5 +1912,15 @@ class NavigatorEngineTest {
         }
     }
 
+    @Test
+    fun rxLatencyOffsetsAndMutableScanConfig() {
+        val engine = NavigatorEngine()
+        assertEquals(NavigatorEngine.RX_LATENCY_BLE_MS, 550L)
+        assertEquals(NavigatorEngine.RX_LATENCY_USB_MS, 300L)
+        assertEquals(NavigatorEngine.RX_LATENCY_BLE_MS, engine.rxLatencyOffsetMs)
+        engine.rxLatencyOffsetMs = NavigatorEngine.RX_LATENCY_USB_MS
+        assertEquals(NavigatorEngine.RX_LATENCY_USB_MS, engine.rxLatencyOffsetMs)
+    }
+
     private fun abs(d: Double): Double = kotlin.math.abs(d)
 }

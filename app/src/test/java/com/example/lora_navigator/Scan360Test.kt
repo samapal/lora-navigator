@@ -836,6 +836,13 @@ class Scan360Test {
     /**
      * offset = 0 (дефолт Config): поведение прежнее — курс берётся ровно в rxMs.
      */
+    @Test fun `rx offset config defaults to zero and is mutable`() {
+        val config = Scan360.Config()
+        assertEquals(0L, config.rxLatencyOffsetMs)
+        config.rxLatencyOffsetMs = 300L
+        assertEquals(300L, config.rxLatencyOffsetMs)
+    }
+
     @Test fun `zero rx offset keeps legacy behaviour`() {
         assertEquals(0L, Scan360.Config().rxLatencyOffsetMs)
         val scan = Scan360(cfg())

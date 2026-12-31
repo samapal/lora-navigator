@@ -90,6 +90,7 @@ class SessionLog {
          * event="arrow-trace"). Сериализуется только когда non-null.
          */
         val trace: String? = null,
+        val transport: String? = null,
     )
 
     /** Сериализация записи в одну JSON-строку (без JSONObject: org.json в
@@ -135,6 +136,7 @@ class SessionLog {
         str("scanPhase", e.scanPhase)
         num("binsFilled", e.binsFilled)
         str("gate", e.gate)
+        str("transport", e.transport)
         str("event", e.event)
         str("mapSnapshot", e.mapSnapshot)
         str("reject", e.reject)
@@ -184,6 +186,7 @@ class SessionLog {
         val bestCellN: Int? = null,
         /** v5.3: surplus bestCell над smoothedS, дБ. */
         val bestCellSurplusDb: Double? = null,
+        val transport: String? = null,
     )
 
     /** Собрать запись пакета из сырых радио-полей и снапшота контекста. */
@@ -222,6 +225,7 @@ class SessionLog {
         scanPhase = snap.scanPhase,
         binsFilled = snap.binsFilled,
         gate = snap.gate,
+        transport = snap.transport,
         reject = reject,
         burst = burst,
         hotCold = hotCold,
