@@ -31,6 +31,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.loranav.core.AutoSwitchFeature
 import com.example.loranav.core.NavState
 import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.maps.MapDownloader
@@ -753,17 +754,27 @@ class MainActivity : AppCompatActivity() {
         val device: android.hardware.usb.UsbDevice =
             intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE) ?: return
         val um = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
-        if (um.hasPermission(device)) {
-            // v5.8 ч.2: БЕЗУСЛОВНЫЙ авто-коннект убран. Разрешение выдано —
-            // сообщаем оператору и подсвечиваем кнопку «Heltec (USB)»: подключение
-            // только по явной команде пользователя (решение внутри сервиса идёт
-            // через TransportPolicy: TOAST_AVAILABLE / ATOMIC_SWITCH).
-            toast("USB-пеленгатор подключён — нажмите «Heltec (USB)» для связи")
+        val svc = service
+        if (svc != null) {
+            // U1: при живом сервисе attach обрабатывает сервис
+            // (usbAttachReceiver + дебаунс закрывают дубли с этим интент-путем).
+            svc.handleUsbAttach(device)
             postToWeb("window.LN&&LN.onUsbAttached&&LN.onUsbAttached()")
-        } else {
-            val granted = service?.usbManager()?.requestPermission(device) ?: false
-            if (!granted) toast("разрешите доступ в диалоге — подключение выполнится автоматически")
+            return
         }
+        // U5: cold-start fallback — сервис ещё не привязан.
+        if (um.hasPermission(device)) {
+            // Permission уже есть: ничего не делаем, checkUsbPresenceOnStartup
+            // в onCreate сервиса подхватит сам.
+            postToWeb("window.LN&&LN.onUsbAttached&&LN.onUsbAttached()")
+            return
+        }
+        if (!AutoSwitchFeature.isEnabled(this)) {
+            toast("USB-пеленгатор подключён — нажмите «Heltec (USB)» для связи")
+            return
+        }
+        val granted = MeshtasticUsb(this).requestPermission(device)
+        if (!granted) toast("разрешите доступ в диалоге — подключение выполнится автоматически")
     }
 
     private fun toast(msg: String) =
