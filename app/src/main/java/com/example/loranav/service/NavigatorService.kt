@@ -334,6 +334,14 @@ class NavigatorService : Service() {
         // (иначе на Android 14+ SecurityException при типе connectedDevice).
     }
 
+    /**
+     * v5.8.2: BT-адаптер включён? Через BluetoothManager (getDefaultAdapter
+     * deprecated). Выключенное радио — честная диагностика вместо лживого
+     * «узел не вещает / другая сборка».
+     */
+    private fun btAdapterEnabled(): Boolean =
+        (getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled) == true
+
     /** Enum USB-устройств приложения в чистые [UsbCandidate] (S2/S3 pre-flight). */
     private fun currentUsbCandidates(): List<UsbCandidate> =
         usb.allUsbDevices().map { device ->
@@ -377,6 +385,7 @@ class NavigatorService : Service() {
                и в logcat. Счётчик сбрасывается при успехе или смене bonded-состава. */
             var emptyScanWindows = 0
             var lastBondedKey: String? = null
+            var btOffReported = false
             while (true) {
                 if (autoConnectStopped) return@launch
                 // v5.8 ч.2: оператор явно выбрал USB — автоподключение к BLE
@@ -400,6 +409,21 @@ class NavigatorService : Service() {
                 if (com.example.loranav.BuildConfig.DEBUG) {
                     Log.w(TAG, "autoconnect: status=$status bonded=$bondedNow")
                 }
+                // v5.8.2: радио выключено — честная диагностика один раз на
+                // эпизод (флаг btOffReported), emptyScanWindows НЕ наращиваем
+                // (иначе ложное «другая сборка»). Цикл сам подхватит узел
+                // при возврате радио — перезапуск не нужен.
+                if (!btAdapterEnabled()) {
+                    if (!btOffReported) {
+                        btOffReported = true
+                        pushUiState(
+                            connection = TransportPolicy.bleRadioDiagnostic(false, bondedNow.size)!!,
+                        )
+                    }
+                    delay(5_000)
+                    continue
+                }
+                if (btOffReported) btOffReported = false
                 val bondedKey = bondedNow.sorted().joinToString(",")
                 if (bondedKey != lastBondedKey) {
                     lastBondedKey = bondedKey
@@ -441,6 +465,8 @@ class NavigatorService : Service() {
      * иначе одно скан-окно в поиске рекламы любой спаренной станции.
      */
     private suspend fun findBondedRadio(): String? {
+        // v5.8.2: радио выключено — не жечь 12-с окно скана впустую.
+        if (!btAdapterEnabled()) return null
         if (!MeshtasticBle().hasScanPermissions(this)) return null
         val bonded = RadioTransports.bondedBle(this)
         if (bonded.isEmpty()) return null
@@ -580,6 +606,12 @@ class NavigatorService : Service() {
 
     /** Сканировать BLE [timeoutMs] и вернуть только реально вещающие станции. */
     fun scanBle(timeoutMs: Long = 10000) {
+        // v5.8.2: радио выключено — честный toast + пустой результат, без скана.
+        if (!btAdapterEnabled()) {
+            toast(TransportPolicy.bleRadioDiagnostic(false, RadioTransports.bondedBle(this).size)!!)
+            onBleResults?.invoke(emptyList())
+            return
+        }
         scope.launch {
             val list = mutableListOf<BleCandidate>()
             val seen = mutableSetOf<String>()

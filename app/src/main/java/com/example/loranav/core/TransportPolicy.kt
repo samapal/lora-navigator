@@ -76,6 +76,16 @@ object TransportPolicy {
         else -> Action.NONE
     }
 
+    /**
+     * v5.8.2: честная диагностика выключенного BT-радио. null — радио
+     * включено (диагностика не нужна). Pure: transportDecision НЕ трогаем.
+     */
+    fun bleRadioDiagnostic(adapterEnabled: Boolean, bondedCount: Int): String? =
+        if (adapterEnabled) null
+        else if (bondedCount > 0)
+            "Bluetooth выключен (авиарежим?) — включите радио: автоподключение BLE продолжится само"
+        else "Bluetooth выключен — включите радио для BLE"
+
     /** Лимит повторов retry того же транспорта. */
     const val MAX_RETRY_SAME = 3
 }

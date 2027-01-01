@@ -118,6 +118,30 @@ class TransportPolicyTest {
         )
     }
 
+    // ── v5.8.2: bleRadioDiagnostic (добавление, существующие кейсы не меняем) ──
+
+    @Test
+    fun `bt radio diagnostic enabled returns null`() {
+        assertEquals(null, TransportPolicy.bleRadioDiagnostic(adapterEnabled = true, bondedCount = 0))
+        assertEquals(null, TransportPolicy.bleRadioDiagnostic(adapterEnabled = true, bondedCount = 2))
+    }
+
+    @Test
+    fun `bt radio diagnostic off with bonded nodes mentions autopickup`() {
+        assertEquals(
+            "Bluetooth выключен (авиарежим?) — включите радио: автоподключение BLE продолжится само",
+            TransportPolicy.bleRadioDiagnostic(adapterEnabled = false, bondedCount = 1),
+        )
+    }
+
+    @Test
+    fun `bt radio diagnostic off without bonded nodes is short`() {
+        assertEquals(
+            "Bluetooth выключен — включите радио для BLE",
+            TransportPolicy.bleRadioDiagnostic(adapterEnabled = false, bondedCount = 0),
+        )
+    }
+
     @Test
     fun `usb detach without usb lock does nothing`() {
         assertEquals(
