@@ -131,8 +131,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * v5.8.2 WP-2: permission отзывается системой при disconnect — replug
+     * ВСЕГДА идёт через диалог, поэтому [handleUsbAttachIntent] только
+     * запрашивает разрешение, а подключение выполняет ЭТОТ приёмник:
+     * grant в диалоге = продолжение ЯВНОГО согласия пользователя
+     * (switchToUsb сам проверит порт и живой линк — политику не обходим).
+     * Внутреннего приёмника в MeshtasticUsb нет (WP-0.1) — регистрируем здесь.
+     */
+    private val usbPermissionReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            if (intent?.action != MeshtasticUsb.ACTION_PERMISSION) return
+            if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                toast("доступ выдан — подключаю USB")
+                service?.switchToUsb()
+            } else {
+                toast("доступ к USB не выдан — нажмите кнопку ещё раз и разрешите")
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(
+            this,
+            usbPermissionReceiver,
+            android.content.IntentFilter(MeshtasticUsb.ACTION_PERMISSION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         requestRuntimePermissions { startNavigationService() }
 
         /* Офлайн-карты: сервер тайлов поднимается БЕЗУСЛОВНО, СИНХРОННО
@@ -314,6 +340,7 @@ class MainActivity : AppCompatActivity() {
            WorkManager-задача живёт в своём процессе и переживает смерть
            Activity (Home/recents/поворот). Отмена — только кнопкой «Отмена»
            (MapDownloader.cancel) и аварийным флагом MapsFeature. */
+        runCatching { unregisterReceiver(usbPermissionReceiver) }
         runCatching { tileServer?.stop() }
         tileServer = null
         if (bound) {
@@ -735,7 +762,7 @@ class MainActivity : AppCompatActivity() {
             postToWeb("window.LN&&LN.onUsbAttached&&LN.onUsbAttached()")
         } else {
             val granted = service?.usbManager()?.requestPermission(device) ?: false
-            if (!granted) toast("Разрешите доступ к USB-устройству")
+            if (!granted) toast("разрешите доступ в диалоге — подключение выполнится автоматически")
         }
     }
 
