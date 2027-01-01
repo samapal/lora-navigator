@@ -196,7 +196,7 @@ class NavigatorService : Service() {
             val device = intent.getParcelableExtra<android.hardware.usb.UsbDevice>(
                 UsbManager.EXTRA_DEVICE,
             ) ?: return
-            handleUsbDetach(device.deviceName)
+            handleUsbDetach(device.deviceName, "detached")
         }
     }
 
@@ -696,7 +696,14 @@ class NavigatorService : Service() {
      * v5.8.1 S3: кабель выдернут — снимаем USB-локи и разрешаем autoConnectBonded
      * вернуться на BLE. Второй link.connect НЕ зовём: автоподключение подхватит само.
      */
-    private fun handleUsbDetach(portName: String) {
+    private fun handleUsbDetach(portName: String, reason: String = "detached") {
+        // v5.8.2 WP-3: идемпотентность — повторные тики watchdog не спамят
+        // toast/отключение: не-USB-сессия и нет USB-лока → ничего не было.
+        val currentLabel = (link.status.value as? LinkManager.Status.Connected)?.label
+        if (manualLock != TransportPolicy.Transport.USB &&
+            !wasUsbSession(sessionTransport, currentLabel)
+        ) return
+        Log.w(TAG, "usb: detach reason=$reason port=$portName")
         usbRetryJob?.cancel()
         usbRetryJob = null
         val hadUsbLock = manualLock == TransportPolicy.Transport.USB
@@ -1716,6 +1723,12 @@ class NavigatorService : Service() {
             // ownNode != null — признак синхронизации с mesh: SDK прошёл handshake
             // и получил узел из node-db пеленгатора.
             link.ownNode.collect { own ->
+                // v5.8.2 WP-5: ownNode при живом линке — факт связи; hardLock
+                // один Log.w на эпизод (только на переходе false→true).
+                if (own != null && link.status.value is LinkManager.Status.Connected && !hardLock) {
+                    hardLock = true
+                    Log.w(TAG, "transport: hardLock by ownNode (status Connected)")
+                }
                 _uiState.value = _uiState.value.copy(
                     ownNodeName = own?.displayName,
                     ble = _uiState.value.ble.copy(synced = own != null),
@@ -1765,9 +1778,14 @@ class NavigatorService : Service() {
                     is LinkManager.Status.Disconnected -> {
                         /* v5.8.1 2.5: retry при ЛЮБОМ локе (hard и soft) —
                            иначе мягкий лок при неудачном коннекте вечен:
-                           hardLock так и не ставится, retry не стартует. */
+                           hardLock так и не ставится, retry не стартует.
+                           v5.8.2 WP-5: retry только если транспорт ещё
+                           достижим — BLE всегда (findBondedRadio решит),
+                           USB только при живых кандидатах в enum. */
                         if (!switchInProgress && manualLock != null &&
-                            usbRetryCount < TransportPolicy.MAX_RETRY_SAME
+                            usbRetryCount < TransportPolicy.MAX_RETRY_SAME &&
+                            (manualLock == TransportPolicy.Transport.BLE ||
+                                currentUsbCandidates().isNotEmpty())
                         ) {
                             retrySameTransport()
                         }
@@ -1803,6 +1821,16 @@ class NavigatorService : Service() {
     private fun startTicker() {
         tickerJob = scope.launch {
             while (true) {
+                /* v5.8.2 WP-3: watchdog пропущенного DETACH — бродкаст
+                   ACTION_USB_DEVICE_DETACHED может потеряться; USB-сессия
+                   без кандидатов в enum → тот же handleUsbDetach. Идемпотентен:
+                   после первого срабатывания локи сняты, повторные тики
+                   отфильтрованы guard'ом в handleUsbDetach. */
+                val labelUsb = (link.status.value as? LinkManager.Status.Connected)
+                    ?.label?.startsWith("USB ") == true
+                if ((sessionTransport == "USB" || labelUsb) && currentUsbCandidates().isEmpty()) {
+                    handleUsbDetach("watchdog", "watchdog")
+                }
                 engine.tick()
                 /* G7: watchdog опроса позиции — если маяк выбран, линк подключен,
                    позиции когда-то приходили, но молчат дольше POSITION_WATCHDOG_MS:
@@ -2048,7 +2076,11 @@ class NavigatorService : Service() {
             selected = engine.selectedNode,
             ownPosFix = ownPosFix ?: cur.ownPosFix,
             ble = ble ?: cur.ble,
-            usbConnected = usbConnected ?: cur.usbConnected,
+            // v5.8.2 WP-4: live-fallback из статуса — тикер 1 Гц самоизлечивает
+            // индикацию, если пуш коллектора статуса пропущен. Коллектор
+            // статуса остаётся приоритетным писателем (он передаёт явное значение).
+            usbConnected = usbConnected ?:
+                ((link.status.value as? LinkManager.Status.Connected)?.label?.startsWith("USB ") == true),
             // H: диагностика GPS и счётчик точек ходьбы — пересчитываются на
             // каждом пуше (тик 1 Гц), чтобы полевой тест видел, где затык.
             gpsDiag = gpsDiagnosticText(),
