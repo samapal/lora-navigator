@@ -142,6 +142,63 @@ class TransportPolicyTest {
         )
     }
 
+    // ── USB attach: usbAttachAction (добавление, существующие кейсы не меняем) ──
+
+    @Test
+    fun `usb attach with permission connects`() {
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.CONNECT_USB,
+            TransportPolicy.usbAttachAction(
+                isCandidate = true, hasPermission = true,
+                alreadyUsbConnected = false, switchInProgress = false,
+            ),
+        )
+        // Живой BLE-линк — тоже CONNECT_USB (switchToUsb решит атомарность).
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.CONNECT_USB,
+            TransportPolicy.usbAttachAction(
+                isCandidate = true, hasPermission = true,
+                alreadyUsbConnected = false, switchInProgress = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `usb attach without permission requests permission`() {
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.REQUEST_PERMISSION,
+            TransportPolicy.usbAttachAction(
+                isCandidate = true, hasPermission = false,
+                alreadyUsbConnected = false, switchInProgress = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `usb attach ignored when already usb connected or switching or not candidate`() {
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.IGNORE,
+            TransportPolicy.usbAttachAction(
+                isCandidate = true, hasPermission = true,
+                alreadyUsbConnected = true, switchInProgress = false,
+            ),
+        )
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.IGNORE,
+            TransportPolicy.usbAttachAction(
+                isCandidate = true, hasPermission = true,
+                alreadyUsbConnected = false, switchInProgress = true,
+            ),
+        )
+        assertEquals(
+            TransportPolicy.UsbAttachDecision.IGNORE,
+            TransportPolicy.usbAttachAction(
+                isCandidate = false, hasPermission = true,
+                alreadyUsbConnected = false, switchInProgress = false,
+            ),
+        )
+    }
+
     @Test
     fun `usb detach without usb lock does nothing`() {
         assertEquals(

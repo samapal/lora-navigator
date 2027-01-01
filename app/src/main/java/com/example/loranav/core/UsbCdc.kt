@@ -31,3 +31,12 @@ fun isUsbLockStale(manualLockIsUsb: Boolean, devices: List<UsbCandidate>): Boole
  */
 fun wasUsbSession(sessionTransport: String?, connectedLabel: String?): Boolean =
     sessionTransport == "USB" || connectedLabel?.startsWith("USB ") == true
+
+/**
+ * Дебаунс повторного ATTACH одного и того же устройства (U1: один attach
+ * приходит и intent-filter'ом в Activity, и usbAttachReceiver в сервисе).
+ * true — подавлен (последний принятый attach был < windowMs назад).
+ * Pure: `lastMs == null` (первый attach) → не подавлен.
+ */
+fun isUsbAttachDebounced(lastMs: Long?, nowMs: Long, windowMs: Long): Boolean =
+    lastMs != null && nowMs - lastMs < windowMs

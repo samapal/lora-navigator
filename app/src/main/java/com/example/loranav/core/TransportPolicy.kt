@@ -86,6 +86,27 @@ object TransportPolicy {
             "Bluetooth выключен (авиарежим?) — включите радио: автоподключение BLE продолжится само"
         else "Bluetooth выключен — включите радио для BLE"
 
+    /**
+     * Решение при физическом ATTACH USB-кабеля. `alreadyUsbConnected` —
+     * живой линк УЖЕ по USB (не «линк жив» вообще: живой BLE-линк —
+     * CONNECT_USB, switchToUsb сам решит атомарный switch vs прямой
+     * connect). `switchInProgress` — единственный guard против дублей
+     * (U1: intent-filter + usbAttachReceiver). Флаг авто-подключения сюда
+     * не входит — он читается в сервисе до вызова политики.
+     */
+    enum class UsbAttachDecision { CONNECT_USB, REQUEST_PERMISSION, IGNORE }
+
+    fun usbAttachAction(
+        isCandidate: Boolean,
+        hasPermission: Boolean,
+        alreadyUsbConnected: Boolean,
+        switchInProgress: Boolean,
+    ): UsbAttachDecision = when {
+        alreadyUsbConnected || switchInProgress || !isCandidate -> UsbAttachDecision.IGNORE
+        hasPermission -> UsbAttachDecision.CONNECT_USB
+        else -> UsbAttachDecision.REQUEST_PERMISSION
+    }
+
     /** Лимит повторов retry того же транспорта. */
     const val MAX_RETRY_SAME = 3
 }
