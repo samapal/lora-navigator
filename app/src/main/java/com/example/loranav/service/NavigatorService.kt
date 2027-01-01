@@ -39,6 +39,8 @@ import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
 import com.example.loranav.core.SpatialLocator
 import com.example.loranav.core.UsbCandidate
+import com.example.loranav.core.AutoSwitchFeature
+import com.example.loranav.core.isUsbAttachDebounced
 import com.example.loranav.core.isUsbLockStale
 import com.example.loranav.core.pickStartupUsb
 import com.example.loranav.core.wasUsbSession
@@ -188,6 +190,22 @@ class NavigatorService : Service() {
     /** v5.8.1 2.6: атомарный switch выполняется — retry/автоподключение не лезут. */
     private var switchInProgress = false
 
+    /**
+     * USB-кабель воткнут (фоновая доставка, когда Activity не в фокусе).
+     * Intent-filter в манифесте MainActivity остаётся для холодного старта
+     * (U1): дубли закрывает дебаунс в [handleUsbAttach].
+     */
+    private val usbAttachReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+            @Suppress("DEPRECATION")
+            val device = intent.getParcelableExtra<android.hardware.usb.UsbDevice>(
+                UsbManager.EXTRA_DEVICE,
+            ) ?: return
+            handleUsbAttach(device)
+        }
+    }
+
     /** v5.8.1 S3: detach USB-кабеля → авто-возврат на BLE (регистрация в onCreate). */
     private val usbDetachReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -317,6 +335,13 @@ class NavigatorService : Service() {
             android.content.IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        /* Авто-подключение на USB при физическом подключении кабеля (U1). */
+        ContextCompat.registerReceiver(
+            this,
+            usbAttachReceiver,
+            android.content.IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         /* T3.3.3: wake-lock на сессию: PARTIAL_WAKE_LOCK (экран НЕ держим —
            телефон на груди, экран не виден; держим только CPU, чтобы
            сонификация и radio-поток продолжали работать при выключенном
@@ -352,23 +377,83 @@ class NavigatorService : Service() {
             UsbCandidate(device.deviceName, device.vendorId, interfaces)
         }
 
+    /**
+     * U3: это наш Meshtastic-кабель? Оба источника: `pickStartupUsb`
+     * (VID 9114/12346 + CDC/ACM) ИЛИ `usb.listPorts()` (CP210x/CH340/FTDI
+     * через `isLikelyMeshtastic`). Только `pickStartupUsb` отбрасывал бы
+     * CP210x/FTDI кабели.
+     */
+    private fun isKnownMeshtasticAttach(): Boolean =
+        pickStartupUsb(currentUsbCandidates()) != null || usb.listPorts().isNotEmpty()
+
+    /** Дебаунс ATTACH по deviceName (U1): один attach — intent-filter + receiver. */
+    private val lastUsbAttachByDevice = HashMap<String, Long>()
+    private val USB_ATTACH_DEBOUNCE_MS = 3_000L
+
+    /**
+     * W1: ручной `disconnect()` убил цикл `autoConnectBonded()`
+     * (`return@launch` при `autoConnectStopped`). Физическое событие
+     * (attach/detach) сбрасывает стоп и, если цикл мёртв, перезапускает его.
+     */
+    private fun restartAutoConnectBonded() {
+        autoConnectJob?.cancel()
+        autoConnectStopped = false
+        autoConnectBonded()
+    }
+
+    /**
+     * Кабель воткнут — авто-подключение на USB (U4: публичная, MainActivity
+     * зовёт напрямую). Решение — pure `TransportPolicy.usbAttachAction`;
+     * `hardLock` не блокирует (вариант A: кабель = явная команда оператора).
+     * Дебаунс записывается ТОЛЬКО при принятом решении (CONNECT_USB /
+     * REQUEST_PERMISSION / toast из-за выключенного флага), не при IGNORE —
+     * иначе `switchInProgress` съест дебаунс и подав он следующий реальный
+     * attach. Grant в диалоге дойдёт в `usbPermissionReceiver` MainActivity
+     * (U2) → `switchToUsb()`.
+     */
+    fun handleUsbAttach(device: android.hardware.usb.UsbDevice) {
+        if (!isKnownMeshtasticAttach()) return
+        val manager = getSystemService(UsbManager::class.java) ?: return
+        val alreadyUsbConnected = (link.status.value as? LinkManager.Status.Connected)
+            ?.label?.startsWith("USB ") == true
+        val decision = TransportPolicy.usbAttachAction(
+            isCandidate = true,
+            hasPermission = manager.hasPermission(device),
+            alreadyUsbConnected = alreadyUsbConnected,
+            switchInProgress = switchInProgress,
+        )
+        if (decision == TransportPolicy.UsbAttachDecision.IGNORE) return
+        synchronized(lastUsbAttachByDevice) {
+            if (isUsbAttachDebounced(
+                    lastUsbAttachByDevice[device.deviceName],
+                    System.currentTimeMillis(), USB_ATTACH_DEBOUNCE_MS,
+                )
+            ) return
+            lastUsbAttachByDevice[device.deviceName] = System.currentTimeMillis()
+        }
+        if (!AutoSwitchFeature.isEnabled(this)) {
+            toast("USB-пеленгатор подключён — нажмите «Heltec (USB)» для связи")
+            return
+        }
+        if (autoConnectStopped) restartAutoConnectBonded()
+        when (decision) {
+            TransportPolicy.UsbAttachDecision.CONNECT_USB -> switchToUsb()
+            TransportPolicy.UsbAttachDecision.REQUEST_PERMISSION -> {
+                runCatching { usb.requestPermission(device) }
+                    .onFailure { toast("USB-пеленгатор найден — разрешите доступ") }
+                toast("разрешите доступ в диалоге — подключение выполнится автоматически")
+            }
+            TransportPolicy.UsbAttachDecision.IGNORE -> Unit // недостижимо: отфильтровано выше
+        }
+    }
+
     /** Select USB before BLE auto-connect can start scanning (v5.8.1 S2). */
     private suspend fun checkUsbPresenceOnStartup() {
         delay(500)
         if (manualLock == TransportPolicy.Transport.USB) return
-        val manager = getSystemService(UsbManager::class.java) ?: return
-        val devices = usb.allUsbDevices()
-        val candidates = currentUsbCandidates()
-        val selected = pickStartupUsb(candidates) ?: return
-        val device = devices.first { it.deviceName == selected.name }
-        if (!manager.hasPermission(device)) {
-            toast("USB-пеленгатор найден — разрешите доступ")
-            runCatching { usb.requestPermission(device) }
-                .onFailure { toast("USB-pelengator found — allow access") }
-            return
-        }
-        manualLock = TransportPolicy.Transport.USB
-        connectUsb(selected.name)
+        val selected = pickStartupUsb(currentUsbCandidates()) ?: return
+        val device = usb.allUsbDevices().first { it.deviceName == selected.name }
+        handleUsbAttach(device)
     }
 
     /**
@@ -535,6 +620,7 @@ class NavigatorService : Service() {
         runCatching { accelSensor?.let { sensorManager?.unregisterListener(accelListener) } }
         tickerJob?.cancel()
         runCatching { unregisterReceiver(usbDetachReceiver) }
+        runCatching { unregisterReceiver(usbAttachReceiver) }
         stopGps()
         // T1.5: состояние компаса сбрасывается вместе с сервисом.
         axisHold.reset()
@@ -697,6 +783,10 @@ class NavigatorService : Service() {
      * вернуться на BLE. Второй link.connect НЕ зовём: автоподключение подхватит само.
      */
     private fun handleUsbDetach(portName: String, reason: String = "detached") {
+        // W1: ручной disconnect мог убить цикл autoConnectBonded — detach
+        // оживляет BLE-авто (до идемпотентного guard'а, чтобы оживление
+        // работало и когда USB-сессии уже нет).
+        if (autoConnectStopped) restartAutoConnectBonded()
         // v5.8.2 WP-3: идемпотентность — повторные тики watchdog не спамят
         // toast/отключение: не-USB-сессия и нет USB-лока → ничего не было.
         val currentLabel = (link.status.value as? LinkManager.Status.Connected)?.label
