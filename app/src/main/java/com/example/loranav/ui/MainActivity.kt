@@ -414,6 +414,7 @@ class MainActivity : AppCompatActivity() {
         }
         val root = JSONObject().apply {
             put("connection", state.connection)
+            put("usbConnected", state.usbConnected)
             put("heading", state.heading ?: JSONObject.NULL)
             put("selected", state.selected ?: JSONObject.NULL)
             put("nodes", nodes)

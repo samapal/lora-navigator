@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.hardware.usb.UsbManager
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.LocationListener
@@ -37,6 +38,8 @@ import com.example.loranav.core.NavigatorEngine
 import com.example.loranav.core.SessionLog
 import com.example.loranav.core.Sonifier
 import com.example.loranav.core.SpatialLocator
+import com.example.loranav.core.UsbCandidate
+import com.example.loranav.core.pickStartupUsb
 import com.example.loranav.core.TransportPolicy
 import java.io.File
 import java.io.OutputStreamWriter
@@ -129,6 +132,8 @@ class NavigatorService : Service() {
         val selected: Long? = null,
         val ownPosFix: OwnFix? = null,
         val ble: BleConn = BleConn(),
+        /** Physically connected USB transport, independent of BLE link state. */
+        val usbConnected: Boolean = false,
         /**
          * H: диагностика GPS-подписки («нет разрешения» / «подписка ok, фиксов нет» /
          * «геолокация выключена»). По полевому тесту без неё провал GNSS был
@@ -282,7 +287,10 @@ class NavigatorService : Service() {
         wireFlows()
         startTicker()
         startGps()
-        autoConnectBonded()
+        scope.launch {
+            checkUsbPresenceOnStartup()
+            autoConnectBonded()
+        }
         /* T3.3.3: wake-lock на сессию: PARTIAL_WAKE_LOCK (экран НЕ держим —
            телефон на груди, экран не виден; держим только CPU, чтобы
            сонификация и radio-поток продолжали работать при выключенном
@@ -298,6 +306,31 @@ class NavigatorService : Service() {
         startCompass()
         // Сервис стартует в foreground из MainActivity ПОСЛЕ runtime-разрешений
         // (иначе на Android 14+ SecurityException при типе connectedDevice).
+    }
+
+    /** Select USB before BLE auto-connect can start scanning (v5.8.1 S2). */
+    private suspend fun checkUsbPresenceOnStartup() {
+        delay(500)
+        if (manualLock == TransportPolicy.Transport.USB) return
+        val manager = getSystemService(UsbManager::class.java) ?: return
+        val devices = usb.allUsbDevices()
+        val candidates = devices.map { device ->
+            val interfaces = (0 until device.interfaceCount).map { index ->
+                val usbInterface = device.getInterface(index)
+                usbInterface.interfaceClass to usbInterface.interfaceSubclass
+            }
+            UsbCandidate(device.deviceName, device.vendorId, interfaces)
+        }
+        val selected = pickStartupUsb(candidates) ?: return
+        val device = devices.first { it.deviceName == selected.name }
+        if (!manager.hasPermission(device)) {
+            toast("USB-пеленгатор найден — разрешите доступ")
+            runCatching { usb.requestPermission(device) }
+                .onFailure { toast("USB-pelengator found — allow access") }
+            return
+        }
+        manualLock = TransportPolicy.Transport.USB
+        connectUsb(selected.name)
     }
 
     /**
@@ -1583,6 +1616,8 @@ class NavigatorService : Service() {
                 }
                 pushUiState(
                     connection = st.toString(),
+                    usbConnected = st is LinkManager.Status.Connected &&
+                        label?.startsWith("USB ") == true,
                     ble = BleConn(
                         connected = isBle,
                         label = label?.takeIf { isBle }?.removePrefix("BLE")?.trim()?.ifEmpty { null },
@@ -1832,6 +1867,7 @@ class NavigatorService : Service() {
         nodesTotal: Int? = null,
         ownPosFix: OwnFix? = null,
         ble: BleConn? = null,
+        usbConnected: Boolean? = null,
     ) {
         val cur = _uiState.value
         _uiState.value = cur.copy(
@@ -1843,6 +1879,7 @@ class NavigatorService : Service() {
             selected = engine.selectedNode,
             ownPosFix = ownPosFix ?: cur.ownPosFix,
             ble = ble ?: cur.ble,
+            usbConnected = usbConnected ?: cur.usbConnected,
             // H: диагностика GPS и счётчик точек ходьбы — пересчитываются на
             // каждом пуше (тик 1 Гц), чтобы полевой тест видел, где затык.
             gpsDiag = gpsDiagnosticText(),
