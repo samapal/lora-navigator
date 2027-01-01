@@ -63,6 +63,19 @@ object TransportPolicy {
     private fun otherOf(t: Transport?): Transport =
         if (t == Transport.USB) Transport.BLE else Transport.USB
 
+    /**
+     * v5.8.1 S3: действие при DETACH USB-кабеля. Был USB-лок — атомарный
+     * возврат на BLE (если станция забондена), иначе молча сбрасываем локи.
+     * transportDecision НЕ трогаем — только добавление (инвариант v5.8.1).
+     *
+     * @param hadUsbLock был ли ручной/стартовый лок на USB в момент detach.
+     * @param bleBonded есть ли забондированная BLE-станция для возврата.
+     */
+    fun usbDetachAction(hadUsbLock: Boolean, bleBonded: Boolean): Action = when {
+        hadUsbLock && bleBonded -> Action.ATOMIC_SWITCH(Transport.BLE)
+        else -> Action.NONE
+    }
+
     /** Лимит повторов retry того же транспорта. */
     const val MAX_RETRY_SAME = 3
 }

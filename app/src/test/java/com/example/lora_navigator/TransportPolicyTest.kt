@@ -99,4 +99,30 @@ class TransportPolicyTest {
             decide(statusConnected = false, lock = null, otherAttached = false),
         )
     }
+
+    // ── v5.8.1 S3: usbDetachAction (добавление, существующие кейсы не меняем) ──
+
+    @Test
+    fun `usb detach with usb lock and bonded ble switches atomically`() {
+        assertEquals(
+            Action.ATOMIC_SWITCH(Transport.BLE),
+            TransportPolicy.usbDetachAction(hadUsbLock = true, bleBonded = true),
+        )
+    }
+
+    @Test
+    fun `usb detach with usb lock but no bonded ble does nothing`() {
+        assertEquals(
+            Action.NONE,
+            TransportPolicy.usbDetachAction(hadUsbLock = true, bleBonded = false),
+        )
+    }
+
+    @Test
+    fun `usb detach without usb lock does nothing`() {
+        assertEquals(
+            Action.NONE,
+            TransportPolicy.usbDetachAction(hadUsbLock = false, bleBonded = true),
+        )
+    }
 }

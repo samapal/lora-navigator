@@ -667,20 +667,31 @@ class NavigatorService : Service() {
     private fun handleUsbDetach(portName: String) {
         usbRetryJob?.cancel()
         usbRetryJob = null
-        if (manualLock == TransportPolicy.Transport.USB) {
+        val hadUsbLock = manualLock == TransportPolicy.Transport.USB
+        val label = (link.status.value as? LinkManager.Status.Connected)?.label
+        val wasUsb = wasUsbSession(sessionTransport, label)
+        val bleBonded = RadioTransports.bondedBle(this).isNotEmpty()
+        val action = TransportPolicy.usbDetachAction(hadUsbLock, bleBonded)
+        if (hadUsbLock) {
             manualLock = null
             hardLock = false
             usbRetryCount = 0
         }
-        val label = (link.status.value as? LinkManager.Status.Connected)?.label
-        val wasUsb = wasUsbSession(sessionTransport, label)
         if (wasUsb) {
             scope.launch {
                 runCatching { link.disconnect() }
                 pushUiState(connection = "USB отключён — переход на BLE…")
             }
         }
-        toast("USB отключён — авто-выбор транспорта")
+        /* v5.8.1 WP-3: текст toast из чистой политики; второй connect не зовём —
+           ATOMIC_SWITCH(BLE) означает «autoConnectBonded подхватит сам». */
+        toast(
+            when (action) {
+                is TransportPolicy.Action.ATOMIC_SWITCH ->
+                    "USB отключён — возврат на ${action.transport.name}"
+                else -> "USB отключён — авто-выбор транспорта"
+            },
+        )
     }
 
     fun disconnect() = runIo {
