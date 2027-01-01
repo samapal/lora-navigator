@@ -16,3 +16,18 @@ fun pickStartupUsb(devices: List<UsbCandidate>): UsbCandidate? =
     devices.firstOrNull {
         it.vendorId == 9114 || it.vendorId == 12346 || isCdcAcmComposite(it.interfaces)
     }
+
+/**
+ * v5.8.1 2.4: при USB-локе проверям, устройство ли ещё в enum. Пусто —
+ * лок мёртв: сбрасываем его и разрешаем BLE-поиск autoConnectBonded.
+ * Pure: true = «USB пропал, лок сбрасываем».
+ */
+fun isUsbLockStale(manualLockIsUsb: Boolean, devices: List<UsbCandidate>): Boolean =
+    manualLockIsUsb && pickStartupUsb(devices) == null
+
+/**
+ * v5.8.1 S3: сессионный транспорт — USB? По сессионной метке ИЛИ live-статусу
+ * с меткой «USB …». Pure-ядро handleUsbDetach для JVM-теста.
+ */
+fun wasUsbSession(sessionTransport: String?, connectedLabel: String?): Boolean =
+    sessionTransport == "USB" || connectedLabel?.startsWith("USB ") == true
