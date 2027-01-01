@@ -774,6 +774,11 @@ class MainActivity : AppCompatActivity() {
                         if (ports.isEmpty()) toast("USB-пеленгатор не найден — проверьте OTG и разрешение")
                         else service?.listUsbPorts()
                     }
+                    // v5.8.1 S1: рабочие кнопки переключения транспорта (арг USB/BLE).
+                    "switchTransport" -> when (arg) {
+                        "USB" -> service?.switchToUsb()
+                        "BLE" -> service?.switchToBle()
+                    }
                     "disconnect" -> service?.disconnect()
                     "selectNode" -> selectById(arg)
                     // Сброс маяка: движок перестаёт пеленговать и гасит авто-пинги

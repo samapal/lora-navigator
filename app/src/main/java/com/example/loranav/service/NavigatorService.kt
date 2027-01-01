@@ -694,6 +694,29 @@ class NavigatorService : Service() {
         )
     }
 
+    /**
+     * v5.8.1 S1 (WP-4): рабочая кнопка «USB». Порт найден → атомарный switch,
+     * если жив BLE-линк; иначе прямой connect. Порт не найден → toast.
+     */
+    fun switchToUsb() {
+        val port = usb.listPorts().firstOrNull()
+        if (port == null) {
+            toast("USB-устройство не найдено — проверьте OTG/кабель")
+            return
+        }
+        val label = (link.status.value as? LinkManager.Status.Connected)?.label
+        if (link.status.value is LinkManager.Status.Connected && label?.startsWith("BLE") == true) {
+            atomicSwitchTransport(TransportPolicy.Transport.USB, port.name)
+        } else {
+            connectUsb(port.name)
+        }
+    }
+
+    /** v5.8.1 S1 (WP-4): рабочая кнопка «BLE»: атомарный switch, поиск станции внутри. */
+    fun switchToBle() {
+        atomicSwitchTransport(TransportPolicy.Transport.BLE, "")
+    }
+
     fun disconnect() = runIo {
         autoConnectStopped = true
         // v5.8 ч.2: ручной disconnect снимает оба лока — оператор разорвал связь,

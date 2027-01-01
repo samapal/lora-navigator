@@ -324,9 +324,12 @@
   /* ── Кнопки: нативные транспорты ───────────────────────────────────────── */
 
   var ser = $('ser');
+  /* v5.8.1 S1: lastIsUsb — модульная переменная актуального транспорта,
+     обновляется в updateBle; bleBtn читает её при клике. */
+  var lastIsUsb = false;
   if (ser) {
     ser.style.display = '';
-    ser.onclick = function () { cmd('listUsbPorts'); };
+    ser.onclick = function () { cmd('switchTransport', 'USB'); };
   }
 
   /* Симуляторный браузерный движок ИИ отключён: нативный движок ведёт навигацию. */
@@ -343,9 +346,16 @@
     var ble = document.createElement('button');
     ble.id = 'bleBtn';
     ble.textContent = 'BLE';
+    /* v5.8.1 S1: ЕДИНСТВЕННЫЙ onclick — при USB-линке кнопка означает
+       «ПЕРЕЙТИ НА BLE» (атомарный switch), иначе — поиск станций. */
     ble.onclick = function () {
-      cmd('scanBle');
-      LN.status('ПОИСК СТАНЦИЙ В ЭФИРЕ…');
+      if (lastIsUsb) {
+        cmd('switchTransport', 'BLE');
+        LN.status('ПЕРЕКЛЮЧЕНИЕ НА BLE…');
+      } else {
+        cmd('scanBle');
+        LN.status('ПОИСК СТАНЦИЙ В ЭФИРЕ…');
+      }
     };
     row.insertBefore(ble, ser.nextSibling);
     bleBtn = ble;
@@ -486,11 +496,27 @@
     if (!bleBtn) return;
     var b = s.ble;
     var conn = s && s.connection ? String(s.connection) : '';
+    /* v5.8.1 S1: честная индикация транспорта — usbConnected приходит из
+       UiState натива; USB-линк не зависит от b.connected (BLE-статус). */
+    var isUsb = s.usbConnected === true;
+    var isBle = !!(b && b.connected && !isUsb);
+    lastIsUsb = isUsb;
     var sig = b ? (b.connected ? '1' + (b.label || '') + (b.synced ? '1' : '0') + (ownName || '') : '0' + conn) : 'x';
+    sig += (isUsb ? '1' : '0');
     if (sig === lastBleSig) return;
     lastBleSig = sig;
     var info = $('bleInfo');
-    if (b && b.connected) {
+    if (isUsb) {
+      /* v5.8.1 S1: USB-линк подсвечен и назван честно (S1: #ser не был
+         подсвечен, #bleInfo врала «BLE не подключён»). */
+      if (ser) { ser.classList.add('on'); ser.textContent = 'USB: ПОДКЛЮЧЁН'; }
+      if (bleBtn) { bleBtn.classList.remove('on'); bleBtn.textContent = 'ПЕРЕЙТИ НА BLE'; }
+      if (info) {
+        info.textContent = 'ПОДКЛЮЧЕН К USB: ' + (ownName || 'Heltec') +
+          (nodesTotal ? ' · ' + nodesTotal + ' узлов' : '');
+        info.style.color = '#2de05f';
+      }
+    } else if (isBle) {
       bleBtn.classList.add('on');
       var txt = 'ПОДКЛЮЧЕН К BLE: ' + (b.label || '—');
       if (b.synced) {
@@ -499,24 +525,16 @@
         txt += ' · ожидание синхронизации с mesh (node-db)…';
       }
       if (info) { info.textContent = txt; info.style.color = b.synced ? '#2de05f' : '#d9a13b'; }
+      if (ser) { ser.classList.remove('on'); ser.textContent = 'ПЕРЕЙТИ НА USB'; }
+      if (bleBtn) { bleBtn.textContent = 'BLE'; }
     } else {
       bleBtn.classList.remove('on');
       /* Причина видимости под кнопкой: s.connection несёт статус линка из
          NavigatorService (включая «спаренный узел не вещает — …другая сборка»). */
       var msg = conn ? ('BLE не подключён — ' + conn) : 'BLE не подключён — нажмите BLE для поиска станции';
       if (info) { info.textContent = msg; info.style.color = ''; }
-    }
-    /* v5.8 ч.2: подпись кнопки ВТОРОГО транспорта по факту Connected.
-       Линк по BLE → «ПЕРЕЙТИ НА USB»; по USB (connection «USB …») →
-       «ПЕРЕЙТИ НА BLE». Кнопка видна (см. display-снятие выше). */
-    if (ser) {
-      if (b && b.connected) {
-        ser.textContent = 'ПЕРЕЙТИ НА USB';
-      } else if (conn.indexOf('USB') === 0) {
-        ser.textContent = 'ПЕРЕЙТИ НА BLE';
-      } else {
-        ser.textContent = 'Heltec (USB)';
-      }
+      if (ser) { ser.classList.remove('on'); ser.textContent = 'Heltec (USB)'; }
+      if (bleBtn) { bleBtn.textContent = 'BLE'; }
     }
   }
 
